@@ -1,37 +1,40 @@
 # NamiOS KPI ABI v3 Design Specification
 
-*Status: **Draft for owner review** ([SYS-79](../tasks/SYS-79.md), host-only design spec).*
-*Grounded against `main` (`2ef551ea`, post-`SYS-69`..`SYS-74`). No kernel, kext, or tooling code is changed by this document.*
+*Status: **Stage 1 (v2-compatible prep) complete on `main`; Stage 2 (breaking v3 cutover) draft for owner review** ([SYS-79](../tasks/SYS-79.md)).*
+*Originally grounded against `main` (`2ef551ea`, post-`SYS-69`..`SYS-74`); status tables synced to `main` (`e6b32321`, post-`SYS-79a..e` / `SYS-80` / `SYS-82` / `SYS-83` / `SYS-78` Phase 4). The v3 design specification itself is unchanged.*
 
 ---
 
 ## 1. Executive Summary & What KPI ABI v2 Already Solved
 
-### 1.1 Post-`SYS-69`..`SYS-74` Baseline (`main` `2ef551ea`)
+### 1.1 Post-`SYS-69`..`SYS-83` Baseline (`main` `e6b32321`)
 
-KPI ABI v2 (`NAMI_KPI_ABI_VERSION = 2u`, introduced in `SYS-56`) and its non-breaking Tier A (`SYS-69`..`SYS-71`) and Tier B (`SYS-72`..`SYS-74`) hardening eliminated most of the pain points that originally motivated a v3 redesign:
+KPI ABI v2 (`NAMI_KPI_ABI_VERSION = 2u`, introduced in `SYS-56`), its non-breaking Tier A (`SYS-69`..`SYS-71`) and Tier B (`SYS-72`..`SYS-74`) hardening, and the completed Stage-1 portability milestones (`SYS-79a..e`, `SYS-80`, `SYS-82`, `SYS-83`, and `SYS-78` Phases 1–4) brought **100% of Qualcomm, Exynos, and peripheral driver/profile kexts to `class = "portable"` KPI ABI v2 with `xnu_init = 0 B`, `0` `.cpp` files in kexts, and `0` `layer-audit` violations** — leaving only the 2 generic OSS base kexts (`NamiCoreCrypto` and `NamiAMFI`) as pure-C `build-bound`:
 
-| Milestone | What landed compatibly in KPI ABI v2 | Verified current codebase state (`2ef551ea`) |
+| Milestone | What landed compatibly in KPI ABI v2 | Verified current codebase state (`e6b32321`) |
 |---|---|---|
 | **SYS-61 / SYS-64** | Two-class kext policy (`portable` vs `build-bound`), closed KPI allowlist, versioned platform ABI (`__DATA_CONST,__nami_plat_abi`), boot dependency bitmask (`dep_mask`) | `NAMI_KEXT_F_{PLATFORM,BUILD_BOUND,PORTABLE}` in 96 B `nami_kext_meta`; transitive boot dependency refusal in `core/nami_kext.c` |
 | **SYS-67** | Extracted `NamiAccelerator.cpp` (`IOAcceleratorES`) into generic `iokit/Kernel/arm/nami/` behind `struct nami_gpu_accel_ops` (`core/nami_gpu.h`) | `QcomAdrenoA6xx` is 100% pure C (5 `.c` files, 0 `.cpp` files) |
-| **SYS-69** | Portable KPI wrappers (`nami_kpi_alloc*`, `nami_kpi_{mtx,rw,spin}_*`, `nami_kpi_sysctl_add_*`, `nami_kpi_kmem_*`, `nami_kpi_alloc_contig`, `nami_kpi_cpu_xcall`, `nami_kpi_thread_bind_cpu`, `nami_kpi_vfs_context_kernel`, `nami_kpi_sleep_leeway_ms`) and panic-safe kext address attribution (`nami_kext_addr_info`) | **11 of 27** registry kexts are `portable` (`depends = []`): all 3 SoC data profiles + all 8 board peripheral IC kexts (including `NamiPMICQcom`) |
-| **SYS-70** | Vendor-neutral brokers (`nami_iommu.h`, `nami_clk.h`, `nami_pd.h`, `nami_mbox.h`, `nami_phy.h`, `nami_uart_ops` in `nami_bus.h`) and 3-layer DMA boundary documentation | 6 new `void *ctx` brokers in `core/` |
+| **SYS-69** | Portable KPI wrappers (`nami_kpi_alloc*`, `nami_kpi_{mtx,rw,spin}_*`, `nami_kpi_sysctl_add_*`, `nami_kpi_kmem_*`, `nami_kpi_alloc_contig`, `nami_kpi_cpu_xcall`, `nami_kpi_thread_bind_cpu`, `nami_kpi_vfs_context_kernel`, `nami_kpi_sleep_leeway_ms`) and panic-safe kext address attribution (`nami_kext_addr_info`) | All 3 original SoC profiles + 8 board peripheral kexts promoted first; later expanded to **44 of 46** registry kexts |
+| **SYS-70** | Vendor-neutral brokers (`nami_iommu.h`, `nami_clk.h`, `nami_pd.h`, `nami_mbox.h`, `nami_phy.h`, `nami_uart_ops` in `nami_bus.h`) and 3-layer DMA boundary documentation | 6 `void *ctx` brokers in `core/` (plus `nami_regmap.h` and `nami_adc.h` added in `SYS-79e`) |
 | **SYS-71** | Semantic startup phases (`NAMI_PHASE_PROFILE`..`NAMI_PHASE_LATE`) and opt-in deferred probe (`NAMI_STARTUP_PROBABLE_ENTRY`, `NAMI_PROBE_DEFER = 517`) | Reuses frozen 32 B `struct nami_startup_entry` (`flags` field) |
-| **SYS-72** | Split monolithic `QcomSoC` into granular IP blocks and cleared all legacy `layer-audit.allow` entries | **27** registry kexts (**25** on Pixel 5 `redfin`: 2 base, 1 profile, 14 `Qcom*`, 8 peripheral); **2** platform kexts (`QcomSoC`, `QcomIPC`); **0** `layer-audit.allow` exemptions |
-| **SYS-73** | Closed & soft-deprecated `tools/nami-core.exports`, added `nami-kext-link.py --strict`, marked `nami.*` sysctl parents `SYSCTL_EXTENSIBLE_NODE`, added vendor-neutral `nami_bio_*` / `nami_tee_fs_ops` aliases | **781** total exports = **609 active** + **172 `[deprecated]`**; zero in-tree kexts import `[deprecated]` symbols |
-| **SYS-74** | Multi-instance phandle-routed providers (`NAMI_ABI_COPY_SLOTS` raised to 32, +34 provider exports) and DWARF type-layout ABI hashing (`NAMI_BUILD_ID_KIND_ABI_HASH = 2`, 8,192-entry / 192 KiB `__DATA_CONST,__nami_kabi` table + early-boot FIPS 180-4 SHA-256 in `nami_kext_build_id.h`) | `build-bound` kexts survive `.c`-only kernel rebuilds even when `LC_UUID` changes |
+| **SYS-72** | Split monolithic `QcomSoC` into granular IP blocks and cleared all legacy `layer-audit.allow` entries | **0** `layer-audit.allow` exemptions; **0** `layer-audit` violations (`hw`/`weak`/`link`) |
+| **SYS-73** | Closed & soft-deprecated `tools/nami-core.exports`, added `nami-kext-link.py --strict`, marked `nami.*` sysctl parents `SYSCTL_EXTENSIBLE_NODE`, added vendor-neutral `nami_bio_*` / `nami_tee_fs_ops` aliases | **842** total exports = **643 active** + **199 `[deprecated]`** (after `SYS-79a..e` additions & deprecations); zero in-tree kexts import `[deprecated]` symbols |
+| **SYS-74** | Multi-instance phandle-routed providers (`NAMI_ABI_COPY_SLOTS` raised to 32, +34 provider exports) and DWARF type-layout ABI hashing (`NAMI_BUILD_ID_KIND_ABI_HASH = 2`, 8,192-entry / 192 KiB `__DATA_CONST,__nami_kabi` table + early-boot FIPS 180-4 SHA-256 in `nami_kext_build_id.h`) | `NamiCoreCrypto` and `NamiAMFI` (`build-bound`) survive `.c`-only kernel rebuilds even when `LC_UUID` changes |
+| **SYS-79a / SYS-79b / SYS-79c** | Retired last caller of `nami_kpi_thread_bind()` (soft-deprecated); extracted all 5 remaining `.cpp` shells (`NamiVenus.cpp`, `NamiM2Scaler.cpp`, `NamiAMFI.cpp`, `NamiEntitlements.cpp`, `NamiFramebuffer.cpp`) into base `iokit/Kernel/arm/nami/` behind `core/` ops tables | **0 `.cpp` files** across all 46 kexts (**100% pure C**); `QcomCamera`, `QcomVenus`, `QcomDisplayMDSS`, and `NamiAMFI` decoupled from C++ `OSMetaClass` vtables |
+| **SYS-79e** | Added bus-agnostic `core/nami_regmap.h` and `core/nami_adc.h` (+27 active exports); migrated all 7 `nami_pmic_*` consumers; soft-deprecated all 26 SPMI-shaped `_nami_pmic_*` exports | **0 active** `_nami_pmic_*` exports; all 26 moved to `[deprecated]` |
+| **SYS-79d / SYS-80 / SYS-82 / SYS-83 / SYS-78** | Migrated every Qualcomm IP kext off `FROM_MACROS` (`SYSCTL_*`/`LCK_*_DECLARE`/`kalloc_*`) and private XNU headers to `SYS-69` portable wrappers; added portable pure-C Exynos/Tensor (`GS201`) & Adreno 7xx/SM8450–SM8650 kexts | **46** registry kexts (**26** verified on Pixel 5 `redfin`, 6 device packs total): **44/46 `class = "portable"`** (**100% of Qualcomm, Exynos, and peripheral driver/profile kexts**: 8 `data/qcom`, 18 `soc/qcom`, 7 `soc/exynos`, 11 `periph/`, all `xnu_init = 0 B`, **3** platform kexts `QcomSoC`/`QcomIPC`/`ExynosSoC`); only **2** generic OSS base kexts (`NamiCoreCrypto`, `NamiAMFI`) remain pure-C `build-bound` |
 
-### 1.2 Triage: What Can Still Land Compatibly in v2 vs. What Genuinely Requires v3
+### 1.2 Triage: Completed v2 Stage-1 Prep vs. What Genuinely Requires v3
 
-Per the `SYS-79` **"Stop and report if"** rule, auditing `main` (`2ef551ea`) reveals **four items originally grouped under v3 that can actually be executed compatibly in KPI ABI v2 right now** without waiting for a breaking bump:
+Per the `SYS-79` **"Stop and report if"** rule, the original audit of `main` (`2ef551ea`) identified **four items that could execute compatibly in KPI ABI v2** without waiting for a breaking bump. **All four are now complete and merged on `main` (`e6b32321`):**
 
-| Work item | v2-compatible now? | Why / what waits for v3 |
+| Work item | v2 status (`e6b32321`) | What landed in v2 vs. what waits for Stage 2 (v3) |
 |---|---|---|
-| **Retire last caller of `nami_kpi_thread_bind()`** | **Yes (migrate + soft-deprecate in v2)** | `nami_kpi_thread_bind_cpu(int cpu)` already exists (`SYS-69`). Only **1 caller** remains in the entire repo (`xnu/src/iokit/Kernel/arm/nami/qcom/NamiFramebuffer.cpp:3194`). Migrating it and moving `_nami_kpi_thread_bind` to `[deprecated]` is 100% v2-compatible; only **hard deletion** waits for v3. |
-| **Extract remaining C++ `OSMetaClass` shells out of driver kexts** | **Yes (extraction in v2; hard ban in v3)** | Only **3** of 27 kexts still contain `.cpp` files (**5** files total, mirroring `SYS-67`'s `NamiAccelerator.cpp` extraction). Moving `NamiVenus.cpp` (443 L, already calling `core/nami_video.h`), `NamiM2Scaler.cpp` (2,279 L), `NamiFramebuffer.cpp` (13,939 L), and `NamiAMFI.cpp`/`NamiEntitlements.cpp` (286 L) into generic `iokit/Kernel/arm/nami/` behind additive `core/` ops tables is 100% v2-compatible. Only **dropping `sec_mod_init` and forbidding C++ kexts in the toolchain** requires v3. |
-| **Convert `Qcom*` `build-bound` kexts off `SYSCTL_*` / `LCK_*_DECLARE` / `kalloc_type`** | **Yes (migration + soft-deprecation in v2)** | All `SYS-69` portable wrappers and `SYSCTL_EXTENSIBLE_NODE` (`SYS-73`) already exist. Migrating the 15 `Qcom*`/base kexts off 359 static `SYSCTL_*`, 97 `LCK_*_DECLARE`, 5 `TUNABLE`, and 245 `kalloc_*` sites — and soft-deprecating the remaining **10 active `_sysctl__nami_*_children`** exports — is 100% v2-compatible. Only **hard-removing `_sysctl__nami_*_children` and `FROM_MACROS`** requires v3. |
-| **Add bus-agnostic PMIC/regmap interface** | **Additive in v2; retirement in v3** | New `core/nami_regmap.h` + functional sub-interfaces can be added in v2, but **deleting** the 26 Qualcomm-SPMI-shaped `_nami_pmic_*` exports and `nami_pmic_ops` requires v3. |
+| **Retire last caller of `nami_kpi_thread_bind()`** | **Done in v2 (`SYS-79a`, `bd8e985e`)** | Migrated `NamiFramebuffer.cpp` to `nami_kpi_thread_bind_cpu()` and moved `_nami_kpi_thread_bind` to `[deprecated]`. Only **hard deletion** waits for v3. |
+| **Extract remaining C++ `OSMetaClass` shells out of driver kexts** | **Done in v2 (`SYS-79a..c`, `bd8e985e`, `d164c7af`)** | All 5 `.cpp` files (`NamiVenus`, `NamiM2Scaler`, `NamiAMFI`/`NamiEntitlements`, `NamiFramebuffer`) extracted into base `iokit/Kernel/arm/nami/`; **0 `.cpp` files remain in any kext**. Only **dropping `sec_mod_init` and forbidding C++ kexts in the toolchain** waits for v3. |
+| **Convert all driver kexts off `SYSCTL_*` / `LCK_*_DECLARE` / `kalloc_type`** | **Done in v2 (`SYS-79d`, `SYS-80`, `SYS-82`, `SYS-83`: `01841f3d`, `7f8430e1`, `02793f03`, `b4cef967`)** | **100% of Qualcomm, Exynos, and peripheral driver/profile kexts (44/46)** are now `class = "portable"` with `xnu_init = 0 B` and zero `FROM_MACROS`. Only **hard-removing the 10 `_sysctl__nami_*_children` exports and `FROM_MACROS`** waits for v3. |
+| **Add bus-agnostic PMIC/regmap interface** | **Done in v2 (`SYS-79e`, `f26db3c8`)** | Added `core/nami_regmap.h` and `core/nami_adc.h`, migrated all 7 consumers, and soft-deprecated all 26 `_nami_pmic_*` exports. Only **hard deletion** of `_nami_pmic_*` and `nami_pmic_ops` waits for v3. |
 
 The **seven items that genuinely require a breaking `NAMI_KPI_ABI_VERSION = 3` bump** are:
 
@@ -434,9 +437,11 @@ Replace `core/nami_pmic.h`'s SPMI-specific `nami_pmic_ops` and `nami_pmic_provid
 
 ## 5. Eliminating C++ `OSMetaClass` Coupling in Driver Kexts
 
-### 5.1 Complete Inventory of C++ in Kexts (`main` `2ef551ea`)
+### 5.1 Complete Inventory of C++ in Kexts (`2ef551ea` Baseline → `e6b32321`: **0 `.cpp` Files Remaining**)
 
-Out of **27** kexts in `kexts/`, only **3** contain C++ sources (**5 `.cpp` files**, **16,947 LOC**, **12 `OSDefineMetaClassAndStructors` classes**):
+> **Stage-1 completion update (`e6b32321`):** All **5 `.cpp` files** below were extracted into generic base `iokit/Kernel/arm/nami/` in `SYS-79a` (`NamiVenus.cpp`), `SYS-79b` (`NamiM2Scaler.cpp`, `NamiAMFI.cpp`, `NamiEntitlements.cpp`, merged at `bd8e985e`), and `SYS-79c` (`NamiFramebuffer.cpp`, merged at `d164c7af`). **All 46 registry kexts are now 100% pure C with 0 `OSMetaClass` classes.** The historical `2ef551ea` inventory table below is preserved for traceability.
+
+At the original `2ef551ea` baseline, out of **27** kexts in `kexts/`, only **3** contained C++ sources (**5 `.cpp` files**, **16,947 LOC**, **12 `OSDefineMetaClassAndStructors` classes**):
 
 | Kext | Class today | `.cpp` files (LOC) | `OSMetaClass` classes defined | Why it is currently `build-bound` |
 |---|---|---|---|---|
@@ -474,9 +479,11 @@ Once those 5 `.cpp` files are extracted:
 2. **`tools/mk-nami-kext.py`:** For `kpi_abi_version >= 3`, reject `.cpp`/`.cc`/`.cxx`/`.mm` source files and remove `-fapple-kext` / `-std=gnu++20` kext compilation paths.
 3. **`tools/nami-kext-link.py`:** For v3 kexts, forbid `_ZN*` / `__Z*` C++-mangled imports (excluding nothing) so no kext can silently re-introduce `OSMetaClass` / `OSObject` ABI coupling.
 
-### 5.5 Bonus: Remaining Pure-C `build-bound` Kexts After C++ Elimination
+### 5.5 Bonus: Remaining Pure-C `build-bound` Kexts After Stage-1 Portability Milestones (`e6b32321`)
 
-Auditing all **16** currently `build-bound` kexts on `main` (`2ef551ea`) reveals why the 13 pure-C ones are still `build-bound`:
+> **Stage-1 completion update (`e6b32321`):** Following `SYS-79d` (`01841f3d`), `SYS-80` (`7f8430e1`), `SYS-82` (`02793f03`), `SYS-83` (`b4cef967`), and `SYS-78` Phases 1–4 (`009f9d16`), **all 44 Qualcomm, Exynos, and peripheral driver/profile kexts (100% of driver/profile kexts across 46 registry kexts) are now `class = "portable"` KPI ABI v2 with `xnu_init = 0 B` and `0` `layer-audit` violations**. Only the **2 generic OSS base kexts** (`NamiCoreCrypto` and `NamiAMFI`, both pure C) remain `class = "build-bound"`, validated via `NAMI_BUILD_ID_KIND_ABI_HASH = 2`.
+
+At the original `2ef551ea` baseline, the **16** `build-bound` kexts broke down as follows (all driver rows now **Done — promoted to `portable`**):
 
 | Group | Kexts | Primary remaining blockers | Can become `portable`? |
 |---|---|---|---|
@@ -551,30 +558,32 @@ Full runtime symbol linking (Model 3) carries two major hidden costs on NamiOS:
 
 Splitting into **Stage 1 (v2-compatible prep — zero ABI break, can start immediately)** and **Stage 2 (v3 breaking cutover — gated on owner go-ahead)** minimizes flag-day diff size and risk:
 
-#### Stage 1 — v2-Compatible Prep Slices (No `NAMI_KPI_ABI_VERSION` Bump)
+#### Stage 1 — v2-Compatible Prep Slices (**Complete & Merged on `main` `e6b32321`**, No `NAMI_KPI_ABI_VERSION` Bump)
 
-| Slice | Scope | Effort | Risk | Verification target |
-|---|---|---|---|---|
-| **SYS-79a** | Migrate `NamiFramebuffer.cpp:3194` off `nami_kpi_thread_bind()` → `nami_kpi_thread_bind_cpu()`, soft-deprecate `_nami_kpi_thread_bind`; move `NamiVenus.cpp` (443 L) into base `iokit/Kernel/arm/nami/` (`QcomCameraVenus` becomes 100% pure C) | S (0.5 d) | Low | `verified (userland)` (display + VideoToolbox decode on Pixel 5) |
-| **SYS-79b** | Extract `NamiM2Scaler.cpp` C++ shell into base `iokit/Kernel/arm/nami/` behind additive `core/nami_m2scaler.h` (`QcomDisplayMDSS` drops 2,279 L of C++) and move `NamiAMFI.cpp`/`NamiEntitlements.cpp` C++ shells behind `core/nami_amfi.h` | M (2–3 d) | Medium | `verified (userland)` (M2Scaler + AMFI/entitlements/SpringBoard boot) |
-| **SYS-79c** | Extract `NamiFramebuffer.cpp` (13,939 L) Apple `IOMobileFramebuffer`/`AppleCLCD`/`AppleARMBacklight` shell into base `iokit/Kernel/arm/nami/` behind expanded `core/nami_display.h` (`QcomDisplayMDSS` becomes 100% pure C — **0 `.cpp` files left in any kext**) | XL (1–2 wk) | High | `verified (userland)` + visual check (`pa27 shot --panel`, 90 Hz UBWC scanout + sleep/wake) |
-| **SYS-79d** | Migrate remaining 15 `build-bound` kexts off static `SYSCTL_*` (359 sites), `LCK_*_DECLARE` (97 sites), `TUNABLE` (5 sites), and `kalloc_*` (245 sites) to `SYS-69` portable wrappers; soft-deprecate the 10 active `_sysctl__nami_*_children` exports; promote eligible `Qcom*` kexts (`QcomPMU`, `QcomSMMU`, `QcomThermal`, `QcomUSB`, `QcomStorageUFS`, `QcomQSEE`, …) to `class = "portable"` | L (4–5 d, parallelizable per kext) | Low–Med | `verified (userland)` per kext via `pa27 kext-cycle` |
-| **SYS-79e** | Add `core/nami_regmap.h` and `core/nami_adc.h` additively in v2; register per-PMIC SPMI regmaps in `QcomSoC` and migrate the 7 `nami_pmic_*` consumers (`nami_charger`, `nami_qcom_qg`, `nami_keys`, `nami_periph_haptic`, `nami_torch`, `nami_cs35l41`, `nami_qcom_platform`); soft-deprecate `_nami_pmic_*` | M (2–3 d) | Medium | `verified (userland)` (charging, battery SOC, power/vol keys, torch, haptics, reboot) |
+All Stage-1 prep slices (`SYS-79a..e`) plus the follow-on portability promotions (`SYS-80`, `SYS-82`, `SYS-83`) are **complete and merged on `main`**: **44/46** registry kexts (**100% of Qualcomm, Exynos, and peripheral driver/profile kexts**) are now `class = "portable"` KPI ABI v2 with `xnu_init = 0 B`, **0** `.cpp` files in kexts, and **0** `layer-audit` violations (leaving only `NamiCoreCrypto` and `NamiAMFI` as pure-C `build-bound`).
 
-#### Stage 2 — KPI ABI v3 Breaking Cutover Slices (Gated on Owner Approval)
+| Slice | Status (`e6b32321`) | Scope | Effort | Risk | Verification target |
+|---|---|---|---|---|---|
+| **SYS-79a** | **Done** (`bd8e985e`) | Migrated `NamiFramebuffer.cpp:3194` off `nami_kpi_thread_bind()` → `nami_kpi_thread_bind_cpu()`, soft-deprecated `_nami_kpi_thread_bind`; moved `NamiVenus.cpp` (443 L) into base `iokit/Kernel/arm/nami/` (`QcomVenus` pure C) | S (0.5 d) | Low | `verified (userland)` (display + VideoToolbox decode on Pixel 5) |
+| **SYS-79b** | **Done** (`bd8e985e`) | Extracted `NamiM2Scaler.cpp` C++ shell into base `iokit/Kernel/arm/nami/` behind additive `core/nami_m2scaler.h` and moved `NamiAMFI.cpp`/`NamiEntitlements.cpp` C++ shells behind `core/nami_amfi.h` | M (2–3 d) | Medium | `verified (userland)` (M2Scaler + AMFI/entitlements/SpringBoard boot) |
+| **SYS-79c** | **Done** (`d164c7af`) | Extracted `NamiFramebuffer.cpp` (13,939 L) Apple `IOMobileFramebuffer`/`AppleCLCD`/`AppleARMBacklight` shell into base `iokit/Kernel/arm/nami/` behind expanded `core/nami_display.h` (`QcomDisplayMDSS` pure C — **0 `.cpp` files left in any kext**) | XL (1–2 wk) | High | `verified (userland)` + visual check (`pa27 shot --panel`, 90 Hz UBWC scanout + sleep/wake) |
+| **SYS-79d + SYS-80 + SYS-82 + SYS-83** | **Done** (`01841f3d`, `7f8430e1`, `02793f03`, `b4cef967`) | Migrated all `Qcom*` IP kexts off static `SYSCTL_*`, `LCK_*_DECLARE`, `TUNABLE`, and `kalloc_*` to `SYS-69` portable wrappers; promoted **100% of Qualcomm IP kexts** (`QcomThermal`, `QcomSMMU`, `QcomQSEE`, `QcomPMU`, `QcomStorageUFS`, `QcomUSB`, `QcomDisplayMDSS`, `QcomSoC`, `QcomVenus`, `QcomCamera`, `QcomAdrenoA6xx`, `QcomIPC`, `QcomWCN399x`, `QcomAudioADSP`, `QcomModemIPA`, plus `QcomAdrenoA7xx`/`QcomMHI`/`QcomPCIeDWC`) alongside Exynos (`SYS-78`) and peripheral kexts to `class = "portable"` (`xnu_init = 0 B`, **44/46** portable; only `NamiCoreCrypto`/`NamiAMFI` remain `build-bound`) | L (4–5 d) | Low–Med | `verified (userland)` on Pixel 5 + host-only multi-SoC builds |
+| **SYS-79e** | **Done** (`f26db3c8`) | Added `core/nami_regmap.h` and `core/nami_adc.h` additively in v2 (+27 exports); registered per-PMIC SPMI regmaps in `QcomSoC` and migrated all 7 `nami_pmic_*` consumers (`nami_charger`, `nami_qcom_qg`, `nami_keys`, `nami_periph_haptic`, `nami_torch`, `nami_cs35l41`, `nami_qcom_platform`); soft-deprecated all 26 `_nami_pmic_*` exports (`tools/nami-core.exports` now 842 total: 643 active + 199 `[deprecated]`) | M (2–3 d) | Medium | `verified (userland)` (charging, battery SOC, power/vol keys, torch, haptics, reboot) |
+
+#### Stage 2 — KPI ABI v3 Breaking Cutover Slices (Remaining — Gated on Owner Approval)
 
 | Slice | Scope | Effort | Risk | Verification target |
 |---|---|---|---|---|
 | **SYS-79f** | **v3 Binary Container & Linker Cutover:** Implement `nami_kext_meta_v3` (144 B), `nami_kext_entry_v3` (288 B), `nami_kext_manifest_v3` (96 B), `uint16_t dep_indices[]` (`NAMI_KEXT_MAX_BUNDLED = 256u`), SHA-256 manifest integrity, drop `sec_mod_init` & linear `__DATA_CONST` magic scans, enforce pure-C kexts in `mk-nami-kext.py` & `nami-kext-link.py`, keep v2-only `inspect` error messaging in installer | M (3–4 d) | Medium | Host tests (`pytest` + `qemu-smoke.py`) + `verified (userland)` RAM boot on Pixel 5 |
-| **SYS-79g** | **v3 Core API Cleanup & Export Purge:** Flip `core/` to unified `-errno`, add `void *ctx` across all 41 remaining ops tables, delete 8 legacy duplicate ops structs, cut over `nami_dev_t` + unified `nami_kpi_dma_*`, hard-purge all 172 `[deprecated]` + 10 `_sysctl__*` + 13 singleton/superseded + 25 SPMI-PMIC exports and `RELEASED_COLLISIONS`, bump `NAMI_KPI_ABI_VERSION = 3u` and all 27 kexts to `3.0.0` | L (5–7 d) | High (broad mechanical churn) | Full `layer-audit.py --check`, `check-nami-abi.py --check`, `build-device-kexts.py --all-devices --check-sync`, `pa27 selftest` on Pixel 5 |
+| **SYS-79g** | **v3 Core API Cleanup & Export Purge:** Flip `core/` to unified `-errno`, add `void *ctx` across all remaining stateless ops tables, delete legacy duplicate ops structs, cut over `nami_dev_t` + unified `nami_kpi_dma_*`, hard-purge all 199 `[deprecated]` + 10 `_sysctl__*` + legacy singleton/superseded exports and `RELEASED_COLLISIONS`, bump `NAMI_KPI_ABI_VERSION = 3u` and all 46 registry kexts to `3.0.0` | L (5–7 d) | High (broad mechanical churn) | Full `layer-audit.py --check`, `check-nami-abi.py --check`, `build-device-kexts.py --all-devices --check-sync`, `pa27 selftest` on Pixel 5 |
 | **SYS-79h** *(Optional, v3.1)* | **Compact KASLR Slide-Fixup Table (`__nami_reloc`):** Emit slide-only fixups in `nami-kext-link.py` and apply `+= kaslr_slide` in `nami_kext_early_init()` when `NAMI_KEXT_MANIFEST_F_PIC` is set | S–M (2 d) | Low | Host unit tests + slid-VA `qemu-smoke.py` + Pixel 5 boot |
 
 ---
 
 ## 8. Open Decisions for Owner Review
 
-1. **Greenlight Stage 1 (v2-compatible prep) independently of v3?**
-   - `SYS-79a` (`NamiVenus` + `nami_kpi_thread_bind`), `SYS-79b` (`NamiM2Scaler` + `NamiAMFI`), `SYS-79c` (`NamiFramebuffer`), `SYS-79d` (`Qcom*` macro cleanup → `portable`), and `SYS-79e` (`nami_regmap` / `nami_adc`) all deliver immediate multi-SoC and maintainability wins in KPI ABI v2 with **zero** breaking bump.
+1. **Stage 1 (v2-compatible prep) — Completed (`e6b32321`):**
+   - `SYS-79a` (`NamiVenus` + `nami_kpi_thread_bind`), `SYS-79b` (`NamiM2Scaler` + `NamiAMFI`), `SYS-79c` (`NamiFramebuffer`), `SYS-79d` + `SYS-80`/`SYS-82`/`SYS-83` (100% of Qualcomm/Exynos/peripheral driver & profile kexts → `class = "portable"`, `xnu_init = 0 B`, 44/46 portable), and `SYS-79e` (`nami_regmap` / `nami_adc`) are all merged on `main`. Only **Stage 2** (breaking `NAMI_KPI_ABI_VERSION = 3` cutover, Decisions #2–#5 below) remains open for a future owner-approved release boundary.
 2. **Confirm flag-day v3 cutover policy (no dual v2+v3 runtime in `core/`):**
    - Confirm that the kernel loader only accepts v3 manifests on v3 kernels (while `nami-kext-link.py` / installer detect v2 `.kext` files and print a clear upgrade message).
 3. **Confirm target window for Stage 2 (`NAMI_KPI_ABI_VERSION = 3`):**

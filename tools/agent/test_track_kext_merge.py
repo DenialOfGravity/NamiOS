@@ -401,6 +401,440 @@ class TrackKextMergeCheckTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn("not bundled", msg)
 
+    def _add_modem_ipa_kext(self, repo: Path) -> None:
+        (repo / "kexts/soc/qcom/QcomModemIPA").mkdir(parents=True, exist_ok=True)
+        (repo / "kexts/soc/qcom/QcomModemIPA/kext.toml").write_text(
+            '[kext]\nname = "QcomModemIPA"\nversion = "2.0.0"\nkpi_abi_version = 2\n'
+            'sources = ["xnu/src/bsd/dev/nami/qcom/nami_ipa.c"]\n',
+            encoding="utf-8",
+        )
+        (repo / "xnu/src/bsd/dev/nami/qcom/nami_ipa.h").write_text(
+            "#pragma once\nint ipa_init(void);\n",
+            encoding="utf-8",
+        )
+        (repo / "xnu/src/bsd/dev/nami/qcom/nami_ipa.c").write_text(
+            '#include "nami_ipa.h"\nint ipa_init(void) { return 1; }\n',
+            encoding="utf-8",
+        )
+
+    def test_kext_only_pr_editing_and_adding_private_qcom_headers_passes(self):
+        with tempfile.TemporaryDirectory(prefix="agt20-ipa-hdr-") as td:
+            repo, pf, _ = self._init_repo(Path(td))
+            self._add_modem_ipa_kext(repo)
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "add QcomModemIPA baseline")
+            base_sha = self._git(repo, "rev-parse", "HEAD")
+
+            self._git(repo, "checkout", "-b", "task/TEL-09")
+            (repo / "xnu/src/bsd/dev/nami/qcom/nami_ipa_ipv6.h").write_text(
+                "#pragma once\nstatic inline int ipa_ipv6_ok(void) { return 1; }\n",
+                encoding="utf-8",
+            )
+            (repo / "xnu/src/bsd/dev/nami/qcom/nami_ipa.h").write_text(
+                '#pragma once\n#include "nami_ipa_ipv6.h"\nint ipa_init(void);\n',
+                encoding="utf-8",
+            )
+            (repo / "xnu/src/bsd/dev/nami/qcom/nami_ipa.c").write_text(
+                '#include "nami_ipa.h"\n#include "nami_ipa_ipv6.h"\nint ipa_init(void) { return ipa_ipv6_ok(); }\n',
+                encoding="utf-8",
+            )
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "TEL-09: add nami_ipa_ipv6.h and update nami_ipa.{c,h}")
+            c1 = self._git(repo, "rev-parse", "HEAD")
+
+            # Stale QcomModemIPA at base_sha must still be refused
+            km_stale = {
+                "schema_version": 1,
+                "image": "r27-tel09-stale",
+                "device": "redfin",
+                "dirty": False,
+                "kexts": [
+                    {
+                        "name": "QcomModemIPA",
+                        "filename": "QcomModemIPA.kext",
+                        "sha256": "c" * 64,
+                        "git_sha": base_sha,
+                        "dirty": False,
+                        "sources": ["xnu/src/bsd/dev/nami/qcom/nami_ipa.c"],
+                    },
+                ],
+            }
+            self._record_verified_image(pf, "r27-tel09-stale", base_sha, "2027-01-02T01:00:00", kexts_manifest=km_stale)
+            ok, msg = self._run_merge_check(repo, pf, "TEL-09", c1)
+            self.assertFalse(ok)
+            self.assertIn("REFUSED", msg)
+            self.assertIn("QcomModemIPA", msg)
+
+            # Older base kernel + cleanly rebuilt QcomModemIPA@c1 must PASS with zero false base-kernel files
+            km_ok = {
+                "schema_version": 1,
+                "image": "r27-tel09-ok",
+                "device": "redfin",
+                "dirty": False,
+                "kexts": [
+                    {
+                        "name": "QcomModemIPA",
+                        "filename": "QcomModemIPA.kext",
+                        "sha256": "d" * 64,
+                        "git_sha": c1,
+                        "dirty": False,
+                        "sources": ["xnu/src/bsd/dev/nami/qcom/nami_ipa.c"],
+                    },
+                ],
+            }
+            self._record_verified_image(pf, "r27-tel09-ok", base_sha, "2027-01-02T01:05:00", kexts_manifest=km_ok)
+            ok, msg = self._run_merge_check(repo, pf, "TEL-09", c1)
+            self.assertTrue(ok, msg)
+            self.assertIn("r27-tel09-ok", msg)
+            self.assertIn(f"QcomModemIPA@{c1[:8]}", msg)
+            self.assertIn("3 kext files", msg)
+
+    def test_transitive_kext_header_and_periph_header_pass(self):
+        with tempfile.TemporaryDirectory(prefix="agt20-trans-hdr-") as td:
+            repo, pf, _ = self._init_repo(Path(td))
+            (repo / "xnu/src/bsd/dev/nami/periph/nami_panel_detail.h").write_text(
+                "#pragma once\n#define PANEL_REV 1\n",
+                encoding="utf-8",
+            )
+            (repo / "xnu/src/bsd/dev/nami/periph/nami_panel_s6e3hc2.h").write_text(
+                '#pragma once\n#include "nami_panel_detail.h"\n',
+                encoding="utf-8",
+            )
+            (repo / "xnu/src/bsd/dev/nami/periph/nami_panel_s6e3hc2.c").write_text(
+                '#include "nami_panel_s6e3hc2.h"\nint panel_v = PANEL_REV;\n',
+                encoding="utf-8",
+            )
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "add transitive panel headers")
+            base_sha = self._git(repo, "rev-parse", "HEAD")
+
+            self._git(repo, "checkout", "-b", "task/TST-07")
+            (repo / "xnu/src/bsd/dev/nami/periph/nami_panel_detail.h").write_text(
+                "#pragma once\n#define PANEL_REV 2\n",
+                encoding="utf-8",
+            )
+            self._git(repo, "commit", "-am", "TST-07: bump transitive panel header")
+            c1 = self._git(repo, "rev-parse", "HEAD")
+
+            km = {
+                "schema_version": 1,
+                "image": "r27-panel-hdr",
+                "device": "redfin",
+                "dirty": False,
+                "kexts": [
+                    {
+                        "name": "NamiPanelS6E3HC2",
+                        "filename": "NamiPanelS6E3HC2.kext",
+                        "sha256": "a" * 64,
+                        "git_sha": c1,
+                        "dirty": False,
+                        "sources": ["xnu/src/bsd/dev/nami/periph/nami_panel_s6e3hc2.c"],
+                    },
+                ],
+            }
+            self._record_verified_image(pf, "r27-panel-hdr", base_sha, "2027-01-02T01:10:00", kexts_manifest=km)
+            ok, msg = self._run_merge_check(repo, pf, "TST-07", c1)
+            self.assertTrue(ok, msg)
+            self.assertIn(f"NamiPanelS6E3HC2@{c1[:8]}", msg)
+            self.assertIn("1 kext file", msg)
+
+    def test_core_header_and_base_included_qcom_header_remain_base_kernel(self):
+        with tempfile.TemporaryDirectory(prefix="agt20-base-hdr-") as td:
+            repo, pf, _ = self._init_repo(Path(td))
+            self._add_modem_ipa_kext(repo)
+            (repo / "xnu/src/bsd/dev/nami/core/nami_kpi.h").write_text(
+                "#pragma once\n#define KPI_VER 2\n",
+                encoding="utf-8",
+            )
+            (repo / "xnu/src/bsd/dev/nami/qcom/nami_leaked_leaf.h").write_text(
+                "#pragma once\n#define LEAK_V 1\n",
+                encoding="utf-8",
+            )
+            (repo / "xnu/src/bsd/dev/nami/qcom/nami_leaked_mid.h").write_text(
+                '#pragma once\n#include "nami_leaked_leaf.h"\n',
+                encoding="utf-8",
+            )
+            (repo / "xnu/src/bsd/dev/nami/core/nami_kpi.c").write_text(
+                '#include "nami_kpi.h"\n#include "../qcom/nami_leaked_mid.h"\nint kpi_v = KPI_VER + LEAK_V;\n',
+                encoding="utf-8",
+            )
+            (repo / "xnu/src/bsd/dev/nami/qcom/nami_ipa.c").write_text(
+                '#include "nami_ipa.h"\n#include "nami_leaked_leaf.h"\nint ipa_init(void) { return LEAK_V; }\n',
+                encoding="utf-8",
+            )
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "wire core header and base-included qcom header")
+            base_sha = self._git(repo, "rev-parse", "HEAD")
+
+            # Case A: editing core/nami_kpi.h MUST remain a base-kernel file
+            self._git(repo, "checkout", "-b", "task/TST-08")
+            (repo / "xnu/src/bsd/dev/nami/core/nami_kpi.h").write_text(
+                "#pragma once\n#define KPI_VER 3\n",
+                encoding="utf-8",
+            )
+            self._git(repo, "commit", "-am", "TST-08: edit core header")
+            c_core = self._git(repo, "rev-parse", "HEAD")
+
+            km_core = {
+                "schema_version": 1,
+                "image": "r27-core-oldbase",
+                "device": "redfin",
+                "dirty": False,
+                "kexts": [
+                    {
+                        "name": "QcomModemIPA",
+                        "filename": "QcomModemIPA.kext",
+                        "sha256": "e" * 64,
+                        "git_sha": c_core,
+                        "dirty": False,
+                        "sources": ["xnu/src/bsd/dev/nami/qcom/nami_ipa.c"],
+                    },
+                ],
+            }
+            self._record_verified_image(pf, "r27-core-oldbase", base_sha, "2027-01-02T01:15:00", kexts_manifest=km_core)
+            ok, msg = self._run_merge_check(repo, pf, "TST-08", c_core)
+            self.assertFalse(ok)
+            self.assertIn("base-kernel file(s) differ", msg)
+            self.assertIn("nami_kpi.h", msg)
+
+            # Case B: editing qcom/nami_leaked_leaf.h (transitively included by core/nami_kpi.c)
+            # MUST remain a base-kernel file even though QcomModemIPA also includes it and was rebuilt!
+            self._git(repo, "checkout", "-b", "task/TST-09", base_sha)
+            (repo / "xnu/src/bsd/dev/nami/qcom/nami_leaked_leaf.h").write_text(
+                "#pragma once\n#define LEAK_V 2\n",
+                encoding="utf-8",
+            )
+            self._git(repo, "commit", "-am", "TST-09: edit qcom header transitively included by core")
+            c_leak = self._git(repo, "rev-parse", "HEAD")
+
+            km_leak = {
+                "schema_version": 1,
+                "image": "r27-leak-oldbase",
+                "device": "redfin",
+                "dirty": False,
+                "kexts": [
+                    {
+                        "name": "QcomModemIPA",
+                        "filename": "QcomModemIPA.kext",
+                        "sha256": "f" * 64,
+                        "git_sha": c_leak,
+                        "dirty": False,
+                        "sources": ["xnu/src/bsd/dev/nami/qcom/nami_ipa.c"],
+                    },
+                ],
+            }
+            self._record_verified_image(pf, "r27-leak-oldbase", base_sha, "2027-01-02T01:20:00", kexts_manifest=km_leak)
+            ok, msg = self._run_merge_check(repo, pf, "TST-09", c_leak)
+            self.assertFalse(ok)
+            self.assertIn("base-kernel file(s) differ", msg)
+            self.assertIn("nami_leaked_leaf.h", msg)
+
+            # Rebuilding the base kernel at c_leak allows it to pass
+            self._record_verified_image(pf, "r27-leak-newbase", c_leak, "2027-01-02T01:25:00", kexts_manifest=km_leak)
+            ok, msg = self._run_merge_check(repo, pf, "TST-09", c_leak)
+            self.assertTrue(ok, msg)
+
+    def test_header_included_by_two_kexts_maps_to_both(self):
+        with tempfile.TemporaryDirectory(prefix="agt20-two-kexts-") as td:
+            repo, pf, _ = self._init_repo(Path(td))
+            self._add_modem_ipa_kext(repo)
+            # QcomSoC (nami_geni.c) ALSO includes nami_ipa.h -> shared by QcomModemIPA + QcomSoC
+            (repo / "xnu/src/bsd/dev/nami/qcom/nami_geni.c").write_text(
+                '#include "nami_ipa.h"\nint geni_v = 1;\n',
+                encoding="utf-8",
+            )
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "share nami_ipa.h between QcomModemIPA and QcomSoC")
+            base_sha = self._git(repo, "rev-parse", "HEAD")
+
+            self._git(repo, "checkout", "-b", "task/TST-10")
+            (repo / "xnu/src/bsd/dev/nami/qcom/nami_ipa.h").write_text(
+                "#pragma once\nint ipa_init(void);\nint ipa_v2(void);\n",
+                encoding="utf-8",
+            )
+            self._git(repo, "commit", "-am", "TST-10: update shared qcom header")
+            c1 = self._git(repo, "rev-parse", "HEAD")
+
+            # Only QcomModemIPA rebuilt; QcomSoC is still at base_sha -> MUST BE REFUSED
+            km_one_stale = {
+                "schema_version": 1,
+                "image": "r27-two-one-stale",
+                "device": "redfin",
+                "dirty": False,
+                "kexts": [
+                    {
+                        "name": "QcomModemIPA",
+                        "filename": "QcomModemIPA.kext",
+                        "sha256": "1" * 64,
+                        "git_sha": c1,
+                        "dirty": False,
+                        "sources": ["xnu/src/bsd/dev/nami/qcom/nami_ipa.c"],
+                    },
+                    {
+                        "name": "QcomSoC",
+                        "filename": "QcomSoC.kext",
+                        "sha256": "2" * 64,
+                        "git_sha": base_sha,
+                        "dirty": False,
+                        "sources": ["xnu/src/bsd/dev/nami/qcom/nami_geni.c"],
+                    },
+                ],
+            }
+            self._record_verified_image(pf, "r27-two-one-stale", base_sha, "2027-01-02T01:30:00", kexts_manifest=km_one_stale)
+            ok, msg = self._run_merge_check(repo, pf, "TST-10", c1)
+            self.assertFalse(ok)
+            self.assertIn("QcomSoC", msg)
+            self.assertIn("nami_ipa.h", msg)
+
+            # Only QcomModemIPA bundled (QcomSoC omitted) -> MUST BE REFUSED as unbundled
+            km_one_missing = {
+                "schema_version": 1,
+                "image": "r27-two-one-missing",
+                "device": "redfin",
+                "dirty": False,
+                "kexts": [
+                    {
+                        "name": "QcomModemIPA",
+                        "filename": "QcomModemIPA.kext",
+                        "sha256": "1" * 64,
+                        "git_sha": c1,
+                        "dirty": False,
+                        "sources": ["xnu/src/bsd/dev/nami/qcom/nami_ipa.c"],
+                    },
+                ],
+            }
+            self._record_verified_image(pf, "r27-two-one-missing", base_sha, "2027-01-02T01:32:00", kexts_manifest=km_one_missing)
+            ok, msg = self._run_merge_check(repo, pf, "TST-10", c1)
+            self.assertFalse(ok)
+            self.assertIn("not bundled", msg)
+            self.assertIn("QcomSoC", msg)
+
+            # Both QcomModemIPA and QcomSoC rebuilt cleanly at c1 -> PASSES and maps to BOTH kexts
+            km_both_ok = {
+                "schema_version": 1,
+                "image": "r27-two-ok",
+                "device": "redfin",
+                "dirty": False,
+                "kexts": [
+                    {
+                        "name": "QcomModemIPA",
+                        "filename": "QcomModemIPA.kext",
+                        "sha256": "1" * 64,
+                        "git_sha": c1,
+                        "dirty": False,
+                        "sources": ["xnu/src/bsd/dev/nami/qcom/nami_ipa.c"],
+                    },
+                    {
+                        "name": "QcomSoC",
+                        "filename": "QcomSoC.kext",
+                        "sha256": "2" * 64,
+                        "git_sha": c1,
+                        "dirty": False,
+                        "sources": ["xnu/src/bsd/dev/nami/qcom/nami_geni.c"],
+                    },
+                ],
+            }
+            self._record_verified_image(pf, "r27-two-ok", base_sha, "2027-01-02T01:35:00", kexts_manifest=km_both_ok)
+            ok, msg = self._run_merge_check(repo, pf, "TST-10", c1)
+            self.assertTrue(ok, msg)
+            self.assertIn(f"QcomModemIPA@{c1[:8]}", msg)
+            self.assertIn(f"QcomSoC@{c1[:8]}", msg)
+            self.assertIn("1 kext file", msg)
+
+    def test_device_pack_filters_other_soc_profile_includers(self):
+        with tempfile.TemporaryDirectory(prefix="agt20-dev-pack-") as td:
+            repo, pf, _ = self._init_repo(Path(td))
+            (repo / "kexts/data/qcom/QcomSM8150Profile").mkdir(parents=True)
+            (repo / "kexts/data/qcom/QcomSM8150Profile/kext.toml").write_text(
+                '[kext]\nname = "QcomSM8150Profile"\nversion = "2.0.0"\nkpi_abi_version = 2\n'
+                'sources = ["xnu/src/bsd/dev/nami/qcom/nami_sm8150_profile.c"]\n',
+                encoding="utf-8",
+            )
+            (repo / "xnu/src/bsd/dev/nami/qcom/nami_shared_profile.h").write_text(
+                "#pragma once\n#define PROF_V 1\n",
+                encoding="utf-8",
+            )
+            (repo / "xnu/src/bsd/dev/nami/qcom/nami_geni.c").write_text(
+                '#include "nami_shared_profile.h"\nint geni_v = PROF_V;\n',
+                encoding="utf-8",
+            )
+            (repo / "xnu/src/bsd/dev/nami/qcom/nami_sm8150_profile.c").write_text(
+                '#include "nami_shared_profile.h"\nint sm8150_v = PROF_V;\n',
+                encoding="utf-8",
+            )
+            (repo / "devices/redfin").mkdir(parents=True)
+            (repo / "devices/redfin/kexts.toml").write_text(
+                '[pack]\ndevice = "redfin"\nkexts = ["QcomSoC", "NamiPanelS6E3HC2"]\n',
+                encoding="utf-8",
+            )
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "add device pack and shared profile header")
+            base_sha = self._git(repo, "rev-parse", "HEAD")
+
+            self._git(repo, "checkout", "-b", "task/TST-11")
+            (repo / "xnu/src/bsd/dev/nami/qcom/nami_shared_profile.h").write_text(
+                "#pragma once\n#define PROF_V 2\n",
+                encoding="utf-8",
+            )
+            self._git(repo, "commit", "-am", "TST-11: bump shared profile header")
+            c1 = self._git(repo, "rev-parse", "HEAD")
+
+            # redfin bundles QcomSoC (not QcomSM8150Profile); rebuilding QcomSoC@c1 must pass
+            km = {
+                "schema_version": 1,
+                "image": "r27-redfin-prof",
+                "device": "redfin",
+                "dirty": False,
+                "kexts": [
+                    {
+                        "name": "QcomSoC",
+                        "filename": "QcomSoC.kext",
+                        "sha256": "3" * 64,
+                        "git_sha": c1,
+                        "dirty": False,
+                        "sources": ["xnu/src/bsd/dev/nami/qcom/nami_geni.c"],
+                    },
+                ],
+            }
+            self._record_verified_image(pf, "r27-redfin-prof", base_sha, "2027-01-02T01:40:00", kexts_manifest=km)
+            ok, msg = self._run_merge_check(repo, pf, "TST-11", c1)
+            self.assertTrue(ok, msg)
+            self.assertIn(f"QcomSoC@{c1[:8]}", msg)
+
+    def test_unreferenced_qcom_header_stays_conservative_base_file(self):
+        with tempfile.TemporaryDirectory(prefix="agt20-orphan-hdr-") as td:
+            repo, pf, base_sha = self._init_repo(Path(td))
+            self._git(repo, "checkout", "-b", "task/TST-12")
+            (repo / "xnu/src/bsd/dev/nami/qcom/nami_orphan.h").write_text(
+                "#pragma once\n#define ORPHAN 1\n",
+                encoding="utf-8",
+            )
+            self._git(repo, "add", ".")
+            self._git(repo, "commit", "-m", "TST-12: add unreferenced qcom header")
+            c1 = self._git(repo, "rev-parse", "HEAD")
+
+            km = {
+                "schema_version": 1,
+                "image": "r27-orphan-oldbase",
+                "device": "redfin",
+                "dirty": False,
+                "kexts": [
+                    {
+                        "name": "QcomSoC",
+                        "filename": "QcomSoC.kext",
+                        "sha256": "4" * 64,
+                        "git_sha": c1,
+                        "dirty": False,
+                        "sources": ["xnu/src/bsd/dev/nami/qcom/nami_geni.c"],
+                    },
+                ],
+            }
+            self._record_verified_image(pf, "r27-orphan-oldbase", base_sha, "2027-01-02T01:45:00", kexts_manifest=km)
+            ok, msg = self._run_merge_check(repo, pf, "TST-12", c1)
+            self.assertFalse(ok)
+            self.assertIn("base-kernel file(s) differ", msg)
+            self.assertIn("nami_orphan.h", msg)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -257,21 +257,16 @@ uint64_t
 sweet_surface_scan_len(void)
 {
 	struct nami_display_caps dcaps;
-	uint64_t base_len = sweet_surface_ubwc_boot() != 0 ? SWEET_SCAN_SLOT_LEN_UBWC : SWEET_SCAN_SLOT_LEN;
+	bool comp_boot = sweet_surface_ubwc_boot() != 0;
+	uint64_t base_len = comp_boot ? SWEET_SCAN_SLOT_LEN_UBWC : SWEET_SCAN_SLOT_LEN;
 	if (nami_display_caps_get(&dcaps)) {
-		if (dcaps.scanout_slot_len != 0) {
-			return (dcaps.scanout_slot_len + 0x3fffULL) & ~0x3fffULL;
-		}
-		/* Auto-size for high-resolution (e.g. QHD+ 1440x3120) displays + 128 KiB modifier metadata headroom. */
-		uint64_t pw = dcaps.panel_width > dcaps.logical_width ? dcaps.panel_width : dcaps.logical_width;
-		uint64_t ph = dcaps.panel_height > dcaps.logical_height ? dcaps.panel_height : dcaps.logical_height;
-		if (pw > 0 && ph > 0) {
-			uint64_t row = (pw * 4ULL + 255ULL) & ~255ULL;
-			uint64_t need = (row * ((ph + 15ULL) & ~15ULL) + 0x20000ULL + 0x3fffULL) & ~0x3fffULL;
-			if (need > base_len) {
-				return need;
-			}
-		}
+		uint64_t geom_len = nami_display_calc_slot_len(
+		    dcaps.panel_width, dcaps.panel_height,
+		    dcaps.logical_width, dcaps.logical_height,
+		    dcaps.scanout_align, dcaps.supported_mods, comp_boot);
+		uint64_t caps_len = dcaps.scanout_slot_len != 0 ?
+		    ((dcaps.scanout_slot_len + 0x3fffULL) & ~0x3fffULL) : 0ULL;
+		return caps_len > geom_len ? caps_len : geom_len;
 	}
 	return base_len;
 }

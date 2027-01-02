@@ -844,11 +844,13 @@ def main():
             else os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
         )
         kernel_sha = None
-        build_txt = os.path.join(kdir, 'BUILD.txt')
-        if os.path.exists(build_txt):
-            m_src = re.search(r'^source\s+([0-9a-fA-F]{7,40})\b', open(build_txt).read(), re.M)
-            if m_src:
-                kernel_sha = m_src.group(1)
+        for meta_name in ('BUILD.txt', 'SOURCE.txt'):
+            meta_txt = os.path.join(kdir, meta_name)
+            if os.path.exists(meta_txt):
+                m_src = re.search(r'^source\s+([0-9a-fA-F]{7,40})[ \t]*$', open(meta_txt).read(), re.M)
+                if m_src:
+                    kernel_sha = m_src.group(1)
+                break
         adt, adt_note = apply_adt_edits(adt, mp_dir, repo_dir, kernel_sha=kernel_sha)
         adt_override = os.environ.get('MKIMAGE_ADT', '').strip()
         if adt_override:
@@ -1009,6 +1011,8 @@ def main():
     klog = open(os.path.join(kdir, 'KLOG_PA.txt')).read().strip() if os.path.join(kdir, 'KLOG_PA.txt') and os.path.exists(os.path.join(kdir, 'KLOG_PA.txt')) \
         else 'unknown (no KLOG_PA.txt)'
     build = open(os.path.join(kdir, 'BUILD.txt')).read().strip() if os.path.exists(os.path.join(kdir, 'BUILD.txt')) else ''
+    if not build and os.path.exists(os.path.join(kdir, 'SOURCE.txt')):
+        build = open(os.path.join(kdir, 'SOURCE.txt')).read().strip()
     train_note = ''
     tm_path = os.path.join(kdir, 'TRAIN-MANIFEST.json')
     if os.path.isfile(tm_path):

@@ -821,6 +821,12 @@ def build_device_kexts(
         kernel_uuid = nkl.extract_kernel_uuid(eff_kpath)
         if nah is not None:
             kernel_abi_table = nah.read_kernel_abi_table(eff_kpath)
+    detected_kernel_config = mk.detect_kernel_config(kernel_path=eff_kpath, xnu_build_dir=xnu_build_dir)
+    manifest_kernel_config = (
+        detected_kernel_config.lower()
+        if detected_kernel_config and (eff_kpath is not None or xnu_build_dir is not None)
+        else None
+    )
 
     new_entries: dict[str, dict] = {}
     t0 = time.monotonic()
@@ -842,7 +848,7 @@ def build_device_kexts(
             sources,
             out_kext,
             xnu_build_dir=xnu_build_dir,
-            kernel_config=mk.detect_kernel_config(kernel_path=eff_kpath, xnu_build_dir=xnu_build_dir),
+            kernel_config=detected_kernel_config,
             kernel_uuid=kernel_uuid if kext_class == "build-bound" else None,
             kernel_abi_table=kernel_abi_table if kext_class == "build-bound" else None,
             build_id_kind=build_id_kind,
@@ -1007,6 +1013,7 @@ def build_device_kexts(
         },
         "kernel_verified": str(kpath) if kpath else None,
         "kernel_uuid": kernel_uuid,
+        "kernel_config": manifest_kernel_config,
         "prelink_check": link_info,
     }
     (out_dir / "kexts-manifest.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

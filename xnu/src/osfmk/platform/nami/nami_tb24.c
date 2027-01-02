@@ -11,9 +11,12 @@
 
 #include "nami_tb24.h"
 
-#ifndef KERNEL
+/* 0 = native 24 MHz, 1 = 19.2 MHz fast path (5/4), 2 = generic CNTFRQ fixed-point (SYS-55) */
 int      sweet_tb24 = 0;
-#endif
+/* GPU-26: 1 = answer EL0 mach_absolute_time / mach_continuous_time traps in locore.s */
+int      sweet_fast_abstime = 1;
+/* USR-08: mirrors rtclock_base_abstime so locore.s keeps fast clock traps active across sleep/wake */
+uint64_t sweet_rtclock_base = 0;
 
 uint64_t nami_tb24_up_mult  = 0;
 uint32_t nami_tb24_up_shift = 0;

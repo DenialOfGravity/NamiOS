@@ -24,6 +24,8 @@ extern "C" {
 #define NAMI_TB24_QCOM_HZ     19200000ULL
 
 extern int      sweet_tb24;
+extern int      sweet_fast_abstime;
+extern uint64_t sweet_rtclock_base;
 extern uint64_t nami_tb24_up_mult;
 extern uint32_t nami_tb24_up_shift;
 extern uint64_t nami_tb24_dn_mult;
@@ -120,6 +122,12 @@ nami_tb24_dec_from_hw(uint32_t dec_hw)
 		return v > 0x7fffffffULL ? 0x7fffffffu : (uint32_t)v;
 	}
 	return dec_hw;
+}
+
+static inline uint64_t
+nami_tb24_wfe_ticks(uint64_t timebase_hz, uint64_t dec_hz)
+{
+	return sweet_tb24 ? dec_hz : timebase_hz;
 }
 
 #ifdef __cplusplus

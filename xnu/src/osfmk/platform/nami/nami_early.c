@@ -10,7 +10,10 @@
 
 #if defined(SWEET)
 #include <stdint.h>
+#include <arm/smp.h>
+#include <arm64/proc_reg.h>
 #include <kern/misc_protos.h>
+#include <pexpert/pexpert.h>
 #include <pexpert/arm64/boot.h>
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <pexpert/arm64/nami_board.h>
@@ -201,15 +204,37 @@ sweet_early_disable(void)
 	__asm__ volatile("dsb sy" ::: "memory");
 }
 
+static uint32_t nami_amp_on = 1;
+static uint32_t nami_amp_first_p = 0;
+static int nami_ampp_present = 0;
+
+void
+nami_cpu_topology_init(uint32_t *cpu_boot_arg, int cpus_boot_arg_present, uint32_t max_cpus)
+{
+	/* Opt in to SMP: cpus=N (N <= MAX_CPUS). */
+	if (!cpus_boot_arg_present || *cpu_boot_arg == 0) {
+		*cpu_boot_arg = 1;
+	}
+	if (*cpu_boot_arg > max_cpus) {
+		*cpu_boot_arg = max_cpus;
+	}
+#if defined(SWEET_AMP)
+	nami_amp_on = 1;
+	nami_amp_first_p = max_cpus;
+	nami_ampp_present = 0;
+	PE_parse_boot_argn("sweetamp", &nami_amp_on, sizeof(nami_amp_on));
+	nami_ampp_present = PE_parse_boot_argn("sweetampp", &nami_amp_first_p, sizeof(nami_amp_first_p)) ? 1 : 0;
+#endif
+}
+
 int
-nami_resolve_cpu_cluster_type(int dt_cluster_type, uint64_t phys_id, uint32_t cpu_id,
-    uint32_t amp_on, int ampp_present, uint32_t amp_first_p)
+nami_resolve_cpu_cluster_type(int dt_cluster_type, uint64_t phys_id, uint32_t cpu_id)
 {
 	int cluster_type = dt_cluster_type;
-	if (!amp_on) {
+	if (!nami_amp_on) {
 		cluster_type = 0;
-	} else if (ampp_present) {
-		cluster_type = (cpu_id >= amp_first_p) ? 'P' : 'E';
+	} else if (nami_ampp_present) {
+		cluster_type = (cpu_id >= nami_amp_first_p) ? 'P' : 'E';
 	} else if (cluster_type != 'E' && cluster_type != 'P' && cluster_type != 'M') {
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 		int fdt_ct = nami_board_cpu_cluster_type(phys_id, cpu_id);
@@ -224,16 +249,22 @@ nami_resolve_cpu_cluster_type(int dt_cluster_type, uint64_t phys_id, uint32_t cp
 		cluster_type = 'P';
 	}
 #endif
+#if defined(SWEET_AMP) && __AMP__
+	if (cluster_type != 'E' && cluster_type != 'M' && cluster_type != 'P') {
+		/* Under __AMP__, symmetric/unclassified SMP cores form a single P-cluster. */
+		cluster_type = 'P';
+	}
+#endif
 	return cluster_type;
 }
 
 uint32_t
 nami_resolve_phys_cluster_id(uint32_t default_id, uint64_t phys_id, uint32_t cpu_id,
-    uint32_t amp_on, int ampp_present, uint32_t max_phy_id)
+    uint32_t max_phy_id)
 {
 	uint32_t phys_cluster_id = default_id;
 #if defined(ARM64_BOARD_CONFIG_NAMI) && (MAX_CPU_CLUSTERS > 2)
-	if (amp_on && !ampp_present) {
+	if (nami_amp_on && !nami_ampp_present) {
 		int tier = nami_board_cpu_tier_index(phys_id, cpu_id);
 		if (tier >= 0) {
 			phys_cluster_id = (uint32_t)tier;
@@ -245,10 +276,16 @@ nami_resolve_phys_cluster_id(uint32_t default_id, uint64_t phys_id, uint32_t cpu
 #else
 	(void)phys_id;
 	(void)cpu_id;
-	(void)amp_on;
-	(void)ampp_present;
 	(void)max_phy_id;
 #endif
 	return phys_cluster_id;
+}
+
+uint64_t
+nami_sanitize_cntkctl(uint64_t cntkctl)
+{
+	/* Clear any EL0 timer access bits left enabled by the bootloader/hypervisor before applying policy. */
+	return cntkctl & ~(uint64_t)(CNTKCTL_EL1_EVENTI_MASK | CNTKCTL_EL1_PL0PCTEN |
+	    CNTKCTL_EL1_PL0VCTEN | CNTKCTL_EL1_PL0VTEN | CNTKCTL_EL1_PL0PTEN);
 }
 #endif /* SWEET */

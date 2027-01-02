@@ -65,6 +65,7 @@
 #include <pexpert/arm64/board_config.h>
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <arm64/sweet_early.h>
+#include "../platform/nami/nami_tb24.h"
 #endif
 #include <kern/smr.h>
 
@@ -478,22 +479,6 @@ ml_feature_supported(uint64_t feature_bit)
  * Indicates whether we allow EL0 to read the virtual timebase (CNTVCT_EL0)
  * as a continuous time source (e.g. from mach_continuous_time)
  */
-#if defined(ARM64_BOARD_CONFIG_SWEET)
-#include "../platform/nami/nami_tb24.h"
-/* 0 = native 24 MHz, 1 = 19.2 MHz fast path (5/4), 2 = generic CNTFRQ fixed-point (SYS-55) */
-int sweet_tb24 = 0;
-/* GPU-26: 1 = answer EL0 mach_absolute_time / mach_continuous_time traps in locore.s */
-int sweet_fast_abstime = 1;
-/* USR-08: mirrors rtclock_base_abstime so locore.s keeps fast clock traps active across sleep/wake */
-uint64_t sweet_rtclock_base = 0;
-
-static inline uint64_t
-sweet_tb_up(uint64_t hw)
-{
-	return nami_tb24_up(hw);
-}
-#endif
-
 boolean_t
 user_cont_hwclock_allowed(void)
 {
@@ -1183,20 +1168,8 @@ ml_parse_cpu_topology(void)
 	const boolean_t cpus_boot_arg_present = PE_parse_boot_argn("cpus", &cpu_boot_arg, sizeof(cpu_boot_arg));
 	const boolean_t cpumask_boot_arg_present = PE_parse_boot_argn("cpumask", &cpumask_boot_arg, sizeof(cpumask_boot_arg));
 
-#if defined(SWEET)
-	/* Opt in to SMP: cpus=N (N <= MAX_CPUS). */
-	if (!cpus_boot_arg_present || cpu_boot_arg == 0) {
-		cpu_boot_arg = 1;
-	}
-	if (cpu_boot_arg > MAX_CPUS) {
-		cpu_boot_arg = MAX_CPUS;
-	}
-#endif
-#if defined(SWEET_AMP)
-	uint32_t sweet_amp_on = 1, sweet_amp_first_p = MAX_CPUS;
-	boolean_t sweet_ampp_present = FALSE;
-	PE_parse_boot_argn("sweetamp", &sweet_amp_on, sizeof(sweet_amp_on));
-	sweet_ampp_present = PE_parse_boot_argn("sweetampp", &sweet_amp_first_p, sizeof(sweet_amp_first_p));
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+	nami_cpu_topology_init(&cpu_boot_arg, cpus_boot_arg_present, MAX_CPUS);
 #endif
 
 	// The cpus=N and cpumask=N boot args cannot be used simultaneously. Flag this
@@ -1275,8 +1248,7 @@ ml_parse_cpu_topology(void)
 
 		int cluster_type = (int)ml_readprop(child, "cluster-type", 0);
 #if defined(SWEET_AMP)
-		cluster_type = nami_resolve_cpu_cluster_type(cluster_type, cpu->phys_id, cpu->cpu_id,
-		    sweet_amp_on, sweet_ampp_present, sweet_amp_first_p);
+		cluster_type = nami_resolve_cpu_cluster_type(cluster_type, cpu->phys_id, cpu->cpu_id);
 #endif
 		if (cluster_type == 'E') {
 			cpu->cluster_type = CLUSTER_TYPE_E;
@@ -1285,12 +1257,6 @@ ml_parse_cpu_topology(void)
 		} else if (cluster_type == 'P') {
 			cpu->cluster_type = CLUSTER_TYPE_P;
 		}
-#if defined(SWEET_AMP) && __AMP__
-		else {
-			/* Under __AMP__, symmetric/unclassified SMP cores form a single P-cluster. */
-			cpu->cluster_type = CLUSTER_TYPE_P;
-		}
-#endif
 
 		if (ml_readprop(child, "cluster-power-down", 0)) {
 			topology_info.cluster_power_down = 1;
@@ -1306,8 +1272,7 @@ ml_parse_cpu_topology(void)
 #if HAS_CLUSTER
 		uint32_t phys_cluster_id = MPIDR_CLUSTER_ID(cpu->phys_id);
 #elif defined(ARM64_BOARD_CONFIG_NAMI) && (MAX_CPU_CLUSTERS > 2)
-		uint32_t phys_cluster_id = nami_resolve_phys_cluster_id((cpu->cluster_type == CLUSTER_TYPE_P),
-		    cpu->phys_id, cpu->cpu_id, sweet_amp_on, sweet_ampp_present, MAX_CPU_CLUSTER_PHY_ID);
+		uint32_t phys_cluster_id = nami_resolve_phys_cluster_id(cpu->cluster_type == CLUSTER_TYPE_P, cpu->phys_id, cpu->cpu_id, MAX_CPU_CLUSTER_PHY_ID);
 #else
 		uint32_t phys_cluster_id = (cpu->cluster_type == CLUSTER_TYPE_P);
 #endif
@@ -2545,11 +2510,8 @@ ml_set_decrementer(uint32_t dec_value)
 	assert(ml_get_interrupts_enabled() == FALSE);
 	cdp->cpu_decrementer = dec_value;
 
-#if defined(ARM64_BOARD_CONFIG_SWEET)
-	/* Convert 24 MHz kernel ticks to hardware decrementer ticks (round up: never early). */
-	if (sweet_tb24) {
-		dec_value = nami_tb24_dec_to_hw(dec_value);
-	}
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+	dec_value = nami_tb24_dec_to_hw(dec_value);
 #endif
 
 	if (cdp->cpu_set_decrementer_func) {
@@ -2566,8 +2528,8 @@ ml_set_decrementer(uint32_t dec_value)
 static inline uint64_t
 speculative_timebase(void)
 {
-#if defined(ARM64_BOARD_CONFIG_SWEET)
-	return sweet_tb_up(__builtin_arm_rsr64(KERNEL_CNTVCT_EL0));
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+	return nami_tb24_up(__builtin_arm_rsr64(KERNEL_CNTVCT_EL0));
 #else
 	return __builtin_arm_rsr64(KERNEL_CNTVCT_EL0);
 #endif
@@ -2582,8 +2544,8 @@ static inline uint64_t
 nonspeculative_timebase(void)
 {
 #if   __ARM_ARCH_8_6__
-#if defined(ARM64_BOARD_CONFIG_SWEET)
-	return sweet_tb_up(__builtin_arm_rsr64(KERNEL_CNTVCTSS_EL0));
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+	return nami_tb24_up(__builtin_arm_rsr64(KERNEL_CNTVCTSS_EL0));
 #else
 	return __builtin_arm_rsr64(KERNEL_CNTVCTSS_EL0);
 #endif
@@ -2703,11 +2665,8 @@ ml_get_decrementer(void)
 		assert(wide_val == (uint64_t)dec);
 	}
 
-#if defined(ARM64_BOARD_CONFIG_SWEET)
-	/* Convert remaining positive hardware ticks back to 24 MHz kernel ticks. */
-	if (sweet_tb24 && (int32_t)dec > 0) {
-		dec = nami_tb24_dec_from_hw(dec);
-	}
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+	dec = nami_tb24_dec_from_hw(dec);
 #endif
 
 	return dec;
@@ -2768,10 +2727,8 @@ _enable_timebase_event_stream(uint32_t bit_index)
 
 	uint64_t cntkctl = __builtin_arm_rsr64(KERNEL_CNTKCTL_EL1);
 
-#if defined(ARM64_BOARD_CONFIG_SWEET)
-	/* Clear any EL0 timer access bits left enabled by the bootloader/hypervisor before applying policy. */
-	cntkctl &= ~(uint64_t)(CNTKCTL_EL1_EVENTI_MASK | CNTKCTL_EL1_PL0PCTEN | CNTKCTL_EL1_PL0VCTEN |
-	    CNTKCTL_EL1_PL0VTEN | CNTKCTL_EL1_PL0PTEN);
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+	cntkctl = nami_sanitize_cntkctl(cntkctl);
 #endif
 
 	cntkctl |= (bit_index << CNTKCTL_EL1_EVENTI_SHIFT);
@@ -2859,10 +2816,8 @@ wfe_timeout_configure(void)
 		events_per_sec = USEC_PER_SEC;
 	}
 	ticks_per_sec = gPEClockFrequencyInfo.timebase_frequency_hz;
-#if defined(ARM64_BOARD_CONFIG_SWEET)
-	if (sweet_tb24) {
-		ticks_per_sec = gPEClockFrequencyInfo.dec_clock_rate_hz;
-	}
+#if defined(ARM64_BOARD_CONFIG_NAMI)
+	ticks_per_sec = nami_tb24_wfe_ticks(ticks_per_sec, gPEClockFrequencyInfo.dec_clock_rate_hz);
 #endif
 	ticks_per_event = ticks_per_sec / events_per_sec;
 

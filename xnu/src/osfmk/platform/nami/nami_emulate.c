@@ -26,7 +26,7 @@
 #include <pexpert/arm64/nami_board.h>
 #endif
 
-extern int sweet_tb24;  /* osfmk/arm64/machine_routines.c */
+extern int sweet_tb24;  /* osfmk/platform/nami/nami_tb24.c */
 
 bool sweet_tb24_mrs(arm_saved_state_t *state, uint64_t esr);
 bool sweet_emulate_user(arm_context_t *context);

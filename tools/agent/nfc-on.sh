@@ -1,7 +1,8 @@
 #!/bin/bash
-pa() { "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/pa" "$@"; }	# pa27 of this checkout, never ~/bin/pa (iOS 16)
+PA_BIN=${PA_BIN:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/pa}
+pa27() { "$PA_BIN" "$@"; }	# pa27 of this checkout, never ~/bin/pa (iOS 16)
 # nfc-on.sh [FWIF] [DLVER] [APDU_SW] [WAIT]: switch the NFC persona on (test settings, reset at reboot) and restart nfcd.
 # Defaults = 2026-11-17 best known: fwif 0x2C5D10 (persona eSE/HCI 0x5D00 + keep A0xx 0x10 + download 0x40000/0x80000 +
 # eSE APDU 0x200000 (1151) ...), dl_ver 0x6a01 (PN552_FW_02_01_6A), GET_CONFIG A022/A023 = 01 (SE pipes open), A118 = 4-byte flash write counter, id 4.
 FWIF=${1:-0x2C5D10}; DLV=${2:-0x6a01}; SW=${3:-0x6a82}; WAIT=${4:-25}
-pa sh "S=/var/local/bin/sctl; \$S nami.input.nfc_probe 1; \$S nami.input.nfc_id 4; \$S nami.input.nfc_dl_ver $DLV; \$S nami.input.nfc_apdu_sw $SW 2>/dev/null; \$S nami.input.nfc_cfg_set 'A022=01,A023=01,A118=00000000'; \$S nami.input.nfc_p1 1; \$S nami.input.nfc_fwif_fmt $FWIF; /var/local/bin/psx -k nfrestore_servic 9; /var/local/bin/psx -k nfcd 9; sleep $WAIT; /var/local/bin/psx nfcd"
+pa27 sh "S=/var/local/bin/sctl; \$S nami.input.nfc_probe 1; \$S nami.input.nfc_id 4; \$S nami.input.nfc_dl_ver $DLV; \$S nami.input.nfc_apdu_sw $SW 2>/dev/null; \$S nami.input.nfc_cfg_set 'A022=01,A023=01,A118=00000000'; \$S nami.input.nfc_p1 1; \$S nami.input.nfc_fwif_fmt $FWIF; /var/local/bin/psx -k nfrestore_servic 9; /var/local/bin/psx -k nfcd 9; sleep $WAIT; /var/local/bin/psx nfcd"

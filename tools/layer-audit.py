@@ -45,9 +45,11 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tomllib
+import uuid
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.path.join(REPO, 'xnu/src')
@@ -111,26 +113,196 @@ def lock_slot(slot):
     return fd
 
 
-def pick_nodrivers_slot(arg=None):
-    """Return `(slot_dir, kernel_path)` for the newest finished base-kernel build, or `(None, None)`."""
+_MH_MAGIC_64 = 0xFEEDFACF
+_CPU_TYPE_ARM64 = 0x0100000C
+_LC_SEGMENT_64 = 0x19
+_LC_UUID = 0x1B
+_NAMI_KABI_MAGIC = b'NAMIKABI'
+_NAMI_KABI_VERSION = 1
+_KERNEL_CFG_RE = re.compile(r'(?:^|[-_.])kernel\.(release|development|debug)\.(?:nami|sweet)\b')
+_KERNEL_CFG_RANK = {'release': 2, 'development': 1, 'debug': 0}
+
+
+def _kernel_config_from_path(path):
+    """Infer lowercase kernel config ('release', 'development', 'debug') from a kernel filename, or None."""
+    if not path:
+        return None
+    m = _KERNEL_CFG_RE.search(os.path.basename(str(path)).lower())
+    return m.group(1) if m else None
+
+
+def _probe_kernel_meta(path):
+    """Fast header-only probe of a Mach-O kernel returning `(uppercase_uuid_or_None, has_stamped_nami_kabi)`."""
+    try:
+        with open(path, 'rb') as fh:
+            hdr = fh.read(32)
+            if len(hdr) < 32:
+                return None, False
+            magic, cputype, _sub, _ft, ncmds, sizeofcmds, _fl, _ = struct.unpack_from('<8I', hdr, 0)
+            if magic != _MH_MAGIC_64 or cputype != _CPU_TYPE_ARM64:
+                return None, False
+            if sizeofcmds > 4 * 1024 * 1024:
+                return None, False
+            cmds = fh.read(sizeofcmds)
+            if len(cmds) < sizeofcmds:
+                return None, False
+            kuuid = None
+            kabi_loc = None
+            off = 0
+            for _ in range(ncmds):
+                if off + 8 > len(cmds):
+                    break
+                cmd, cmdsize = struct.unpack_from('<II', cmds, off)
+                if cmdsize < 8 or off + cmdsize > len(cmds):
+                    break
+                if cmd == _LC_UUID and cmdsize >= 24:
+                    kuuid = str(uuid.UUID(bytes=cmds[off + 8:off + 24])).upper()
+                elif cmd == _LC_SEGMENT_64 and cmdsize >= 72:
+                    segname = cmds[off + 8:off + 24].split(b'\0', 1)[0]
+                    if segname == b'__DATA_CONST':
+                        nsects = struct.unpack_from('<I', cmds, off + 64)[0]
+                        soff = off + 72
+                        for _ in range(nsects):
+                            if soff + 80 > off + cmdsize:
+                                break
+                            sectname = cmds[soff:soff + 16].split(b'\0', 1)[0]
+                            if sectname == b'__nami_kabi':
+                                _addr, size, fileoff = struct.unpack_from('<QQI', cmds, soff + 32)
+                                kabi_loc = (fileoff, size)
+                                break
+                            soff += 80
+                off += cmdsize
+            has_kabi = False
+            if kabi_loc is not None:
+                foff, fsize = kabi_loc
+                if fsize >= 32:
+                    fh.seek(foff)
+                    khdr = fh.read(32)
+                    if len(khdr) == 32:
+                        kmagic, kver, kcount, kmax, _kfl, _kres = struct.unpack_from('<8sIIIIQ', khdr, 0)
+                        if kmagic == _NAMI_KABI_MAGIC and kver == _NAMI_KABI_VERSION and 0 < kcount <= kmax:
+                            has_kabi = True
+            return kuuid, has_kabi
+    except OSError:
+        return None, False
+
+
+def pick_nodrivers_slot(arg=None, *, work_dir=None, want_uuid=None, prefer_config=None, extra_candidates=None):
+    """Return `(slot_dir, kernel_path)` for the best valid base-kernel build, or `(None, None)`.
+
+    Ranking order across `xnu-nodrivers` and `xnu-nodrivers-slot-*`:
+      1. Exact `LC_UUID` match with `want_uuid` (from `kexts-manifest.json`), if provided.
+      2. Stamped `__DATA_CONST,__nami_kabi` table (avoids older pre-`__nami_kabi` kernels).
+      3. Matching kernel config (`prefer_config`, or `XNU_KERNEL_CONFIG`/`KERNEL_CONFIG` env).
+      4. Newest mtime across `dst/System/Library/Kernels/kernel.{release,development,debug}.nami`.
+      5. Config preference tie-breaker (`release` > `development` > `debug`).
+    """
+    w = os.path.expanduser(work_dir) if work_dir else WORK
     if arg:
         cands = [os.path.expanduser(arg)]
     else:
-        cands = [os.path.join(WORK, 'xnu-nodrivers')] + sorted(glob.glob(os.path.join(WORK, 'xnu-nodrivers-slot-*')))
+        cands = [os.path.join(w, 'xnu-nodrivers')] + sorted(glob.glob(os.path.join(w, 'xnu-nodrivers-slot-*')))
+
+    want_uuid_u = want_uuid.strip().upper() if isinstance(want_uuid, str) and want_uuid.strip() else None
+    if prefer_config is None:
+        env_cfg = (os.environ.get('XNU_KERNEL_CONFIG') or os.environ.get('KERNEL_CONFIG') or '').strip().lower()
+        want_cfg = env_cfg or None
+    else:
+        want_cfg = prefer_config.strip().lower() or None
+
+    seen_paths = set()
     found = []
+
+    def _consider(slot_path, kcand):
+        abs_k = os.path.abspath(kcand)
+        if abs_k in seen_paths or not os.path.isfile(kcand):
+            return
+        seen_paths.add(abs_k)
+        kuuid, has_kabi = _probe_kernel_meta(kcand)
+        cfg = _kernel_config_from_path(kcand)
+        mtime = os.path.getmtime(kcand)
+        rank = (
+            1 if (want_uuid_u and kuuid == want_uuid_u) else 0,
+            1 if has_kabi else 0,
+            1 if (want_cfg and cfg == want_cfg) else 0,
+            mtime,
+            _KERNEL_CFG_RANK.get(cfg, -1),
+            slot_path,
+            kcand,
+        )
+        found.append((rank, slot_path, kcand))
+
     for s in cands:
         if not os.path.isdir(s):
             continue
-        for kcand in (
-            os.path.join(s, 'dst', 'System', 'Library', 'Kernels', 'kernel.development.nami'),
-            os.path.join(s, 'dst', 'System', 'Library', 'Kernels', 'kernel.release.nami'),
-        ):
-            if os.path.isfile(kcand):
-                found.append((os.path.getmtime(kcand), s.rstrip('/'), kcand))
+        s_clean = s.rstrip('/')
+        for kname in ('kernel.release.nami', 'kernel.development.nami', 'kernel.debug.nami'):
+            _consider(s_clean, os.path.join(s_clean, 'dst', 'System', 'Library', 'Kernels', kname))
+
+    for extra in extra_candidates or ():
+        if isinstance(extra, str) and os.path.isfile(extra):
+            _consider('', extra)
+
     if not found:
         return None, None
-    _, slot, kpath = max(found)
-    return slot, kpath
+    _, slot, kpath = max(found, key=lambda item: item[0])
+    return (slot or None), kpath
+
+
+def pick_default_kernel(manifest=None, *, slot_arg=None, work_dir=None, default_kernel=None):
+    """Discover the default base kernel for `.kext` prelink checks when `--kernel` is omitted."""
+    w = os.path.expanduser(work_dir) if work_dir else WORK
+    def_k = os.path.expanduser(default_kernel) if default_kernel is not None else DEFAULT_NODRIVERS_KERNEL
+
+    want_uuid = None
+    want_cfg = None
+    verified_cand = None
+    if isinstance(manifest, dict):
+        raw_uuid = manifest.get('kernel_uuid')
+        if isinstance(raw_uuid, str) and raw_uuid.strip():
+            want_uuid = raw_uuid.strip().upper()
+        raw_cfg = manifest.get('kernel_config')
+        if isinstance(raw_cfg, str) and raw_cfg.strip():
+            want_cfg = raw_cfg.strip().lower()
+        raw_ver = manifest.get('kernel_verified')
+        if isinstance(raw_ver, str) and raw_ver.strip():
+            if want_cfg is None:
+                want_cfg = _kernel_config_from_path(raw_ver)
+            if os.path.isfile(raw_ver):
+                verified_cand = raw_ver
+
+    if verified_cand is not None:
+        v_uuid, v_kabi = _probe_kernel_meta(verified_cand)
+        if (want_uuid is not None and v_uuid == want_uuid) or (want_uuid is None and v_kabi):
+            return verified_cand
+        # If verified_cand lives outside WORK (e.g. an explicit /tmp or archived kernel) and UUID wasn't mismatched:
+        if want_uuid is None and not os.path.abspath(verified_cand).startswith(os.path.abspath(w) + os.sep):
+            return verified_cand
+
+    if slot_arg:
+        _, nd_k = pick_nodrivers_slot(
+            slot_arg,
+            work_dir=w,
+            want_uuid=want_uuid,
+            prefer_config=want_cfg,
+        )
+        return nd_k
+
+    # Preserve test overrides that point DEFAULT_NODRIVERS_KERNEL outside WORK (e.g. missing sentinel path).
+    if not os.path.abspath(def_k).startswith(os.path.abspath(w) + os.sep):
+        if os.path.isfile(def_k):
+            return def_k
+        return verified_cand
+
+    extra = [p for p in (verified_cand, def_k) if p and os.path.isfile(p)]
+    _, nd_k = pick_nodrivers_slot(
+        None,
+        work_dir=w,
+        want_uuid=want_uuid,
+        prefer_config=want_cfg,
+        extra_candidates=extra,
+    )
+    return nd_k
 
 
 def pick_default_kexts_dir():
@@ -677,19 +849,7 @@ def audit_kexts_dir(
         if not os.path.isfile(kpath):
             die(f'--kernel not found: {kpath}', code=2)
     else:
-        cand = manifest.get('kernel_verified') if isinstance(manifest, dict) else None
-        if isinstance(cand, str) and os.path.isfile(cand):
-            kpath = cand
-        elif slot_arg:
-            _, nd_k = pick_nodrivers_slot(slot_arg)
-            if nd_k and os.path.isfile(nd_k):
-                kpath = nd_k
-        elif os.path.isfile(DEFAULT_NODRIVERS_KERNEL):
-            kpath = DEFAULT_NODRIVERS_KERNEL
-        elif os.path.abspath(DEFAULT_NODRIVERS_KERNEL).startswith(os.path.abspath(WORK) + os.sep):
-            _, nd_k = pick_nodrivers_slot()
-            if nd_k and os.path.isfile(nd_k):
-                kpath = nd_k
+        kpath = pick_default_kernel(manifest, slot_arg=slot_arg)
 
     prelink_info = None
     prelink_error = None

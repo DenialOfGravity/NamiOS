@@ -2,9 +2,9 @@
 
 [kext]
 name = "QcomSoC"
-version = "2.1.2"
+version = "2.1.3"
 kpi_abi_version = 2
-class = "build-bound"
+class = "portable"
 category = "soc/qcom"
 status = "verified"
 verified_on = ["redfin", "qemu-virt"]

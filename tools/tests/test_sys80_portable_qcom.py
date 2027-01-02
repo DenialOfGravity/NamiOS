@@ -281,10 +281,11 @@ class TestSys80PortableQcomKexts(unittest.TestCase):
                 qcom_soc_out,
                 bundle_meta=("QcomSoC", qcom_soc_kd["version"]),
                 platform=True,
-                kext_class="build-bound",
-                kernel_uuid="11111111-2222-3333-4444-555555555555",
+                kext_class=qcom_soc_kd["class"],
+                kernel_uuid=None,
+                extra_cflags=qcom_soc_kd.get("extra_cflags"),
                 in_tree=True,
-                check_kpi=False,
+                check_kpi=True,
             )
             _, soc_syms = nkl.parse_macho_object(qcom_soc_out.read_bytes())
             soc_defined = {s.name for s in soc_syms if s.n_sect != 0 and (s.n_type & 0x01)}

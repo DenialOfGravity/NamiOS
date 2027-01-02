@@ -17,12 +17,10 @@
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
-#include <vm/memory_types.h>
 
 #ifdef ARM64_BOARD_CONFIG_NAMI
 
 #include <pexpert/arm64/nami_board.h>
-#include "nami_sysctl.h"
 #include "nami_kpi.h"
 #include "nami_ife.h"
 #include "nami_qcom_chip.h"
@@ -311,8 +309,14 @@ ife_lookup_hw(uint32_t hw_ver)
 /* No on/off switch here: nami.cam.ife (core/nami_flags.c) tells the camera library to ask for NV12, and asking is the switch */
 static int nami_ife_dbg = 0;
 
-SYSCTL_INT(_nami_cam, OID_AUTO, ife_dbg, CTLFLAG_RW | CTLFLAG_LOCKED, &nami_ife_dbg, 0,
-    "SYS-40: verbose IFE0 pixel path log");
+void nami_ife_register_sysctls(void);
+
+void
+nami_ife_register_sysctls(void)
+{
+	(void)nami_kpi_sysctl_add_int("cam", "ife_dbg", NAMI_SYSCTL_RW, &nami_ife_dbg,
+	    "SYS-40: verbose IFE0 pixel path log");
+}
 
 /* ---- Local MMIO helpers ---- */
 static inline uint32_t
@@ -338,7 +342,7 @@ iwait_bits(vm_offset_t base, uint32_t off, uint32_t mask, uint32_t want, unsigne
 		if ((ird(base, off) & mask) == want) {
 			return true;
 		}
-		delay(1);
+		nami_kpi_delay_us(1);
 	}
 	return false;
 }
@@ -1292,7 +1296,7 @@ nami_ife_stop(void)
 		iwr(ife.ife0, WM_CFG(WM_FULL_C), 0);
 		iwr(ife.ife0, IFE_CAMIF_CMD, 0);
 		iwr(ife.ife0, IFE_REG_UPDATE, IFE_RUP_CAMIF);
-		delay(1000);
+		nami_kpi_delay_us(1000);
 		ife.ife_on = false;
 	}
 }

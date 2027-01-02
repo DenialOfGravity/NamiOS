@@ -28,28 +28,18 @@
 #include <sys/fcntl.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
-#include "nami_sysctl.h"
 #include <sys/uio.h>
 #include <sys/vnode.h>
-#include <sys/vnode_internal.h>
 #include <sys/mount.h>
 #include <kern/clock.h>
-#include <kern/kalloc.h>
-#include <kern/locks.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
-#include <vm/pmap.h>
-#include <vm/vm_kern.h>
-#include <vm/vm_kern_xnu.h>
-#include <vm/memory_types.h>
-#include <arm/caches_internal.h>
 #include "nami_stall.h"
 
 /* External XNU / SWEET helpers */
-extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 /* Uses nami_kpi_irq_* and nami_kpi_dma_* from core/nami_kpi.h (SYS-43). */
 extern int sweet_cam_common_get(vm_offset_t *camcc_out, vm_offset_t *gcc_out, vm_offset_t *smmu_out);
 extern void sweet_cam_common_put(void);
@@ -59,7 +49,6 @@ extern void sweet_cam_smmu_unlock(void);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern kern_return_t thread_terminate(thread_t);
 extern void thread_deallocate(thread_t);
-extern vnode_t rootvnode;
 
 void sweet_icp_init(void);
 
@@ -228,8 +217,7 @@ struct icp_io_buf {
 #define ICP_TBL_MAX_CHUNKS      8u
 #define ICP_IOVA_IO_HI          0x3fc00000u
 
-static LCK_GRP_DECLARE(sweet_icp_grp, "sweet_icp");
-static LCK_MTX_DECLARE(sweet_icp_lock, &sweet_icp_grp);
+static nami_kpi_mtx_t sweet_icp_lock;
 static int icp_wait_chan;
 
 static int icp_mode = 1;                /* kern.sweet_icp: 0=off, 1=probe+idle (default), 2=alive */
@@ -345,7 +333,7 @@ icp_wait_bits(vm_offset_t base, uint32_t off, uint32_t mask, uint32_t want, unsi
 		if (icp_now_ms() - t0 >= ms) {
 			return false;
 		}
-		delay(50);
+		nami_kpi_delay_us(50);
 	}
 }
 
@@ -359,7 +347,7 @@ icp_buf_flush_all(struct icp_kbuf *b)
 	for (uint32_t o = 0; o < b->len; o += 0x1000u) {
 		uint64_t pa = nami_kpi_dma_get_segment((nami_dma_pin_t)b->pin, o, NULL, NULL);
 		if (pa) {
-			flush_dcache64(pa, 0x1000u, TRUE);
+			nami_kpi_dcache_op(pa, 0x1000u, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
 		}
 	}
 	__builtin_arm_dsb(0xb);
@@ -435,7 +423,7 @@ icp_branch_on(uint32_t off, const char *name, bool delay_only)
 	icp_wr(icp.camcc, off, v | 1u);
 	icp_rec(ICP_C_BRANCH, off, v, name);
 	if (delay_only) {
-		delay(1000);
+		nami_kpi_delay_us(1000);
 		return 0;
 	}
 	if (!icp_wait_bits(icp.camcc, off, 1u << 31, 0, 200)) {
@@ -692,17 +680,17 @@ icp_smmu_alloc_tbl(vm_offset_t *va_out, uint64_t *pa_out)
 			return ENOMEM;
 		}
 		vm_offset_t tva = 0;
-		if (nami_kpi_kmem_alloc_contig(kernel_map, &tva, 0x10000u, PAGE_MASK, 0, 0,
-		    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+		if (nami_kpi_alloc_contig(&tva, 0x10000u, PAGE_MASK, 0,
+		    NAMI_CONTIG_DATA | NAMI_CONTIG_ZERO) != KERN_SUCCESS) {
 			return ENOMEM;
 		}
-		ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)tva);
-		if (!pn) {
-			kmem_free_external(kernel_map, tva, 0x10000u);
+		uint64_t tpa = nami_kpi_kvtophys(tva);
+		if (!tpa) {
+			nami_kpi_kmem_free(tva, 0x10000u);
 			return ENOMEM;
 		}
 		icp.tbl_chunks[icp.tbl_nchunks].va = tva;
-		icp.tbl_chunks[icp.tbl_nchunks].pa = ptoa_64(pn) + (tva & PAGE_MASK);
+		icp.tbl_chunks[icp.tbl_nchunks].pa = tpa;
 		nami_kpi_dcache_op(tva, 0x10000u, NAMI_DCACHE_CLEAN);
 		icp.tbl_nchunks++;
 		icp.tbl_chunk_used = 0;
@@ -719,7 +707,7 @@ icp_smmu_free_tbls(void)
 {
 	for (unsigned i = 0; i < icp.tbl_nchunks; i++) {
 		if (icp.tbl_chunks[i].va) {
-			kmem_free_external(kernel_map, icp.tbl_chunks[i].va, 0x10000u);
+			nami_kpi_kmem_free(icp.tbl_chunks[i].va, 0x10000u);
 			icp.tbl_chunks[i].va = 0;
 			icp.tbl_chunks[i].pa = 0;
 		}
@@ -1089,10 +1077,10 @@ icp_smmu_up(void)
 static uint8_t *
 icp_vfs_read_all(const char *path, size_t max_len, size_t *len_out)
 {
-	if (rootvnode == NULLVP) {
+	if (!nami_kpi_rootfs_ready()) {
 		return NULL;
 	}
-	vfs_context_t ctx = vfs_context_kernel();
+	vfs_context_t ctx = nami_kpi_vfs_context_kernel();
 	vnode_t vp = NULLVP;
 	if (vnode_lookup(path, 0, &vp, ctx) != 0) {
 		return NULL;
@@ -1105,7 +1093,7 @@ icp_vfs_read_all(const char *path, size_t max_len, size_t *len_out)
 		return NULL;
 	}
 	size_t sz = (size_t)va.va_data_size;
-	uint8_t *buf = kalloc_data(sz, Z_WAITOK);
+	uint8_t *buf = nami_kpi_alloc(sz);
 	if (!buf) {
 		vnode_put(vp);
 		return NULL;
@@ -1115,7 +1103,7 @@ icp_vfs_read_all(const char *path, size_t max_len, size_t *len_out)
 	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
 	vnode_put(vp);
 	if (err != 0 || resid != 0) {
-		kfree_data(buf, sz);
+		nami_kpi_free(buf, sz);
 		return NULL;
 	}
 	*len_out = sz;
@@ -1145,14 +1133,14 @@ icp_load_fw(void)
 	}
 	if (sz < 52u || memcmp(elf, "\177ELF\001\001", 6) != 0 || *(const uint16_t *)(elf + 18) != 40u) {
 		ICP_SAY("%s: not an ARM ELF32\n", used_path);
-		kfree_data(elf, sz);
+		nami_kpi_free(elf, sz);
 		return EFTYPE;
 	}
 	uint32_t phoff = *(const uint32_t *)(elf + 28);
 	uint16_t phes = *(const uint16_t *)(elf + 42);
 	uint16_t phnum = *(const uint16_t *)(elf + 44);
 	if (phes < 32u || (uint64_t)phoff + (uint64_t)phnum * phes > sz) {
-		kfree_data(elf, sz);
+		nami_kpi_free(elf, sz);
 		return EFTYPE;
 	}
 
@@ -1166,13 +1154,13 @@ icp_load_fw(void)
 		}
 		if ((uint64_t)va + msz > icp.fw.len || (uint64_t)off + fsz > sz || (va & 3u)) {
 			ICP_SAY("fw phdr %u out of 5 MB range (va %#x msz %#x)\n", i, va, msz);
-			kfree_data(elf, sz);
+			nami_kpi_free(elf, sz);
 			return EINVAL;
 		}
 		memcpy(icp.fw.kva + va, elf + off, fsz);
 		total += fsz;
 	}
-	kfree_data(elf, sz);
+	nami_kpi_free(elf, sz);
 	icp_buf_flush_all(&icp.fw);
 	ICP_SAY("loaded %s (%u B in %u phdrs)\n", used_path, total, phnum);
 	return 0;
@@ -1260,8 +1248,8 @@ icp_drain_dbg(void)
 			for (char *p = t + strlen(t); p > t && (p[-1] == '\n' || p[-1] == '\r'); p--) {
 				p[-1] = '\0';
 			}
-			bool is_err = (strnstr(t, "CICP_FW_E", sizeof(t)) != NULL || strnstr(t, "CICP_FW_F", sizeof(t)) != NULL ||
-			    strnstr(t, "CDM", sizeof(t)) != NULL || strnstr(t, "Timeout", sizeof(t)) != NULL || strnstr(t, "Hang", sizeof(t)) != NULL);
+			bool is_err = (nami_kpi_strnstr(t, "CICP_FW_E", sizeof(t)) != NULL || nami_kpi_strnstr(t, "CICP_FW_F", sizeof(t)) != NULL ||
+			    nami_kpi_strnstr(t, "CDM", sizeof(t)) != NULL || nami_kpi_strnstr(t, "Timeout", sizeof(t)) != NULL || nami_kpi_strnstr(t, "Hang", sizeof(t)) != NULL);
 			uint32_t lim = (icp_dbg_mask > 0x1e) ? 64u : 8u;
 			if (icp.dbg_lines <= lim || (is_err && icp.dbg_lines <= 64u)) {
 				ICP_SAY("fw: %s\n", t);
@@ -1638,7 +1626,7 @@ icp_io_sync(struct icp_io_buf *b, uint32_t off, uint32_t len)
 		}
 		uint32_t a = o < off ? off : o;
 		uint32_t e = (o + 0x1000u) < end ? (o + 0x1000u) : end;
-		flush_dcache64(pa + (a - o), e - a, TRUE);
+		nami_kpi_dcache_op(pa + (a - o), e - a, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
 	}
 	__builtin_arm_dsb(0xb);
 }
@@ -1820,7 +1808,7 @@ icp_hfi_async_indirect(uint32_t opcode, uint32_t req_hi, uint32_t req_lo, uint32
 
 /* ---- Sysctls ---- */
 static int
-sysctl_sweet_icp SYSCTL_HANDLER_ARGS
+sysctl_sweet_icp(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
 #pragma unused(oidp, arg1, arg2)
 	int val = icp_mode;
@@ -1832,7 +1820,7 @@ sysctl_sweet_icp SYSCTL_HANDLER_ARGS
 	if (val < 0 || val > 2) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&sweet_icp_lock);
+	nami_kpi_mtx_lock(sweet_icp_lock);
 #if defined(SWEET_ICP_HAVE_IPE_M3)
 	icp_pipe_stop_locked();
 #endif
@@ -1855,35 +1843,23 @@ sysctl_sweet_icp SYSCTL_HANDLER_ARGS
 	} else {
 		err = icp_bringup_locked(true);
 	}
-	lck_mtx_unlock(&sweet_icp_lock);
+	nami_kpi_mtx_unlock(sweet_icp_lock);
 	return err;
 }
-SYSCTL_PROC(_nami_cam, OID_AUTO, icp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_icp, "I",
-    "MED-04b: Titan 175 ICP A5 (0=off, 1=M1 probe+teardown, 2=M1 alive)");
 
 static int
-sysctl_sweet_icp_state SYSCTL_HANDLER_ARGS
+sysctl_sweet_icp_state(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
 #pragma unused(oidp, arg1, arg2)
 	char buf[192];
-	lck_mtx_lock(&sweet_icp_lock);
+	nami_kpi_mtx_lock(sweet_icp_lock);
 	strlcpy(buf, icp.status, sizeof(buf));
-	lck_mtx_unlock(&sweet_icp_lock);
+	nami_kpi_mtx_unlock(sweet_icp_lock);
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
-SYSCTL_PROC(_nami_cam, OID_AUTO, icp_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_icp_state, "A",
-    "MED-04b: Titan 175 ICP M1 status");
-
-SYSCTL_INT(_nami_cam, OID_AUTO, icp_irq, CTLFLAG_RW | CTLFLAG_LOCKED,
-    &icp_use_irq, 0, "MED-04b: use GIC SPI 463 IRQ (1) or 1 ms poll (0)");
-
-SYSCTL_INT(_nami_cam, OID_AUTO, icp_dbg, CTLFLAG_RW | CTLFLAG_LOCKED,
-    &icp_dbg_mask, 0, "MED-04b: ICP firmware debug queue mask");
 
 static int
-sysctl_sweet_icp_m2 SYSCTL_HANDLER_ARGS
+sysctl_sweet_icp_m2(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
 #pragma unused(oidp, arg1, arg2)
 	int val = 0, changed = 0;
@@ -1895,35 +1871,29 @@ sysctl_sweet_icp_m2 SYSCTL_HANDLER_ARGS
 		return EINVAL;
 	}
 #if defined(SWEET_ICP_HAVE_IPE)
-	lck_mtx_lock(&sweet_icp_lock);
+	nami_kpi_mtx_lock(sweet_icp_lock);
 #if defined(SWEET_ICP_HAVE_IPE_M3)
 	icp_pipe_stop_locked();
 #endif
 	err = icp_m2_selftest_locked(val);
-	lck_mtx_unlock(&sweet_icp_lock);
+	nami_kpi_mtx_unlock(sweet_icp_lock);
 	return err;
 #else
 	ICP_SAY("M2/M3 self-test requires private/camera IPE overlay (not built)\n");
 	return ENOTSUP;
 #endif
 }
-SYSCTL_PROC(_nami_cam, OID_AUTO, icp_m2, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_icp_m2, "I",
-    "MED-04c/d: Titan 175 IPE self-test (1=M2 copy+scale, 2=M2 dual, 3=M3 1:1+IQ+live-res)");
 
 static int
-sysctl_sweet_icp_m2_state SYSCTL_HANDLER_ARGS
+sysctl_sweet_icp_m2_state(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
 #pragma unused(oidp, arg1, arg2)
 	char buf[256];
-	lck_mtx_lock(&sweet_icp_lock);
+	nami_kpi_mtx_lock(sweet_icp_lock);
 	strlcpy(buf, icp.m2_status, sizeof(buf));
-	lck_mtx_unlock(&sweet_icp_lock);
+	nami_kpi_mtx_unlock(sweet_icp_lock);
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
-SYSCTL_PROC(_nami_cam, OID_AUTO, icp_m2_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_icp_m2_state, "A",
-    "MED-04c/d: Titan 175 IPE self-test result");
 
 /* ---- Live IFE -> IPE pipeline hooks & sysctls (MED-04d) ---- */
 int sweet_icp_pipe_enabled(void);
@@ -1950,10 +1920,10 @@ sweet_icp_pipe_process(uint64_t in_pa, uint32_t w, uint32_t h, uint32_t stride,
 	if (icp_pipe_mode <= 0) {
 		return ENOTSUP;
 	}
-	lck_mtx_lock(&sweet_icp_lock);
+	nami_kpi_mtx_lock(sweet_icp_lock);
 	int err = icp_pipe_process_locked(in_pa, w, h, stride, uv_off, gain_q8, out_kva, out_bytes);
 	if (err != 0) {
-		lck_mtx_unlock(&sweet_icp_lock);
+		nami_kpi_mtx_unlock(sweet_icp_lock);
 	}
 	/* On success, caller MUST call sweet_icp_pipe_release() after copying *out_kva */
 	return err;
@@ -1968,7 +1938,7 @@ void
 sweet_icp_pipe_release(void)
 {
 #if defined(SWEET_ICP_HAVE_IPE_M3)
-	lck_mtx_unlock(&sweet_icp_lock);
+	nami_kpi_mtx_unlock(sweet_icp_lock);
 #endif
 }
 
@@ -1976,14 +1946,14 @@ void
 sweet_icp_pipe_stop(void)
 {
 #if defined(SWEET_ICP_HAVE_IPE_M3)
-	lck_mtx_lock(&sweet_icp_lock);
+	nami_kpi_mtx_lock(sweet_icp_lock);
 	icp_pipe_stop_locked();
-	lck_mtx_unlock(&sweet_icp_lock);
+	nami_kpi_mtx_unlock(sweet_icp_lock);
 #endif
 }
 
 static int
-sysctl_sweet_icp_pipe SYSCTL_HANDLER_ARGS
+sysctl_sweet_icp_pipe(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
 #pragma unused(oidp, arg1, arg2)
 	int val = icp_pipe_mode, changed = 0;
@@ -1994,7 +1964,7 @@ sysctl_sweet_icp_pipe SYSCTL_HANDLER_ARGS
 	if (val < 0 || val > 2) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&sweet_icp_lock);
+	nami_kpi_mtx_lock(sweet_icp_lock);
 	icp_pipe_mode = val;
 #if defined(SWEET_ICP_HAVE_IPE_M3)
 	if (val == 0) {
@@ -2003,38 +1973,25 @@ sysctl_sweet_icp_pipe SYSCTL_HANDLER_ARGS
 		icp_pipe_update_status_locked();
 	}
 #endif
-	lck_mtx_unlock(&sweet_icp_lock);
+	nami_kpi_mtx_unlock(sweet_icp_lock);
 	return 0;
 }
-SYSCTL_PROC(_nami_cam, OID_AUTO, icp_pipe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_icp_pipe, "I",
-    "MED-04d: live IFE->IPE pipeline (0=IFE-only, 1=IFE+IPE IQ, 2=IFE+IPE 1:1 bypass)");
 
 static int
-sysctl_sweet_icp_pipe_state SYSCTL_HANDLER_ARGS
+sysctl_sweet_icp_pipe_state(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
 #pragma unused(oidp, arg1, arg2)
 	char buf[256];
-	lck_mtx_lock(&sweet_icp_lock);
+	nami_kpi_mtx_lock(sweet_icp_lock);
 	if (icp.pipe_status[0]) {
 		strlcpy(buf, icp.pipe_status, sizeof(buf));
 	} else {
 		snprintf(buf, sizeof(buf), "pipe=%d active=0 frames=0 errs=0 iq=%#x sharp=%d nr=%d",
 		    icp_pipe_mode, icp_iq_mask, icp_sharp_strength, icp_nr_strength);
 	}
-	lck_mtx_unlock(&sweet_icp_lock);
+	nami_kpi_mtx_unlock(sweet_icp_lock);
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
-SYSCTL_PROC(_nami_cam, OID_AUTO, icp_pipe_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_icp_pipe_state, "A",
-    "MED-04d: live IFE->IPE pipeline stats");
-
-SYSCTL_INT(_nami_cam, OID_AUTO, icp_iq, CTLFLAG_RW | CTLFLAG_LOCKED,
-    &icp_iq_mask, 0, "MED-04d: IPE IQ bitmask (bit0=CST12, bit1=ASF30, bit2=ANR10, bit3=CE12)");
-SYSCTL_INT(_nami_cam, OID_AUTO, icp_sharp, CTLFLAG_RW | CTLFLAG_LOCKED,
-    &icp_sharp_strength, 0, "MED-04d: IPE ASF30 sharpening strength (0..100)");
-SYSCTL_INT(_nami_cam, OID_AUTO, icp_nr, CTLFLAG_RW | CTLFLAG_LOCKED,
-    &icp_nr_strength, 0, "MED-04d: IPE noise-coring / ANR strength (0..100)");
 
 /* ---- Boot self-test thread (runs when kern.sweet_icp default >= 1) ---- */
 static void
@@ -2042,16 +1999,16 @@ icp_boot_thread(void *arg __unused, wait_result_t wr __unused)
 {
 	/* Wait until rootfs is mounted and sweet_cam has initialized (15 s) */
 	icp_sleep_ms(15000);
-	for (int i = 0; i < 30 && rootvnode == NULLVP; i++) {
+	for (int i = 0; i < 30 && !nami_kpi_rootfs_ready(); i++) {
 		icp_sleep_ms(500);
 	}
-	lck_mtx_lock(&sweet_icp_lock);
+	nami_kpi_mtx_lock(sweet_icp_lock);
 	if (icp_mode == 1) {
 		(void)icp_bringup_locked(false);
 	} else if (icp_mode == 2) {
 		(void)icp_bringup_locked(true);
 	}
-	lck_mtx_unlock(&sweet_icp_lock);
+	nami_kpi_mtx_unlock(sweet_icp_lock);
 	(void)thread_terminate(current_thread());
 	thread_block(THREAD_CONTINUE_NULL);
 }
@@ -2085,9 +2042,9 @@ sweet_icp_isp_pipe_stop(void *ctx __unused)
 static int
 sweet_icp_isp_get_status(void *ctx __unused, char *buf, size_t len)
 {
-	lck_mtx_lock(&sweet_icp_lock);
+	nami_kpi_mtx_lock(sweet_icp_lock);
 	strlcpy(buf, icp.status, len);
-	lck_mtx_unlock(&sweet_icp_lock);
+	nami_kpi_mtx_unlock(sweet_icp_lock);
 	return 0;
 }
 
@@ -2101,9 +2058,38 @@ static const struct nami_camera_isp_ops sweet_icp_isp_ops = {
 	.get_status   = sweet_icp_isp_get_status,
 };
 
+static void
+sweet_icp_register_sysctls(void)
+{
+	(void)nami_kpi_sysctl_add_proc("cam", "icp", NAMI_SYSCTL_RW, "I", NULL, 0,
+	    sysctl_sweet_icp, "MED-04b: Titan 175 ICP A5 (0=off, 1=M1 probe+teardown, 2=M1 alive)");
+	(void)nami_kpi_sysctl_add_proc("cam", "icp_state", NAMI_SYSCTL_RD, "A", NULL, 0,
+	    sysctl_sweet_icp_state, "MED-04b: Titan 175 ICP M1 status");
+	(void)nami_kpi_sysctl_add_int("cam", "icp_irq", NAMI_SYSCTL_RW, &icp_use_irq,
+	    "MED-04b: use GIC SPI 463 IRQ (1) or 1 ms poll (0)");
+	(void)nami_kpi_sysctl_add_int("cam", "icp_dbg", NAMI_SYSCTL_RW, &icp_dbg_mask,
+	    "MED-04b: ICP firmware debug queue mask");
+	(void)nami_kpi_sysctl_add_proc("cam", "icp_m2", NAMI_SYSCTL_RW, "I", NULL, 0,
+	    sysctl_sweet_icp_m2, "MED-04c/d: Titan 175 IPE self-test (1=M2 copy+scale, 2=M2 dual, 3=M3 1:1+IQ+live-res)");
+	(void)nami_kpi_sysctl_add_proc("cam", "icp_m2_state", NAMI_SYSCTL_RD, "A", NULL, 0,
+	    sysctl_sweet_icp_m2_state, "MED-04c/d: Titan 175 IPE self-test result");
+	(void)nami_kpi_sysctl_add_proc("cam", "icp_pipe", NAMI_SYSCTL_RW, "I", NULL, 0,
+	    sysctl_sweet_icp_pipe, "MED-04d: live IFE->IPE pipeline (0=IFE-only, 1=IFE+IPE IQ, 2=IFE+IPE 1:1 bypass)");
+	(void)nami_kpi_sysctl_add_proc("cam", "icp_pipe_state", NAMI_SYSCTL_RD, "A", NULL, 0,
+	    sysctl_sweet_icp_pipe_state, "MED-04d: live IFE->IPE pipeline stats");
+	(void)nami_kpi_sysctl_add_int("cam", "icp_iq", NAMI_SYSCTL_RW, &icp_iq_mask,
+	    "MED-04d: IPE IQ bitmask (bit0=CST12, bit1=ASF30, bit2=ANR10, bit3=CE12)");
+	(void)nami_kpi_sysctl_add_int("cam", "icp_sharp", NAMI_SYSCTL_RW, &icp_sharp_strength,
+	    "MED-04d: IPE ASF30 sharpening strength (0..100)");
+	(void)nami_kpi_sysctl_add_int("cam", "icp_nr", NAMI_SYSCTL_RW, &icp_nr_strength,
+	    "MED-04d: IPE noise-coring / ANR strength (0..100)");
+}
+
 void
 sweet_icp_init(void)
 {
+	sweet_icp_lock = nami_kpi_mtx_alloc("sweet_icp");
+	sweet_icp_register_sysctls();
 	if (!nami_qcom_chip_is_sm7250()) {
 		strlcpy(icp.status, "state=unsupported_chip", sizeof(icp.status));
 		ICP_SAY("not an SM7250 (board soc '%s', FDT '%s'): not starting\n",

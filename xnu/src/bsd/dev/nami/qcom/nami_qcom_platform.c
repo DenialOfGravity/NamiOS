@@ -11,7 +11,6 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <kern/clock.h>
-#include <kern/startup.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
@@ -26,6 +25,7 @@
 #include "nami_rtc.h"
 #include "nami_spmi.h"
 #include "nami_stall.h"
+#include "nami_startup.h"
 #include "nami_wdt.h"
 
 #ifdef NAMI_KEXT_BUILD
@@ -99,11 +99,11 @@ qcom_wdt_thread(void *arg, wait_result_t wr __unused)
 		if (t == 0) {
 			qcom_wdt_bark_setup(wdt); /* bark at 20 s -> SWEET STALL dump (bite unchanged) */
 		}
-		delay_for_interval((uint32_t)QCOM_WDT_PET_S * 1000u, NSEC_PER_MSEC);
+		nami_kpi_sleep_ms((uint32_t)QCOM_WDT_PET_S * 1000u);
 	}
 	printf("FLAME WDT: flamereboot=%d reached, no more pets: reset follows\n", reboot_s);
 	for (;;) {
-		delay_for_interval(1000000u, NSEC_PER_MSEC);
+		nami_kpi_sleep_ms(1000000u);
 	}
 }
 
@@ -286,13 +286,13 @@ static const struct nami_reboot_ops qcom_platform_reboot_ops = {
 };
 
 static void
-qcom_platform_register(void)
+qcom_platform_startup(void)
 {
 	(void)nami_wdt_register(&qcom_apss_wdt_ops);
 	(void)nami_rtc_register(&qcom_pm8150_rtc_ops);
 	(void)nami_reboot_register(&qcom_platform_reboot_ops);
+	qcom_reboot_map_regs();
 }
-STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, qcom_platform_register);
-STARTUP(EARLY_BOOT, STARTUP_RANK_MIDDLE, qcom_reboot_map_regs);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_BUS, "qcom-platform", qcom_platform_startup);
 
 #endif /* ARM64_BOARD_CONFIG_NAMI */

@@ -49,21 +49,18 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
-#include "nami_sysctl.h"
 #include "nami_stall.h"
 #include <sys/errno.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
-#include <kern/locks.h>
 #include <kern/sched_prim.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include "nami_qcom_soc.h"
 #include "nami_ife.h"
 #include "nami_qcom_chip.h"
-#include <vm/memory_types.h>
+#include "nami_kpi.h"
 
-extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 extern kern_return_t thread_terminate(thread_t);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
@@ -166,10 +163,9 @@ static struct {
 	uint32_t found_mclk_mnd[3];
 	const struct sensor *s;
 } cm;
-static LCK_GRP_DECLARE(sweet_cam_grp, "sweet_cam");
-static LCK_MTX_DECLARE(sweet_cam_lock, &sweet_cam_grp);
-static LCK_MTX_DECLARE(sweet_cam_common_lock, &sweet_cam_grp);
-static LCK_MTX_DECLARE(sweet_cam_smmu_mtx, &sweet_cam_grp);
+static nami_kpi_mtx_t sweet_cam_lock;
+static nami_kpi_mtx_t sweet_cam_common_lock;
+static nami_kpi_mtx_t sweet_cam_smmu_mtx;
 static vm_offset_t cam_common_gcc, cam_common_camcc, cam_common_smmu;
 static unsigned cam_titan_refs, cam_bus_refs;
 static bool cam_titan_gdsc_sw, cam_titan_gclk_sw;
@@ -217,7 +213,7 @@ wait_bits(vm_offset_t base, uint32_t off, uint32_t mask, uint32_t want, unsigned
 		if ((rd(base, off) & mask) == want) {
 			return true;
 		}
-		delay(10);
+		nami_kpi_delay_us(10);
 	}
 	return false;
 }
@@ -274,7 +270,7 @@ spmi_channel(unsigned sid, unsigned periph, bool write, vm_offset_t *ch)
 					cam_sp_obs_pa = base;
 				}
 			}
-			chan_cache[i].va = ml_io_map((vm_offset_t)(write ? base + 0x10000ULL * apid : base + 0x80ULL * apid), 0x80);
+			chan_cache[i].va = nami_kpi_io_map(write ? base + 0x10000ULL * apid : base + 0x80ULL * apid, 0x80, NAMI_IO_MAP_DEVICE);
 			chan_cache[i].apid = (uint16_t)apid;
 			chan_cache[i].write = write;
 			*ch = chan_cache[i].va;
@@ -302,7 +298,7 @@ spmi(unsigned sid, unsigned addr, bool write, uint8_t *val)
 		uint8_t data = 0;
 		unsigned i;
 		for (i = 0; i < 1000 && !((st = rd(ch, 0x08)) & 1u); i++) {
-			delay(1);
+			nami_kpi_delay_us(1);
 		}
 		if (i < 1000 && !write && !(st & 0xeu)) {
 			data = (uint8_t)rd(ch, 0x18);
@@ -372,7 +368,7 @@ pgpio_set(unsigned n, bool high)
 			ok = !spmi(PGPIO_SID, base + regs[i], true, &v) && !spmi(PGPIO_SID, base + regs[i], false, &back) &&
 			    (back & 0x87) == (vals[i] & 0x87);
 			if (!ok) {
-				delay(200);
+				nami_kpi_delay_us(200);
 			}
 		}
 		if (!ok) {
@@ -661,9 +657,9 @@ titan_down_locked(void)
 static bool
 titan_up(void)
 {
-	lck_mtx_lock(&sweet_cam_common_lock);
+	nami_kpi_mtx_lock(sweet_cam_common_lock);
 	bool ok = titan_up_locked();
-	lck_mtx_unlock(&sweet_cam_common_lock);
+	nami_kpi_mtx_unlock(sweet_cam_common_lock);
 	if (ok) {
 		cm.gdsc_switched = true;        /* tracks this caller's ref for titan_down() */
 	} else {
@@ -679,9 +675,9 @@ titan_down(void)
 		return;
 	}
 	cm.gdsc_switched = false;
-	lck_mtx_lock(&sweet_cam_common_lock);
+	nami_kpi_mtx_lock(sweet_cam_common_lock);
 	titan_down_locked();
-	lck_mtx_unlock(&sweet_cam_common_lock);
+	nami_kpi_mtx_unlock(sweet_cam_common_lock);
 }
 
 static bool
@@ -761,7 +757,7 @@ reset_set(bool high)
 static void
 half_bit(void)
 {
-	delay(5);
+	nami_kpi_delay_us(5);
 }
 
 static void
@@ -1273,14 +1269,14 @@ common_bus_up_locked(void)
 int
 sweet_cam_common_get(vm_offset_t *camcc_out, vm_offset_t *gcc_out, vm_offset_t *smmu_out)
 {
-	lck_mtx_lock(&sweet_cam_common_lock);
+	nami_kpi_mtx_lock(sweet_cam_common_lock);
 	if (!cam_common_maps_locked()) {
-		lck_mtx_unlock(&sweet_cam_common_lock);
+		nami_kpi_mtx_unlock(sweet_cam_common_lock);
 		return ENOMEM;
 	}
 	if (cam_bus_refs == 0) {
 		if (!common_bus_up_locked()) {
-			lck_mtx_unlock(&sweet_cam_common_lock);
+			nami_kpi_mtx_unlock(sweet_cam_common_lock);
 			return EIO;
 		}
 	}
@@ -1288,30 +1284,30 @@ sweet_cam_common_get(vm_offset_t *camcc_out, vm_offset_t *gcc_out, vm_offset_t *
 	if (camcc_out) *camcc_out = cam_common_camcc;
 	if (gcc_out) *gcc_out = cam_common_gcc;
 	if (smmu_out) *smmu_out = cam_common_smmu;
-	lck_mtx_unlock(&sweet_cam_common_lock);
+	nami_kpi_mtx_unlock(sweet_cam_common_lock);
 	return 0;
 }
 
 void
 sweet_cam_common_put(void)
 {
-	lck_mtx_lock(&sweet_cam_common_lock);
+	nami_kpi_mtx_lock(sweet_cam_common_lock);
 	if (cam_bus_refs > 0 && --cam_bus_refs == 0) {
 		common_bus_down_locked();
 	}
-	lck_mtx_unlock(&sweet_cam_common_lock);
+	nami_kpi_mtx_unlock(sweet_cam_common_lock);
 }
 
 void
 sweet_cam_smmu_lock(void)
 {
-	lck_mtx_lock(&sweet_cam_smmu_mtx);
+	nami_kpi_mtx_lock(sweet_cam_smmu_mtx);
 }
 
 void
 sweet_cam_smmu_unlock(void)
 {
-	lck_mtx_unlock(&sweet_cam_smmu_mtx);
+	nami_kpi_mtx_unlock(sweet_cam_smmu_mtx);
 }
 
 /* ---- IFE-exclusive RCGs and branches (shared slow_ahb/camnoc_axi/cpas_ahb/GCC AXI owned by sweet_cam_common) ---- */
@@ -1475,7 +1471,7 @@ cap_smmu_up_locked(void)
 	wr(cap.smmu, 0x800 + 4 * free_smr, 1u << 31 | ife_mask << 16 | ife_sid);
 	wr(cap.smmu, 0x70, 0);                          /* sTLBGSYNC */
 	for (int i = 0; i < 1000 && (rd(cap.smmu, 0x74) & 1u); i++) {
-		delay(10);
+		nami_kpi_delay_us(10);
 	}
 	cap.smmu_set = true;
 	printf("SWEET CAM: SMMU: IFE streams %#x/%#x -> CB%u (translation off) via SMR%u: SMR %#x S2CR %#x\n", ife_sid,
@@ -1532,7 +1528,7 @@ cap_smmu_down(void)
 	wr(cap.smmu, cap.smmu_gr1 + 0x800 + 4 * cap.cb_n, 0);
 	wr(cap.smmu, 0x70, 0);
 	for (int i = 0; i < 1000 && (rd(cap.smmu, 0x74) & 1u); i++) {
-		delay(10);
+		nami_kpi_delay_us(10);
 	}
 	/* r17d: each run took the next bank (CB6, 7, 8): the reads of the given-back one, to see why */
 	printf("SWEET CAM: SMMU CB%u given back: CBAR %#x CBA2R %#x SCTLR %#x; SMR%u %#x S2CR %#x\n", cap.cb_n,
@@ -1803,7 +1799,7 @@ paths_down(void)
 	if (cap.ife_on) {
 		wr(cap.ife, WM0_CFG, 0);
 		wr(cap.ife, IFE_REG_UPDATE, 0x2);
-		delay(1000);
+		nami_kpi_delay_us(1000);
 		cap.ife_on = false;
 	}
 }
@@ -2171,7 +2167,7 @@ sensor_table(const char *name)
 		if (e[i].delay_us >= 1000) {
 			sleep_ms(e[i].delay_us > 100000 ? 100 : e[i].delay_us / 1000);
 		} else if (e[i].delay_us) {
-			delay(e[i].delay_us);
+			nami_kpi_delay_us(e[i].delay_us);
 		}
 	}
 	printf("SWEET CAM: the sensor's \"%s\": %u writes\n", name, count);
@@ -2211,7 +2207,7 @@ pll2_up(void)
 	if (!cwr(Z_MODE, crd(Z_MODE) | 2u, 2u)) {
 		return false;
 	}
-	delay(1);
+	nami_kpi_delay_us(1);
 	if (!cwr(Z_MODE, crd(Z_MODE) | 4u, 4u) || !cwr(Z_OPMODE, 1, 1u)) {
 		return false;
 	}
@@ -2269,7 +2265,7 @@ refgen_on(void)
 	if (!(v & 1u)) {
 		wr(sc.refgen, REFGEN_PWRDWN_CTRL5, v | 1u);
 		sc.refgen_switched = true;
-		delay(5);
+		nami_kpi_delay_us(5);
 	}
 	return true;
 }
@@ -2611,7 +2607,7 @@ lens_ready(const struct lens_chip *c, unsigned ms)
 		if (lens_get(c, c->probe_reg, &st) && st == 0) {
 			return true;
 		}
-		delay(1000);
+		nami_kpi_delay_us(1000);
 	}
 	printf("SWEET CAM: lens %s: status %#x after %u ms\n", c->name, st, ms);
 	return false;
@@ -2795,7 +2791,7 @@ lens_park(void)
 		if (!lens_move(to)) {
 			break;
 		}
-		delay(LENS_PARK_MS * 1000);
+		nami_kpi_delay_us(LENS_PARK_MS * 1000);
 	}
 }
 
@@ -3024,7 +3020,7 @@ capture_sensor(unsigned si, unsigned mode_n, uint64_t options)
 		if (ok) {
 			unsigned done = 0, ms = 0;
 			for (; ms < 4000 && done < wanted; ms++) {
-				delay(1000);
+				nami_kpi_delay_us(1000);
 				if (!(rd(cap.ife, BUS_IRQ_STATUS1) & 1u)) {
 					continue;
 				}
@@ -3105,8 +3101,7 @@ enum { PLACE_FREE, PLACE_WRITING, PLACE_READY, PLACE_READING, PLACE_QUEUED };   
 static const unsigned ios_to_ours[4] = { ~0u, 0, 2, 1 };
 static const unsigned ours_to_ios[3] = { 1, 3, 2 };
 
-static LCK_GRP_DECLARE(ios_grp, "sweet_cam_ios");
-static LCK_MTX_DECLARE(ios_lock, &ios_grp);
+static nami_kpi_mtx_t ios_lock;
 static struct {
 	uint8_t         state;
 	uint64_t        sequence, time;
@@ -3454,12 +3449,12 @@ ios_select(unsigned si, uint32_t mode_n, unsigned cls)
 static void
 places_reset(void)
 {
-	lck_mtx_lock(&ios_lock);
+	nami_kpi_mtx_lock(ios_lock);
 	for (int i = 0; i < RING; i++) {
 		place[i].state = PLACE_FREE;
 		place[i].sequence = 0;
 	}
-	lck_mtx_unlock(&ios_lock);
+	nami_kpi_mtx_unlock(ios_lock);
 }
 
 /*
@@ -3477,13 +3472,13 @@ ios_warm_switch(uint32_t mode_n)
 	uint32_t frame_ms = (uint32_t)((uint64_t)ios_line_ns * ios_now.frame_lines / 1000000u) + 5;
 	uint64_t t0 = ios_ms();
 	flash_stop();           /* 0933 */
-	lck_mtx_lock(&ios_lock);
+	nami_kpi_mtx_lock(ios_lock);
 	ios_streaming = false;
 	for (int i = 0; i < RING; i++) {
 		place[i].state = PLACE_FREE;    /* (a read copying out of one now gives it back as it finds it: free) */
 		place[i].sequence = 0;
 	}
-	lck_mtx_unlock(&ios_lock);
+	nami_kpi_mtx_unlock(ios_lock);
 	wakeup(&ios_frames_done);
 	ios_halt();             /* 0934 */
 	(void)sensor_table("off");
@@ -3509,10 +3504,10 @@ ios_warm_switch(uint32_t mode_n)
 	    sensor_exposure(lines, gain_code(gain), frame_lines, dgain_limit(ios_dgain));
 	bool now_ife = false;
 	if (ok && want_ife) {
-		lck_mtx_lock(&ios_lock);
+		nami_kpi_mtx_lock(ios_lock);
 		struct nami_ife_params snap = ios_ife_params;
 		ios_ife_params.wb_dirty = ios_ife_params.ccm_dirty = ios_ife_params.gamma_dirty = ios_ife_params.lsc_dirty = false;
-		lck_mtx_unlock(&ios_lock);
+		nami_kpi_mtx_unlock(ios_lock);
 		if ((cap_ife_active || nami_ife_clocks_up(cap.camcc)) &&
 		    nami_ife_start((int)phy, m->lanes, lane_cfg, 0, m->width, m->height, ios_mode_bayer(m), ios_black,
 		    (uint32_t)ring_pa, (uint32_t)(ring_pa + ios_nv12_uv_off), ios_nv12_stride, &snap)) {
@@ -3558,7 +3553,7 @@ ios_warm_switch(uint32_t mode_n)
 	ios_now.frame_lines = ios_next.frame_lines = frame_lines;
 	ios_next.from = 0;
 	exp_pipe_reset();
-	lck_mtx_lock(&ios_lock);
+	nami_kpi_mtx_lock(ios_lock);
 	place[0].state = PLACE_WRITING;
 	place[0].nv12 = now_ife;
 	place[0].shaded = now_ife && nami_ife_lsc_active();
@@ -3567,7 +3562,7 @@ ios_warm_switch(uint32_t mode_n)
 	place[0].wb_b = ios_ife_params.wb_b;
 	ios_streaming = true;
 	ios_last_read = ios_ms();
-	lck_mtx_unlock(&ios_lock);
+	nami_kpi_mtx_unlock(ios_lock);
 	printf("SWEET CAM: /dev/redwood-camera: mode %u -> %u (%s) without a power cycle in %llu ms\n", old_n, mode_n,
 	    now_ife ? "IFE0 NV12" : "RAW10", (unsigned long long)(ios_ms() - t0));
 	return true;
@@ -3630,7 +3625,7 @@ ios_session(void)
 		return;
 	}
 	places_reset();
-	lck_mtx_lock(&ios_lock);
+	nami_kpi_mtx_lock(ios_lock);
 	place[0].state = PLACE_WRITING;
 	lines = ios_ask.lines;
 	gain = ios_ask.gain;
@@ -3640,12 +3635,12 @@ ios_session(void)
 	if (want_ife) {
 		ios_ife_params.wb_dirty = ios_ife_params.ccm_dirty = ios_ife_params.gamma_dirty = ios_ife_params.lsc_dirty = false;
 	}
-	lck_mtx_unlock(&ios_lock);
+	nami_kpi_mtx_unlock(ios_lock);
 	exposure_limits(&lines, &gain, &frame_lines);
-	lck_mtx_lock(&sweet_cam_lock);
+	nami_kpi_mtx_lock(sweet_cam_lock);
 	if (!tab_load(sensor_capture[ios_sensor].file)) {
 		ios_broken = true;
-		lck_mtx_unlock(&sweet_cam_lock);
+		nami_kpi_mtx_unlock(sweet_cam_lock);
 		return;
 	}
 	bool ok = stream_up_ex(ios_sensor, ios_mode_n, 0, 0, lines, gain_code(gain), frame_lines, dgain_limit(ios_dgain),
@@ -3672,7 +3667,7 @@ ios_session(void)
 		ios_broken = ios_start_failures >= 3;
 		stream_down(powered);
 		tab_free();
-		lck_mtx_unlock(&sweet_cam_lock);
+		nami_kpi_mtx_unlock(sweet_cam_lock);
 		sleep_ms(200);
 		return;
 	}
@@ -3685,10 +3680,10 @@ ios_session(void)
 	printf("SWEET CAM: /dev/redwood-camera: streaming the %s, mode %u %ux%u; exposure %u lines, gain %u/256, frame %u lines\n",
 	    sensors[ios_sensor].name, ios_mode_n, ios_mode->width, ios_mode->height, lines, gain, frame_lines);
 	uint64_t last_frame = ios_ms(), closed_at = 0;
-	lck_mtx_lock(&ios_lock);
+	nami_kpi_mtx_lock(ios_lock);
 	ios_streaming = true;
 	ios_last_read = ios_ms();
-	lck_mtx_unlock(&ios_lock);
+	nami_kpi_mtx_unlock(ios_lock);
 	for (;;) {
 		if (!ios_open) {
 			/* 0934: a close followed by an open (the vendor's stop and start) keeps the frames going */
@@ -3704,13 +3699,13 @@ ios_session(void)
 		}
 		if (ios_switch_to != 0) {
 			/* 0932: another mode of this sensor: switched here; the same mode: nothing; another sensor: the session ends */
-			lck_mtx_lock(&ios_lock);
+			nami_kpi_mtx_lock(ios_lock);
 			unsigned to = ios_switch_to, cls = ios_switch_class;
 			uint32_t want = ios_switch_mode;
 			if (to - 1 == ios_sensor) {
 				ios_switch_to = 0;
 			}
-			lck_mtx_unlock(&ios_lock);
+			nami_kpi_mtx_unlock(ios_lock);
 			if (to - 1 != ios_sensor) {
 				why = "another sensor asked for";
 				break;
@@ -3753,9 +3748,9 @@ ios_session(void)
 					nami_ife_show_paths("no frame");
 					if (ios_frames_done == 0) {
 						printf("SWEET CAM: IFE0 timed out with 0 frames: falling back to IFE-lite RAW10\n");
-						lck_mtx_lock(&ios_lock);
+						nami_kpi_mtx_lock(ios_lock);
 						ios_fmt_want = NAMI_CAM_FMT_RAW10;
-						lck_mtx_unlock(&ios_lock);
+						nami_kpi_mtx_unlock(ios_lock);
 						why = "IFE0 no frame (falling back to RAW10)";
 						break;
 					}
@@ -3772,7 +3767,7 @@ ios_session(void)
 			}
 			continue;
 		}
-		lck_mtx_lock(&ios_lock);
+		nami_kpi_mtx_lock(ios_lock);
 		if (got_done) {
 			last_frame = now;
 			ios_frames_done++;
@@ -3900,7 +3895,7 @@ ios_session(void)
 		uint32_t fpos = ios_focus.pos;
 		bool fpark = ios_focus.park;
 		ios_focus.pending = ios_focus.pending && !focus;
-		lck_mtx_unlock(&ios_lock);
+		nami_kpi_mtx_unlock(ios_lock);
 		/* 0933: the flash's writes, outside the lock (each a few SPMI writes, read back) */
 		if (flash_off) {
 			flash_stop();
@@ -3929,12 +3924,12 @@ ios_session(void)
 				uint32_t to = lens.pos > 4 * LENS_PARK_STEP ? lens.pos - 4 * LENS_PARK_STEP : 0;
 				(void)lens_move(to);
 				if (lens.up && lens.pos > 0) {
-					lck_mtx_lock(&ios_lock);
+					nami_kpi_mtx_lock(ios_lock);
 					if (!ios_focus.pending) {
 						ios_focus.pending = true;
 						ios_focus.park = true;
 					}
-					lck_mtx_unlock(&ios_lock);
+					nami_kpi_mtx_unlock(ios_lock);
 				}
 			} else {
 				if (lens_move(fpos)) {
@@ -3959,9 +3954,9 @@ ios_session(void)
 					ios_dgain = dg;
 				}
 				uint64_t lag = (uint64_t)(cam_exp_lag >= 1 && cam_exp_lag <= 4 ? cam_exp_lag : 2);
-				lck_mtx_lock(&ios_lock);
+				nami_kpi_mtx_lock(ios_lock);
 				exp_pipe_push(al, ag, af, ios_frames_done + lag);
-				lck_mtx_unlock(&ios_lock);
+				nami_kpi_mtx_unlock(ios_lock);
 				cam_sof_exp_cnt++;
 			}
 		}
@@ -3974,12 +3969,12 @@ ios_session(void)
 		}
 	}
 	flash_stop();           /* 0933 */
-	lck_mtx_lock(&ios_lock);
+	nami_kpi_mtx_lock(ios_lock);
 	ios_streaming = false;
 	for (int i = 0; i < RING; i++) {
 		place[i].state = PLACE_FREE;
 	}
-	lck_mtx_unlock(&ios_lock);
+	nami_kpi_mtx_unlock(ios_lock);
 	wakeup(&ios_frames_done);
 	if (!ios_broken) {
 		ios_halt();     /* 0934 */
@@ -3988,7 +3983,7 @@ ios_session(void)
 	sleep_ms(40);
 	stream_down(powered);
 	tab_free();
-	lck_mtx_unlock(&sweet_cam_lock);
+	nami_kpi_mtx_unlock(sweet_cam_lock);
 	printf("SWEET CAM: /dev/redwood-camera: the frames stopped (%s): %llu done, %llu given, %llu written over\n", why,
 	    ios_frames_done, ios_given, ios_writes_late);
 }
@@ -3999,15 +3994,15 @@ ios_thread(void *arg __unused, wait_result_t w __unused)
 	uint32_t mode_n = ~0u, which = 1;       /* (HackiOS numbering: the back camera first) */
 	(void)PE_parse_boot_argn("sweetcam_mode", &mode_n, sizeof(mode_n));
 	(void)PE_parse_boot_argn("sweetcam_sensor", &which, sizeof(which));
-	lck_mtx_lock(&sweet_cam_lock);
+	nami_kpi_mtx_lock(sweet_cam_lock);
 	if (!ios_select(ios_to_ours[which & 3] == ~0u ? 0 : ios_to_ours[which & 3], mode_n, CLASS_AUTO)) {
 		ios_broken = true;
 	}
-	lck_mtx_unlock(&sweet_cam_lock);
+	nami_kpi_mtx_unlock(sweet_cam_lock);
 	while (!ios_broken) {
-		lck_mtx_lock(&ios_lock);
+		nami_kpi_mtx_lock(ios_lock);
 		while (!ios_broken && !(ios_open && ios_wanted) && ios_switch_to == 0) {
-			(void)msleep(&ios_open, &ios_lock, PZERO, "redwood-camera-idle", NULL);
+			(void)nami_kpi_mtx_sleep(ios_lock, &ios_open, THREAD_UNINT);
 		}
 		unsigned to = ios_switch_to, cls = ios_switch_class;
 		uint32_t want = ios_switch_mode;
@@ -4015,12 +4010,12 @@ ios_thread(void *arg __unused, wait_result_t w __unused)
 		if (!to) {
 			ios_wanted = false;
 		}
-		lck_mtx_unlock(&ios_lock);
+		nami_kpi_mtx_unlock(ios_lock);
 		if (ios_broken) {
 			break;
 		}
 		if (to != 0) {
-			lck_mtx_lock(&sweet_cam_lock);
+			nami_kpi_mtx_lock(sweet_cam_lock);
 			unsigned prev = ios_sensor;
 			uint32_t prev_mode = ios_mode_n;
 			bool had = ios_selected, ok = ios_select(to - 1, want, cls);
@@ -4030,7 +4025,7 @@ ios_thread(void *arg __unused, wait_result_t w __unused)
 				    sensors[prev].name);
 				ok = ios_select(prev, prev_mode, CLASS_AUTO);
 			}
-			lck_mtx_unlock(&sweet_cam_lock);
+			nami_kpi_mtx_unlock(sweet_cam_lock);
 			if (!ok) {
 				ios_broken = true;
 				break;
@@ -4099,7 +4094,7 @@ sweet_cam_ops_open(void *ctx __unused)
 static int
 sweet_cam_ops_close(void *ctx __unused)
 {
-	lck_mtx_lock(&ios_lock);
+	nami_kpi_mtx_lock(ios_lock);
 	ios_open = false;
 	ios_wanted = false;
 	ios_fmt_want = NAMI_CAM_FMT_RAW10;
@@ -4107,7 +4102,7 @@ sweet_cam_ops_close(void *ctx __unused)
 	nami_ife_params_init(&ios_ife_params);
 	ios_ife_params_ready = true;
 	ios_epoch++;            /* 0934 */
-	lck_mtx_unlock(&ios_lock);
+	nami_kpi_mtx_unlock(ios_lock);
 	wakeup(&ios_open);
 	wakeup(&ios_frames_done);
 	return 0;
@@ -4124,19 +4119,19 @@ sweet_cam_ops_start_stream(void *ctx __unused, const struct nami_camera_stream_c
 		    cfg->mode_class > CLASS_VIDEO60) {
 			return EINVAL;
 		}
-		lck_mtx_lock(&ios_lock);
+		nami_kpi_mtx_lock(ios_lock);
 		ios_switch_mode = cfg->mode;
 		ios_switch_class = cfg->mode_class;
 		ios_epoch++;
 		ios_switch_to = ios_to_ours[cfg->sensor_id] + 1u;
 		ios_open = true;
 		ios_wanted = true;
-		lck_mtx_unlock(&ios_lock);
+		nami_kpi_mtx_unlock(ios_lock);
 	} else {
-		lck_mtx_lock(&ios_lock);
+		nami_kpi_mtx_lock(ios_lock);
 		ios_open = true;
 		ios_wanted = true;
-		lck_mtx_unlock(&ios_lock);
+		nami_kpi_mtx_unlock(ios_lock);
 	}
 	wakeup(&ios_open);
 	wakeup(&ios_frames_done);
@@ -4146,10 +4141,10 @@ sweet_cam_ops_start_stream(void *ctx __unused, const struct nami_camera_stream_c
 static int
 sweet_cam_ops_stop_stream(void *ctx __unused)
 {
-	lck_mtx_lock(&ios_lock);
+	nami_kpi_mtx_lock(ios_lock);
 	ios_wanted = false;
 	ios_epoch++;
-	lck_mtx_unlock(&ios_lock);
+	nami_kpi_mtx_unlock(ios_lock);
 	wakeup(&ios_open);
 	wakeup(&ios_frames_done);
 	return 0;
@@ -4161,13 +4156,13 @@ sweet_cam_ops_dequeue_frame(void *ctx __unused, struct nami_camera_frame *frame_
 	uint64_t since = ios_ms();
 	uint64_t wait_limit = timeout_ms ? (uint64_t)timeout_ms : READ_WAIT_MS;
 	uint32_t epoch = ios_epoch;
-	int b = -1, error = 0;
+	int b = -1;
 
-	lck_mtx_lock(&ios_lock);
+	nami_kpi_mtx_lock(ios_lock);
 	ios_last_read = ios_ms();
 	for (;;) {
 		if (ios_broken) {
-			lck_mtx_unlock(&ios_lock);
+			nami_kpi_mtx_unlock(ios_lock);
 			return EIO;
 		}
 		b = -1;
@@ -4190,18 +4185,20 @@ sweet_cam_ops_dequeue_frame(void *ctx __unused, struct nami_camera_frame *frame_
 		 * the thread that reads, which r18g kept 3-15 s; it reads again on EAGAIN, and a start in progress goes on
 		 */
 		if (ios_ms() - since > wait_limit || ios_epoch != epoch) {
-			lck_mtx_unlock(&ios_lock);
+			nami_kpi_mtx_unlock(ios_lock);
 			return EAGAIN;
 		}
 		if (!ios_streaming && !ios_wanted) {
 			ios_wanted = true;
 			wakeup(&ios_open);
 		}
-		struct timespec ts = { 0, 100 * NSEC_PER_MSEC };
-		error = msleep(&ios_frames_done, &ios_lock, PZERO | PCATCH, "redwood-camera", &ts);
-		if (error != 0 && error != EWOULDBLOCK) {
-			lck_mtx_unlock(&ios_lock);
-			return error;
+		uint64_t dl = 0;
+		clock_interval_to_deadline(100, NSEC_PER_MSEC, &dl);
+		wait_result_t wr = nami_kpi_mtx_sleep_deadline(ios_lock, &ios_frames_done,
+		    THREAD_ABORTSAFE, dl);
+		if (wr == THREAD_INTERRUPTED) {
+			nami_kpi_mtx_unlock(ios_lock);
+			return EINTR;
 		}
 		ios_last_read = ios_ms();
 	}
@@ -4256,7 +4253,7 @@ sweet_cam_ops_dequeue_frame(void *ctx __unused, struct nami_camera_frame *frame_
 	frame_out->needs_cache_inv = true;
 	frame_out->cookie = (uint64_t)b;
 	ios_copying++;          /* 0932: the places are not given back while it copies */
-	lck_mtx_unlock(&ios_lock);
+	nami_kpi_mtx_unlock(ios_lock);
 	return 0;
 }
 
@@ -4266,7 +4263,7 @@ sweet_cam_ops_release_frame(void *ctx __unused, uint64_t cookie)
 	if (cookie >= RING) {
 		return;
 	}
-	lck_mtx_lock(&ios_lock);
+	nami_kpi_mtx_lock(ios_lock);
 	if (ios_copying > 0) {
 		ios_copying--;
 	}
@@ -4274,14 +4271,14 @@ sweet_cam_ops_release_frame(void *ctx __unused, uint64_t cookie)
 		place[cookie].state = PLACE_READY;
 	}
 	ios_last_read = ios_ms();
-	lck_mtx_unlock(&ios_lock);
+	nami_kpi_mtx_unlock(ios_lock);
 }
 
 /* SYS-04: the pixel path's colour tables, taken at the next frame's start; NULL = the default (shading: off) */
 static int
 ios_colour_table(uint32_t table, const void *values)
 {
-	lck_mtx_lock(&ios_lock);
+	nami_kpi_mtx_lock(ios_lock);
 	switch (table) {
 	case NAMI_CAM_COLOUR_MATRIX:
 		if (values != NULL) {
@@ -4308,10 +4305,10 @@ ios_colour_table(uint32_t table, const void *values)
 		ios_ife_params.lsc_dirty = true;
 		break;
 	default:
-		lck_mtx_unlock(&ios_lock);
+		nami_kpi_mtx_unlock(ios_lock);
 		return EINVAL;
 	}
-	lck_mtx_unlock(&ios_lock);
+	nami_kpi_mtx_unlock(ios_lock);
 	return 0;
 }
 
@@ -4320,20 +4317,20 @@ sweet_cam_ops_set_control(void *ctx __unused, const struct nami_camera_control *
 {
 	switch (ctrl->id) {
 	case NAMI_CAM_CTRL_EXPOSURE:
-		lck_mtx_lock(&ios_lock);
+		nami_kpi_mtx_lock(ios_lock);
 		ios_ask.lines = ctrl->u.exposure.lines;
 		ios_ask.gain = ctrl->u.exposure.gain;
 		ios_ask.frame_lines = ctrl->u.exposure.frame_lines;
 		ios_ask.dgain = ctrl->u.exposure.dgain; /* 0931: digital gain, 256 = 1x, 0 = as it is */
 		ios_ask.pending = true;
-		lck_mtx_unlock(&ios_lock);
+		nami_kpi_mtx_unlock(ios_lock);
 		return 0;
 	case NAMI_CAM_CTRL_GAIN:
-		lck_mtx_lock(&ios_lock);
+		nami_kpi_mtx_lock(ios_lock);
 		ios_ask.gain = ctrl->u.gain.gain;
 		ios_ask.dgain = ctrl->u.gain.dgain;
 		ios_ask.pending = true;
-		lck_mtx_unlock(&ios_lock);
+		nami_kpi_mtx_unlock(ios_lock);
 		return 0;
 	case NAMI_CAM_CTRL_FPS: {
 		if (ctrl->u.fps.fps_milli == 0u || ios_line_ns == 0u) {
@@ -4343,20 +4340,20 @@ sweet_cam_ops_set_control(void *ctx __unused, const struct nami_camera_control *
 		if (fl_calc > FRAME_LINES_MAX) {
 			fl_calc = FRAME_LINES_MAX;
 		}
-		lck_mtx_lock(&ios_lock);
+		nami_kpi_mtx_lock(ios_lock);
 		ios_ask.frame_lines = (uint32_t)fl_calc;
 		ios_ask.pending = true;
-		lck_mtx_unlock(&ios_lock);
+		nami_kpi_mtx_unlock(ios_lock);
 		return 0;
 	}
 	case NAMI_CAM_CTRL_FORMAT:
-		lck_mtx_lock(&ios_lock);
+		nami_kpi_mtx_lock(ios_lock);
 		ios_fmt_want = ctrl->u.format.format;
 		ios_fmt_modes = ctrl->u.format.modes;
-		lck_mtx_unlock(&ios_lock);
+		nami_kpi_mtx_unlock(ios_lock);
 		return 0;
 	case NAMI_CAM_CTRL_WHITE_BALANCE:
-		lck_mtx_lock(&ios_lock);
+		nami_kpi_mtx_lock(ios_lock);
 		if (ctrl->u.white_balance.r != 0u) {
 			ios_ife_params.wb_r = ctrl->u.white_balance.r;
 		}
@@ -4367,7 +4364,7 @@ sweet_cam_ops_set_control(void *ctx __unused, const struct nami_camera_control *
 			ios_ife_params.wb_b = ctrl->u.white_balance.b;
 		}
 		ios_ife_params.wb_dirty = true;
-		lck_mtx_unlock(&ios_lock);
+		nami_kpi_mtx_unlock(ios_lock);
 		return 0;
 	case NAMI_CAM_CTRL_COLOUR:
 		return ios_colour_table(ctrl->u.colour.table, ctrl->u.colour.values);
@@ -4376,11 +4373,11 @@ sweet_cam_ops_set_control(void *ctx __unused, const struct nami_camera_control *
 		if (ctrl->u.focus.mode > REDWOOD_CAMERA_FOCUS_PARK) {
 			return EINVAL;
 		}
-		lck_mtx_lock(&ios_lock);
+		nami_kpi_mtx_lock(ios_lock);
 		ios_focus.pos = ctrl->u.focus.pos > LENS_MAX ? LENS_MAX : ctrl->u.focus.pos;
 		ios_focus.park = ctrl->u.focus.mode == REDWOOD_CAMERA_FOCUS_PARK;
 		ios_focus.pending = true;
-		lck_mtx_unlock(&ios_lock);
+		nami_kpi_mtx_unlock(ios_lock);
 		return 0;
 	case NAMI_CAM_CTRL_SENSOR_MODE:
 		if (ctrl->u.sensor_mode.sensor_id >= 4u ||
@@ -4388,12 +4385,12 @@ sweet_cam_ops_set_control(void *ctx __unused, const struct nami_camera_control *
 		    ctrl->u.sensor_mode.mode_class > CLASS_VIDEO60) {
 			return EINVAL;
 		}
-		lck_mtx_lock(&ios_lock);
+		nami_kpi_mtx_lock(ios_lock);
 		ios_switch_mode = ctrl->u.sensor_mode.mode;
 		ios_switch_class = ctrl->u.sensor_mode.mode_class; /* 0932: the mode's class when mode is ~0 */
 		ios_epoch++;                                       /* 0934 */
 		ios_switch_to = ios_to_ours[ctrl->u.sensor_mode.sensor_id] + 1u;
-		lck_mtx_unlock(&ios_lock);
+		nami_kpi_mtx_unlock(ios_lock);
 		wakeup(&ios_open);
 		wakeup(&ios_frames_done);
 		return 0;
@@ -4408,12 +4405,12 @@ static int
 sweet_cam_ops_flash_strobe(void *ctx __unused, uint32_t ma, uint32_t frames, bool pre)
 {
 	uint32_t clamped = frames == 0u ? 1u : (frames > FLASH_FRAMES_MAX ? FLASH_FRAMES_MAX : frames);
-	lck_mtx_lock(&ios_lock);
+	nami_kpi_mtx_lock(ios_lock);
 	ios_flash_ask.ma = ma;
 	ios_flash_ask.frames = clamped;
 	ios_flash_ask.pre = pre;
 	ios_flash_ask.pending = true;
-	lck_mtx_unlock(&ios_lock);
+	nami_kpi_mtx_unlock(ios_lock);
 	return 0;
 }
 
@@ -4453,7 +4450,7 @@ static struct { volatile bool busy; unsigned what; uint64_t a, b, c; } job;
 static void
 cam_job(void *arg __unused, wait_result_t w __unused)
 {
-	lck_mtx_lock(&sweet_cam_lock);
+	nami_kpi_mtx_lock(sweet_cam_lock);
 	int err = EINVAL;
 	if (job.what == 20) {
 		err = capture_tpg();
@@ -4469,7 +4466,7 @@ cam_job(void *arg __unused, wait_result_t w __unused)
 	}
 	printf("SWEET CAM: job %u done: %d\n", job.what, err);
 	job.busy = false;
-	lck_mtx_unlock(&sweet_cam_lock);
+	nami_kpi_mtx_unlock(sweet_cam_lock);
 	(void)thread_terminate(current_thread());
 	thread_block(THREAD_CONTINUE_NULL);
 }
@@ -4512,7 +4509,7 @@ sweet_cam_cmd_args(unsigned what, uint64_t a, uint64_t b, uint64_t c)
 		printf("SWEET CAM: job %u started on its own thread\n", what);
 		return 0;
 	}
-	lck_mtx_lock(&sweet_cam_lock);
+	nami_kpi_mtx_lock(sweet_cam_lock);
 	int err = 0;
 	if (what == 23) {
 		tab_flush();    /* 0932 */
@@ -4529,7 +4526,7 @@ sweet_cam_cmd_args(unsigned what, uint64_t a, uint64_t b, uint64_t c)
 	} else {
 		err = EINVAL;
 	}
-	lck_mtx_unlock(&sweet_cam_lock);
+	nami_kpi_mtx_unlock(sweet_cam_lock);
 	return err;
 }
 
@@ -4555,12 +4552,12 @@ cam_thread(void *arg __unused, wait_result_t wr __unused)
 		nami_camera_unregister_ops(&sweet_cam_ops);
 		goto out;
 	}
-	cm.gcc = ml_io_map((vm_offset_t)(gcc_pa + GCC_CAM_OFF), 0x40);
-	cm.camcc = ml_io_map((vm_offset_t)(camcc_pa + CAMCC_TOP_OFF), 0x200);
-	cm.mclk = ml_io_map((vm_offset_t)(camcc_pa + CAMCC_MCLK_OFF), 0x100);
-	cm.tlmm = ml_io_map((vm_offset_t)(east_pa + TLMM_CAM_OFF), 0x10000);
-	cm.sp_core = ml_io_map((vm_offset_t)sp_core_pa, 0x1100);
-	cm.sp_cnfg = ml_io_map((vm_offset_t)sp_cnfg_pa, 0x1000);
+	cm.gcc = nami_kpi_io_map(gcc_pa + GCC_CAM_OFF, 0x40, NAMI_IO_MAP_DEVICE);
+	cm.camcc = nami_kpi_io_map(camcc_pa + CAMCC_TOP_OFF, 0x200, NAMI_IO_MAP_DEVICE);
+	cm.mclk = nami_kpi_io_map(camcc_pa + CAMCC_MCLK_OFF, 0x100, NAMI_IO_MAP_DEVICE);
+	cm.tlmm = nami_kpi_io_map(east_pa + TLMM_CAM_OFF, 0x10000, NAMI_IO_MAP_DEVICE);
+	cm.sp_core = nami_kpi_io_map(sp_core_pa, 0x1100, NAMI_IO_MAP_DEVICE);
+	cm.sp_cnfg = nami_kpi_io_map(sp_cnfg_pa, 0x1000, NAMI_IO_MAP_DEVICE);
 	if (!cm.gcc || !cm.camcc || !cm.mclk || !cm.tlmm || !cm.sp_core || !cm.sp_cnfg) {
 		printf("SWEET CAM: mapping failed\n");
 		cm.tlmm = 0;
@@ -4571,9 +4568,9 @@ cam_thread(void *arg __unused, wait_result_t wr __unused)
 	 * sweetcam=2 does nothing at boot ("c 9" is the look); the look at boot is sweetcam=1 or 3.
 	 */
 	if (cm.mode == 1 || cm.mode >= 3) {
-		lck_mtx_lock(&sweet_cam_lock);
+		nami_kpi_mtx_lock(sweet_cam_lock);
 		look();
-		lck_mtx_unlock(&sweet_cam_lock);
+		nami_kpi_mtx_unlock(sweet_cam_lock);
 	}
 	if (camdev && cm.mode >= 2) {
 		thread_t t;
@@ -4593,13 +4590,8 @@ out:
 	thread_block(THREAD_CONTINUE_NULL);
 }
 
-SYSCTL_INT(_nami_cam, OID_AUTO, sof3a, CTLFLAG_RW | CTLFLAG_LOCKED, &cam_sof3a, 0,
-    "KMV-06: 1 = apply sensor exposure/focus at RDI0_SOF with group hold (default 1), 0 = WM0_DONE");
-SYSCTL_INT(_nami_cam, OID_AUTO, exp_lag, CTLFLAG_RW | CTLFLAG_LOCKED, &cam_exp_lag, 0,
-    "KMV-06: sensor exposure pipeline lag in frames for metadata tagging (1..4, default 2)");
-
 static int
-sysctl_sweet_cam_af SYSCTL_HANDLER_ARGS
+sysctl_sweet_cam_af(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
 #pragma unused(oidp, arg1, arg2)
 	char buf[256];
@@ -4613,14 +4605,9 @@ sysctl_sweet_cam_af SYSCTL_HANDLER_ARGS
 	if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
 	return SYSCTL_OUT(req, buf, (size_t)n + 1);
 }
-SYSCTL_PROC(_nami_cam, OID_AUTO, af, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
-    sysctl_sweet_cam_af, "A", "KMV-06: camera actuator calibration, focus position, and SOF 3A counters");
-
-SYSCTL_INT(_nami_cam, OID_AUTO, pdaf_dt, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_cam_pdaf_dt, 0,
-    "KMV-11: CSI-2 Data Type for CSID RDI1 PDAF stream sniffer (default 0x30, 0 = off)");
 
 static int
-sysctl_sweet_cam_pdaf SYSCTL_HANDLER_ARGS
+sysctl_sweet_cam_pdaf(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
 #pragma unused(oidp, arg1, arg2)
 	char buf[160];
@@ -4630,26 +4617,47 @@ sysctl_sweet_cam_pdaf SYSCTL_HANDLER_ARGS
 	if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
 	return SYSCTL_OUT(req, buf, (size_t)n + 1);
 }
-SYSCTL_PROC(_nami_cam, OID_AUTO, pdaf, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
-    sysctl_sweet_cam_pdaf, "A", "KMV-11: CSID RDI1 PDAF stream diagnostics");
 
 static int
-sysctl_sweet_cam_ife_tpg SYSCTL_HANDLER_ARGS
+sysctl_sweet_cam_ife_tpg(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
 #pragma unused(oidp, arg1, arg2)
-	int val = 0;
-	int err = sysctl_handle_int(oidp, &val, 0, req);
-	if (err || !req->newptr || !val) {
+	int val = 0, changed = 0;
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	if (err || !changed || !val) {
 		return err;
 	}
 	return sweet_cam_cmd_args(24, 0, 0, 0);
 }
-SYSCTL_PROC(_nami_cam, OID_AUTO, ife_tpg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
-    sysctl_sweet_cam_ife_tpg, "I", "SYS-40: trigger CSID0 TPG -> IFE0 self-test");
+
+extern void nami_ife_register_sysctls(void);
+
+static void
+sweet_cam_register_sysctls(void)
+{
+	(void)nami_kpi_sysctl_add_int("cam", "sof3a", NAMI_SYSCTL_RW, &cam_sof3a,
+	    "KMV-06: 1 = apply sensor exposure/focus at RDI0_SOF with group hold (default 1), 0 = WM0_DONE");
+	(void)nami_kpi_sysctl_add_int("cam", "exp_lag", NAMI_SYSCTL_RW, &cam_exp_lag,
+	    "KMV-06: sensor exposure pipeline lag in frames for metadata tagging (1..4, default 2)");
+	(void)nami_kpi_sysctl_add_proc("cam", "af", NAMI_SYSCTL_RD, "A", NULL, 0,
+	    sysctl_sweet_cam_af, "KMV-06: camera actuator calibration, focus position, and SOF 3A counters");
+	(void)nami_kpi_sysctl_add_int("cam", "pdaf_dt", NAMI_SYSCTL_RW, &sweet_cam_pdaf_dt,
+	    "KMV-11: CSI-2 Data Type for CSID RDI1 PDAF stream sniffer (default 0x30, 0 = off)");
+	(void)nami_kpi_sysctl_add_proc("cam", "pdaf", NAMI_SYSCTL_RD, "A", NULL, 0,
+	    sysctl_sweet_cam_pdaf, "KMV-11: CSID RDI1 PDAF stream diagnostics");
+	(void)nami_kpi_sysctl_add_proc("cam", "ife_tpg", NAMI_SYSCTL_RW, "I", NULL, 0,
+	    sysctl_sweet_cam_ife_tpg, "SYS-40: trigger CSID0 TPG -> IFE0 self-test");
+	nami_ife_register_sysctls();
+}
 
 void
 sweet_cam_init(void)
 {
+	sweet_cam_lock = nami_kpi_mtx_alloc("sweet_cam");
+	sweet_cam_common_lock = nami_kpi_mtx_alloc("sweet_cam_common");
+	sweet_cam_smmu_mtx = nami_kpi_mtx_alloc("sweet_cam_smmu");
+	ios_lock = nami_kpi_mtx_alloc("sweet_cam_ios");
+	sweet_cam_register_sysctls();
 	PE_parse_boot_argn("sweetcam", &cm.mode, sizeof(cm.mode));
 	PE_parse_boot_argn("sweetcamdev", &camdev, sizeof(camdev));
 	if (!cm.mode) {

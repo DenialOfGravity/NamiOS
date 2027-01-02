@@ -84,9 +84,10 @@ class TestSys61Contracts(unittest.TestCase):
             sorted([
                 "QcomSM7150Profile", "QcomSM8150Profile", "QcomSM7250Profile",
                 "QcomSM8250Profile", "QcomSM8350Profile", "QcomSM8450Profile",
-                "QcomAdrenoA7xx", "QcomPCIeDWC", "QcomMHI",
+                "QcomSoC", "QcomAdrenoA6xx", "QcomAdrenoA7xx", "QcomPCIeDWC", "QcomMHI",
                 "QcomSMMU", "QcomThermal", "QcomQSEE",
                 "QcomPMU", "QcomStorageUFS", "QcomUSB", "QcomDisplayMDSS",
+                "QcomCamera", "QcomVenus",
                 "ExynosSoC", "ExynosDisplayDECON",
                 "NamiPanelS6E3HC2", "NamiPanelS6E3HC4",
                 "NamiRT5514", "NamiPMICQcom", "NamiPMICMax77759",
@@ -99,9 +100,8 @@ class TestSys61Contracts(unittest.TestCase):
             build_bound,
             sorted([
                 "NamiCoreCrypto", "NamiAMFI",
-                "QcomSoC", "QcomIPC",
-                "QcomAdrenoA6xx",
-                "QcomAudioADSP", "QcomCamera", "QcomModemIPA", "QcomVenus", "QcomWCN399x",
+                "QcomIPC",
+                "QcomAudioADSP", "QcomModemIPA", "QcomWCN399x",
             ]),
         )
 

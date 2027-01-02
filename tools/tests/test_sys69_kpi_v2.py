@@ -165,7 +165,8 @@ static struct sysctl_oid_list
     sysctl__nami_input_children   = { 11 },
     sysctl__nami_sec_children     = { 12 },
     sysctl__nami_debug_children   = { 13 },
-    sysctl__nami_children         = { 14 };
+    sysctl__nami_children         = { 14 },
+    sysctl__kern_children         = { 15 };
 
 static int sysctl_handle_int(struct sysctl_oid *o, void *a1, int a2, struct sysctl_req *r) { (void)o; (void)a1; (void)a2; (void)r; return 11; }
 static int sysctl_handle_quad(struct sysctl_oid *o, void *a1, int a2, struct sysctl_req *r) { (void)o; (void)a1; (void)a2; (void)r; return 22; }

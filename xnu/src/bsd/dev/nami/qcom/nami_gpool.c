@@ -23,12 +23,10 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
-#include <kern/locks.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <machine/machine_routines.h>
-#include <vm/pmap.h>
 #include <pexpert/pexpert.h>
 #include "nami_kpi.h"
 
@@ -50,8 +48,16 @@
 extern void thread_bind_cluster_type(thread_t, char cluster_type, bool soft_bind);
 #endif
 
-static LCK_GRP_DECLARE(gb_grp, "sweet_gpool");
-static LCK_MTX_DECLARE(gb_lock, &gb_grp);
+static nami_kpi_mtx_t gb_lock;
+
+void sweet_gbud_init_locks(void);
+void
+sweet_gbud_init_locks(void)
+{
+	if (gb_lock == NULL) {
+		gb_lock = nami_kpi_mtx_alloc("sweet_gpool");
+	}
+}
 
 static struct { uint64_t pa, size; uint32_t u0, nu; vm_offset_t kva; } gb_r[GB_MAXR];
 static uint32_t gb_nr, gb_nu;
@@ -244,7 +250,7 @@ void sweet_gbud_init(const uint64_t *pa, const uint64_t *size, uint32_t n);
 void
 sweet_gbud_init(const uint64_t *pa, const uint64_t *size, uint32_t n)
 {
-	lck_mtx_lock(&gb_lock);
+	nami_kpi_mtx_lock(gb_lock);
 	if (!gb_ready) {
 		for (uint32_t i = 0; i < n && gb_nr < GB_MAXR; i++) {
 			uint32_t nu = (uint32_t)(size[i] >> GB_SHIFT);
@@ -265,7 +271,7 @@ sweet_gbud_init(const uint64_t *pa, const uint64_t *size, uint32_t n)
 		}
 		gb_ready = true;
 	}
-	lck_mtx_unlock(&gb_lock);
+	nami_kpi_mtx_unlock(gb_lock);
 }
 
 /* Every unit in use, no runs (the switch fills them from the list's free blocks). */
@@ -273,13 +279,13 @@ void sweet_gbud_reset(void);
 void
 sweet_gbud_reset(void)
 {
-	lck_mtx_lock(&gb_lock);
+	nami_kpi_mtx_lock(gb_lock);
 	while (gb_zbusy) {
-		lck_mtx_sleep(&gb_lock, LCK_SLEEP_DEFAULT, (event_t)&gb_zbusy, THREAD_UNINT);
+		nami_kpi_mtx_sleep(gb_lock, (event_t)&gb_zbusy, THREAD_UNINT);
 	}
 	gb_nrun = 0;
 	memset(gb_freebm, 0, sizeof(gb_freebm));
-	lck_mtx_unlock(&gb_lock);
+	nami_kpi_mtx_unlock(gb_lock);
 }
 
 static void gb_kick(void);
@@ -290,7 +296,7 @@ void
 sweet_gbud_free_import(uint64_t pa, uint64_t size)
 {
 	uint32_t u;
-	lck_mtx_lock(&gb_lock);
+	nami_kpi_mtx_lock(gb_lock);
 	if (gb_unit(pa, &u) && size != 0) {
 		uint32_t n = (uint32_t)(size >> GB_SHIFT);
 		gb_setrange(gb_zerobm, u, n, false);
@@ -300,7 +306,7 @@ sweet_gbud_free_import(uint64_t pa, uint64_t size)
 		}
 		gb_release(u, n);
 	}
-	lck_mtx_unlock(&gb_lock);
+	nami_kpi_mtx_unlock(gb_lock);
 	gb_kick();
 }
 
@@ -309,14 +315,14 @@ void sweet_gbud_export(void (*cb)(uint64_t pa, uint64_t size));
 void
 sweet_gbud_export(void (*cb)(uint64_t pa, uint64_t size))
 {
-	lck_mtx_lock(&gb_lock);
+	nami_kpi_mtx_lock(gb_lock);
 	while (gb_zbusy) {
-		lck_mtx_sleep(&gb_lock, LCK_SLEEP_DEFAULT, (event_t)&gb_zbusy, THREAD_UNINT);
+		nami_kpi_mtx_sleep(gb_lock, (event_t)&gb_zbusy, THREAD_UNINT);
 	}
 	for (uint32_t i = 0; i < gb_nrun; i++) {
 		cb(gb_pa(gb_run[i].u), (uint64_t)gb_run[i].n << GB_SHIFT);
 	}
-	lck_mtx_unlock(&gb_lock);
+	nami_kpi_mtx_unlock(gb_lock);
 }
 
 /*
@@ -337,7 +343,7 @@ sweet_gbud_alloc(uint64_t bytes, uint64_t *pa, int owner, int *zeroed)
 	if (n == 0) {
 		return -1;
 	}
-	lck_mtx_lock(&gb_lock);
+	nami_kpi_mtx_lock(gb_lock);
 	uint32_t best = GB_NIL;
 	for (uint32_t i = 0; i < gb_nrun; i++) {
 		if (gb_run[i].n >= n && (best == GB_NIL || gb_run[i].n < gb_run[best].n)) {
@@ -349,7 +355,7 @@ sweet_gbud_alloc(uint64_t bytes, uint64_t *pa, int owner, int *zeroed)
 	}
 	if (best == GB_NIL) {
 		gb_st.refused++;
-		lck_mtx_unlock(&gb_lock);
+		nami_kpi_mtx_unlock(gb_lock);
 		return -1;
 	}
 	uint32_t at = gb_place(best, n);
@@ -417,7 +423,7 @@ sweet_gbud_alloc(uint64_t bytes, uint64_t *pa, int owner, int *zeroed)
 	for (uint32_t i = 0; i < nz; i++) {
 		zpa[i] = gb_pa(zs[i]);
 	}
-	lck_mtx_unlock(&gb_lock);
+	nami_kpi_mtx_unlock(gb_lock);
 	if (kern) {
 		return 0;       /* the kernel's own: the caller zeroes what it needs */
 	}
@@ -458,13 +464,13 @@ sweet_gbud_alloc_sg(uint64_t bytes, uint64_t *pas, uint64_t *lens, uint32_t max_
 	if (need == 0 || max_segs == 0) {
 		return -1;
 	}
-	lck_mtx_lock(&gb_lock);
+	nami_kpi_mtx_lock(gb_lock);
 	uint64_t total_free = 0;
 	for (uint32_t i = 0; i < gb_nrun; i++) {
 		total_free += gb_run[i].n;
 	}
 	if (total_free < need) {
-		lck_mtx_unlock(&gb_lock);
+		nami_kpi_mtx_unlock(gb_lock);
 		return -1;
 	}
 	uint32_t rem = need, nseg = 0;
@@ -508,7 +514,7 @@ sweet_gbud_alloc_sg(uint64_t bytes, uint64_t *pas, uint64_t *lens, uint32_t max_
 		for (uint32_t i = 0; i < nseg; i++) {
 			gb_release(taken_u[i], taken_n[i]);
 		}
-		lck_mtx_unlock(&gb_lock);
+		nami_kpi_mtx_unlock(gb_lock);
 		return -1;
 	}
 	for (uint32_t s = 0; s < nseg; s++) {
@@ -519,7 +525,7 @@ sweet_gbud_alloc_sg(uint64_t bytes, uint64_t *pas, uint64_t *lens, uint32_t max_
 		}
 	}
 	gb_st.allocDirty++;
-	lck_mtx_unlock(&gb_lock);
+	nami_kpi_mtx_unlock(gb_lock);
 	if (nseg_out) {
 		*nseg_out = nseg;
 	}
@@ -531,7 +537,7 @@ void
 sweet_gbud_free(uint64_t pa, uint64_t bytes)
 {
 	uint32_t u;
-	lck_mtx_lock(&gb_lock);
+	nami_kpi_mtx_lock(gb_lock);
 	if (gb_unit(pa, &u)) {
 		uint32_t n = (uint32_t)(bytes >> GB_SHIFT);
 		gb_setrange(gb_zerobm, u, n, false);    /* dirty: the owner stays */
@@ -539,7 +545,7 @@ sweet_gbud_free(uint64_t pa, uint64_t bytes)
 	} else {
 		printf("SWEET GPOOL: free of %llx (%llu bytes) outside the pool\n", pa, bytes);
 	}
-	lck_mtx_unlock(&gb_lock);
+	nami_kpi_mtx_unlock(gb_lock);
 	gb_kick();
 }
 
@@ -549,7 +555,7 @@ void
 sweet_gbud_stats(uint64_t *free_total, uint64_t *largest, uint32_t *nruns, uint64_t *zero_free)
 {
 	uint64_t f = 0, l = 0, z = 0;
-	lck_mtx_lock(&gb_lock);
+	nami_kpi_mtx_lock(gb_lock);
 	for (uint32_t i = 0; i < gb_nrun; i++) {
 		uint64_t len = (uint64_t)gb_run[i].n << GB_SHIFT;
 		f += len;
@@ -561,7 +567,7 @@ sweet_gbud_stats(uint64_t *free_total, uint64_t *largest, uint32_t *nruns, uint6
 		}
 	}
 	*nruns = gb_nrun;
-	lck_mtx_unlock(&gb_lock);
+	nami_kpi_mtx_unlock(gb_lock);
 	*free_total = f;
 	*largest = l;
 	if (zero_free) {
@@ -604,12 +610,12 @@ gb_first_dirty(void)
 static bool
 gb_zero_one(void)
 {
-	lck_mtx_lock(&gb_lock);
+	nami_kpi_mtx_lock(gb_lock);
 	uint32_t u = sweet_gbud_on == 1 ? gb_first_dirty() : GB_NIL;
 	int rgn = u != GB_NIL ? gb_range_of(u) : -1;
 	if (u == GB_NIL || rgn < 0) {
 		assert_wait((event_t)&gb_zchan, THREAD_UNINT);
-		lck_mtx_unlock(&gb_lock);
+		nami_kpi_mtx_unlock(gb_lock);
 		return false;
 	}
 	/* up to the next 2 MB boundary, inside its run (2 MB-aligned pieces: what the placement aligns stays whole) */
@@ -634,7 +640,7 @@ gb_zero_one(void)
 			want[k >> 6] |= 1ULL << (k & 63);
 		}
 	}
-	lck_mtx_unlock(&gb_lock);
+	nami_kpi_mtx_unlock(gb_lock);
 	uint64_t done = 0;
 	bool ok = true;
 	for (uint32_t k = 0; k < n && ok;) {
@@ -649,7 +655,7 @@ gb_zero_one(void)
 		ok = gb_zero_pa(gb_pa(s + k0), (uint64_t)(k - k0) << GB_SHIFT);
 		done += ok ? (uint64_t)(k - k0) << GB_SHIFT : 0;
 	}
-	lck_mtx_lock(&gb_lock);
+	nami_kpi_mtx_lock(gb_lock);
 	for (uint32_t k = 0; k < n && ok; k++) {
 		if (gb_bit(want, k)) {
 			gb_set(gb_zerobm, s + k);
@@ -660,7 +666,7 @@ gb_zero_one(void)
 	gb_st.bgZeroBytes += done;
 	gb_st.bgChunks++;
 	thread_wakeup((event_t)&gb_zbusy);
-	lck_mtx_unlock(&gb_lock);
+	nami_kpi_mtx_unlock(gb_lock);
 	return true;
 }
 

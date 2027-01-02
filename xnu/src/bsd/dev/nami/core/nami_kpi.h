@@ -115,6 +115,10 @@ void            nami_kpi_mtx_free(nami_kpi_mtx_t mtx);
 void            nami_kpi_mtx_lock(nami_kpi_mtx_t mtx);
 bool            nami_kpi_mtx_trylock(nami_kpi_mtx_t mtx);
 void            nami_kpi_mtx_unlock(nami_kpi_mtx_t mtx);
+wait_result_t   nami_kpi_mtx_sleep(nami_kpi_mtx_t mtx, void *event,
+                    int interruptible);
+wait_result_t   nami_kpi_mtx_sleep_deadline(nami_kpi_mtx_t mtx, void *event,
+                    int interruptible, uint64_t deadline);
 
 nami_kpi_rw_t   nami_kpi_rw_alloc(const char *name);
 void            nami_kpi_rw_free(nami_kpi_rw_t rw);
@@ -129,8 +133,13 @@ void            nami_kpi_spin_lock(nami_kpi_spin_t spin);
 bool            nami_kpi_spin_trylock(nami_kpi_spin_t spin);
 void            nami_kpi_spin_unlock(nami_kpi_spin_t spin);
 
-/* Kernel VFS context (vfs_context_kernel is in Private.exports, not BSDKernel.exports; SYS-69). */
+/* Kernel VFS context and rootfs readiness (vfs_context_kernel/rootvnode are private; SYS-69, SYS-82). */
 struct vfs_context *nami_kpi_vfs_context_kernel(void);
+bool                nami_kpi_rootfs_ready(void);
+
+/* Kernel panic state and bounded substring search (panic_active/strnstr are in Private.exports; SYS-82). */
+bool  nami_kpi_panic_active(void);
+char *nami_kpi_strnstr(const char *s, const char *find, size_t slen);
 
 /*
  * Consolidated multi-SoC MMIO & carveout mapping (SYS-43).
@@ -327,7 +336,8 @@ int nami_kpi_sysctl_io_string(struct sysctl_req *req, char *pValue,
  * Replaces static SYSCTL_* macros (which pull _sysctl_register_oid_early FROM_MACROS
  * under XNU_KERNEL_PRIVATE or embed struct sysctl_oid layout in kext binaries).
  * `subsys` is one of: "board", "gpu", "display", "power", "sched", "ufs", "usb",
- * "net", "audio", "cam", "input", "sec", "debug" (or "nami").
+ * "net", "audio", "cam", "input", "sec", "debug" (or "nami"; "kern" is accepted
+ * only for legacy ABI sysctls explicitly preserved by AGENTS.md).
  * String literals passed for `name`, `fmt`, and `descr` must remain valid while registered.
  */
 typedef struct sysctl_oid *nami_sysctl_oid_t;

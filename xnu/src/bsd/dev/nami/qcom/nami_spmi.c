@@ -24,17 +24,14 @@
 #include <machine/machine_routines.h>
 #include <sys/errno.h>
 #include <sys/sysctl.h>
-#include "nami_sysctl.h"
-#include <kern/locks.h>
-#include <IOKit/IOLocks.h>
 #include <pexpert/pexpert.h>
 #include "nami_spmi.h"
 #include "nami_stall.h"    /* 1311 */
 #include <kern/thread.h>      /* 1130 */
 #include <kern/clock.h>
-#include <kern/cpu_number.h>
 #include <mach/mach_time.h>
 #include "nami_kpi.h"
+#include "nami_startup.h"
 
 /*
  * 1129 (port of Yofuness/ios-flame xnu 0197 + 0201, MIT, "Copyright (c) 2026 dipa-studio"; sunfish PM6150 ->
@@ -49,8 +46,6 @@
  * smpl / hard_reset / uvlo = a PMIC-level event (rail, brown-out); warm reset reason set = a TZ/watchdog reset.
  */
 static char sp_pon_line[448] = "SWEET PON: not read yet";
-SYSCTL_STRING(_nami_power, OID_AUTO, pon, CTLFLAG_RD | CTLFLAG_LOCKED, sp_pon_line, sizeof(sp_pon_line),
-    "1129: PM8150 PON reason registers at boot (read only)");
 static void sp_pon_boot(void);
 static void sp_crumb_boot(void);   /* 1130 */
 
@@ -61,8 +56,7 @@ static void sp_crumb_boot(void);   /* 1130 */
  * kern.sweet_spmi_lock (boot-arg sweetspmilock, default 1): 0 = every driver on its own again.
  * kern.sweet_spmi_lock_waits (RD): transfers that found the lock taken (= would have overlapped).
  */
-static LCK_GRP_DECLARE(sp_bus_grp, "sweet_spmi_bus");
-static LCK_MTX_DECLARE(sp_bus_mtx, &sp_bus_grp);
+static nami_kpi_mtx_t sp_bus_mtx;
 static int sp_bus_on = -1;
 static unsigned sp_bus_waits;
 static thread_t sp_bus_owner;
@@ -76,15 +70,15 @@ sweet_spmi_bus_lock(void)
 		sp_bus_on = v != 0;
 		printf("SWEET SPMI: shared transaction lock %s (sweetspmilock=%d)\n", sp_bus_on ? "on" : "OFF", v);
 	}
-	if (!sp_bus_on) {
+	if (!sp_bus_on || sp_bus_mtx == NULL) {
 		return 0;
 	}
 	if (__atomic_load_n(&sp_bus_owner, __ATOMIC_ACQUIRE) == current_thread()) {
 		return 0;
 	}
-	if (!lck_mtx_try_lock(&sp_bus_mtx)) {
+	if (!nami_kpi_mtx_trylock(sp_bus_mtx)) {
 		__atomic_fetch_add(&sp_bus_waits, 1u, __ATOMIC_RELAXED);
-		lck_mtx_lock(&sp_bus_mtx);
+		nami_kpi_mtx_lock(sp_bus_mtx);
 	}
 	__atomic_store_n(&sp_bus_owner, current_thread(), __ATOMIC_RELEASE);
 	return 1;
@@ -95,12 +89,12 @@ sweet_spmi_bus_unlock(int held)
 {
 	if (held) {
 		__atomic_store_n(&sp_bus_owner, (thread_t)NULL, __ATOMIC_RELEASE);
-		lck_mtx_unlock(&sp_bus_mtx);
+		nami_kpi_mtx_unlock(sp_bus_mtx);
 	}
 }
 
 static int
-sysctl_sweet_spmi_lock SYSCTL_HANDLER_ARGS
+sysctl_sweet_spmi_lock(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
 #pragma unused(oidp, arg1, arg2)
 	if (sp_bus_on < 0) {
@@ -118,15 +112,10 @@ sysctl_sweet_spmi_lock SYSCTL_HANDLER_ARGS
 	printf("SWEET SPMI: shared transaction lock %s (sysctl)\n", value ? "on" : "OFF");
 	return 0;
 }
-SYSCTL_PROC(_nami_power, OID_AUTO, spmi_lock, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_spmi_lock, "I", "1062: one lock for all sweet SPMI transfers (0 = off)");
-SYSCTL_UINT(_nami_power, OID_AUTO, spmi_lock_waits, CTLFLAG_RD | CTLFLAG_LOCKED, &sp_bus_waits, 0,
-    "1062: SPMI transfers that waited for another driver's");
 
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
 #include "nami_qcom_pmic_profile.h"
-extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 
 static const struct nami_qcom_pmic_profile *sp_pmic_prof;
 static const char *sp_pmic_owner = "none";
@@ -170,7 +159,7 @@ nami_spmi_register_range(unsigned sid, unsigned start_addr, unsigned end_addr, u
 		return -1;
 	}
 	while (__atomic_exchange_n(&sp_range_lock, 1u, __ATOMIC_ACQUIRE)) {
-		delay(1);
+		nami_kpi_delay_us(1);
 	}
 	unsigned n = __atomic_load_n(&sp_range_n, __ATOMIC_RELAXED);
 	for (unsigned i = 0; i < n; ++i) {
@@ -228,7 +217,7 @@ static vm_offset_t sp_core, sp_obs;
 static struct sp_bus sp_buses[NAMI_SPMI_MAX_BUSES];
 static unsigned sp_bus_count;
 static struct nami_spmi_arb_geom sp_geom;
-static IOLock *sp_lock;
+static nami_kpi_mtx_t sp_lock;
 static unsigned sp_count;
 static unsigned sp_ee;
 static volatile uint32_t sp_init_state; /* 0=uninit, 1=initing, 2=done */
@@ -329,11 +318,11 @@ sweet_spmi_init(void)
 	if (!__atomic_compare_exchange_n(&sp_init_state, &expected, 1u, false,
 	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 		while (__atomic_load_n(&sp_init_state, __ATOMIC_ACQUIRE) != 2u) {
-			delay(100);
+			nami_kpi_delay_us(100);
 		}
 		return sp_ready ? 0 : -1;
 	}
-	sp_lock = IOLockAlloc();
+	sp_lock = nami_kpi_mtx_alloc("sweet_spmi");
 	if (!sp_lock) {
 		__atomic_store_n(&sp_init_state, 2u, __ATOMIC_RELEASE);
 		return -1;
@@ -362,7 +351,7 @@ sweet_spmi_init(void)
 			sp_ee = ee;
 		}
 	}
-	sp_core = ml_io_map((vm_offset_t)core_pa, 0x4000);
+	sp_core = nami_kpi_io_map(core_pa, 0x4000, NAMI_IO_MAP_DEVICE);
 	if (!sp_core) {
 		printf("SWEET BATTERY: SPMI core mapping failed\n");
 		__atomic_store_n(&sp_init_state, 2u, __ATOMIC_RELEASE);
@@ -409,7 +398,7 @@ sweet_spmi_init(void)
 			if (cfg1_sz < 0x1000u) {
 				cfg1_sz = 0x1000u;
 			}
-			vm_offset_t cfg1_va = ml_io_map((vm_offset_t)bus1_cfg_pa, cfg1_sz);
+			vm_offset_t cfg1_va = nami_kpi_io_map(bus1_cfg_pa, cfg1_sz, NAMI_IO_MAP_DEVICE);
 			if (cfg1_va != 0) {
 				sp_buses[1].cfg_pa = bus1_cfg_pa;
 				sp_buses[1].cfg_va = cfg1_va;
@@ -429,8 +418,8 @@ sweet_spmi_init(void)
 	if (obs_sz < 0x10000u) {
 		obs_sz = 0x10000u;
 	}
-	sp_buses[0].cfg_va = ml_io_map((vm_offset_t)sp_buses[0].cfg_pa, cfg_sz);
-	sp_obs = ml_io_map((vm_offset_t)sp_obs_pa, obs_sz);
+	sp_buses[0].cfg_va = nami_kpi_io_map(sp_buses[0].cfg_pa, cfg_sz, NAMI_IO_MAP_DEVICE);
+	sp_obs = nami_kpi_io_map(sp_obs_pa, obs_sz, NAMI_IO_MAP_DEVICE);
 	if (!sp_buses[0].cfg_va || !sp_obs) {
 		printf("SWEET BATTERY: SPMI mapping failed\n");
 		__atomic_store_n(&sp_init_state, 2u, __ATOMIC_RELEASE);
@@ -468,14 +457,14 @@ sp_crumb_thread(__unused void *arg, __unused wait_result_t wr)
 	for (;;) {
 		int s = sp_crumb_s;
 		if (s <= 0) {
-			delay_for_interval(1000, NSEC_PER_MSEC);
+			nami_kpi_sleep_ms(1000);
 			continue;
 		}
 		uint64_t ns;
 		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
 		printf("SWEET CRUMB: t %llu.%03llu n %u cpu %d\n", ns / NSEC_PER_SEC, (ns / NSEC_PER_MSEC) % 1000, n++,
-		    cpu_number());
-		delay_for_interval((uint32_t)s * 1000, NSEC_PER_MSEC);
+		    nami_kpi_cpu_number());
+		nami_kpi_sleep_ms((uint32_t)s * 1000);
 	}
 }
 
@@ -505,12 +494,12 @@ sp_crumb_boot(void)
 }
 
 static int
-sysctl_sweet_crumb SYSCTL_HANDLER_ARGS
+sysctl_sweet_crumb(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
-#pragma unused(arg1, arg2)
-	int v = sp_crumb_s;
-	int err = sysctl_handle_int(oidp, &v, 0, req);
-	if (err || !req->newptr) {
+#pragma unused(oidp, arg1, arg2)
+	int v = sp_crumb_s, changed = 0;
+	int err = nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, &changed);
+	if (err || !changed) {
 		return err;
 	}
 	if (v < 0 || v > 3600) {
@@ -520,8 +509,6 @@ sysctl_sweet_crumb SYSCTL_HANDLER_ARGS
 	sp_crumb_start();
 	return 0;
 }
-SYSCTL_PROC(_nami_power, OID_AUTO, crumb, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, sysctl_sweet_crumb, "I",
-    "1130: klog crumb every N s (0 = off)");
 
 /* 1129: see the comment at the top (sweet_pon). Runs once, from sweet_spmi_init (thread context). */
 static void
@@ -609,10 +596,10 @@ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
 	if (!sp_ready || !out || addr > 0xffffu || !sp_range_allowed(sid, addr, NAMI_SPMI_PERM_READ)) {
 		return -1;
 	}
-	IOLockLock(sp_lock);
+	nami_kpi_mtx_lock(sp_lock);
 	uint16_t apid = sp_find_apid((sid << 8) | peripheral);
 	if (apid == SP_NO_APID || sp_poisoned[apid]) {
-		IOLockUnlock(sp_lock);
+		nami_kpi_mtx_unlock(sp_lock);
 		return -1;
 	}
 	unsigned off = nami_spmi_arb_obs_off(&sp_geom, sp_ee, apid);
@@ -628,23 +615,23 @@ sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
 			if (status & 0x0eu) {
 				nami_mmio_exit();
 				sweet_spmi_bus_unlock(bus);
-				IOLockUnlock(sp_lock);
+				nami_kpi_mtx_unlock(sp_lock);
 				return -1;
 			}
 			*out = (uint8_t)sp_rd(sp_obs, off + 0x18u);
 			nami_mmio_exit();
 			sweet_spmi_bus_unlock(bus);
-			IOLockUnlock(sp_lock);
+			nami_kpi_mtx_unlock(sp_lock);
 			return 0;
 		}
-		delay(1);
+		nami_kpi_delay_us(1);
 	}
 	nami_mmio_exit();
 	sweet_spmi_bus_unlock(bus);
 	sp_poisoned[apid] = true;
 	printf("SWEET BATTERY: SPMI timeout sid=%u addr=%#x APID=%u disabled\n",
 	    sid, addr, apid);
-	IOLockUnlock(sp_lock);
+	nami_kpi_mtx_unlock(sp_lock);
 	return -1;
 }
 /* ---- Driver-registered SPMI write path ---- */
@@ -686,7 +673,7 @@ sp_chnl_va(uint16_t apid)
 	}
 	for (unsigned i = 0; i < sizeof(sp_chnl) / sizeof(sp_chnl[0]); ++i) {
 		if (!sp_chnl[i].va) {
-			sp_chnl[i].va = ml_io_map((vm_offset_t)(sp_chnl_pa + nami_spmi_arb_rw_off(&sp_geom, apid)), 0x1000);
+			sp_chnl[i].va = nami_kpi_io_map(sp_chnl_pa + nami_spmi_arb_rw_off(&sp_geom, apid), 0x1000, NAMI_IO_MAP_DEVICE);
 			sp_chnl[i].apid = apid;
 			return sp_chnl[i].va;
 		}
@@ -702,12 +689,12 @@ sp_write_byte(unsigned sid, unsigned addr, uint8_t val)
 	if (!sp_ready) {
 		return -1;
 	}
-	IOLockLock(sp_lock);
+	nami_kpi_mtx_lock(sp_lock);
 	unsigned owner = 7u;
 	uint16_t apid = sp_find_apid_with_owner((sid << 8) | peripheral, &owner);
 	vm_offset_t ch = (apid == SP_NO_APID || owner != sp_ee || sp_poisoned[apid]) ? 0 : sp_chnl_va(apid);
 	if (!ch) {
-		IOLockUnlock(sp_lock);
+		nami_kpi_mtx_unlock(sp_lock);
 		printf("SWEET CHG: write %u:%04x refused: APID %u owner EE %u (want %u)%s\n", sid, addr, apid, owner,
 		    sp_ee, apid != SP_NO_APID && sp_poisoned[apid] ? " (poisoned)" : "");
 		return -1;
@@ -726,14 +713,14 @@ sp_write_byte(unsigned sid, unsigned addr, uint8_t val)
 		if (status & 1u) {
 			break;
 		}
-		delay(1);
+		nami_kpi_delay_us(1);
 	}
 	nami_mmio_exit();
 	sweet_spmi_bus_unlock(bus);
 	if (!(status & 1u)) {
 		sp_poisoned[apid] = true;
 	}
-	IOLockUnlock(sp_lock);
+	nami_kpi_mtx_unlock(sp_lock);
 	if (!(status & 1u) || (status & 0x0eu)) {
 		printf("SWEET CHG: write %u:%04x = %02x FAILED: status %x after %u us%s\n", sid, addr, val, status, t,
 		    (status & 1u) ? "" : " (APID disabled)");
@@ -814,7 +801,7 @@ sp_pon_write_reg(const struct nami_qcom_pmic_profile *prof, unsigned off, uint8_
 		if (status & 1u) {
 			break;
 		}
-		delay(1);
+		nami_kpi_delay_us(1);
 	}
 	return (!(status & 1u) || (status & 0x0eu)) ? -1 : 0;
 }
@@ -849,13 +836,12 @@ sweet_pon_set_ps_hold_shutdown(void)
 		return -1;
 	}
 	int rc = sp_pon_write_reg(prof, prof->pon_ps_hold_ctl2, (uint8_t)(ctl2 & ~SWEET_PON_RESET_EN));
-	delay(1000);
+	nami_kpi_delay_us(1000);
 	rc |= sp_pon_write_reg(prof, prof->pon_ps_hold_ctl, (uint8_t)((ctl & ~0x0fu) | SWEET_PON_SHUTDOWN));
 	rc |= sp_pon_write_reg(prof, prof->pon_ps_hold_ctl2, (uint8_t)(ctl2 | SWEET_PON_RESET_EN));
 	return rc;
 }
 
-#include <kern/startup.h>
 #include "nami_regmap.h"
 
 #define SP_MAX_SIDS 16u
@@ -1021,5 +1007,21 @@ sweet_spmi_register_regmaps(void)
 		    sid_phandle[sid], sp_rm_ctxs[sid].name);
 	}
 }
-STARTUP(TUNABLES, STARTUP_RANK_MIDDLE, sweet_spmi_register_regmaps);
+static void
+sweet_spmi_startup(void)
+{
+	sp_bus_mtx = nami_kpi_mtx_alloc("sweet_spmi_bus");
+	(void)nami_kpi_sysctl_add_string("power", "pon", NAMI_SYSCTL_RD,
+	    sp_pon_line, sizeof(sp_pon_line),
+	    "1129: PM8150 PON reason registers at boot (read only)");
+	(void)nami_kpi_sysctl_add_proc("power", "spmi_lock", NAMI_SYSCTL_RW, "I",
+	    NULL, 0, sysctl_sweet_spmi_lock,
+	    "1062: one lock for all sweet SPMI transfers (0 = off)");
+	(void)nami_kpi_sysctl_add_uint("power", "spmi_lock_waits", NAMI_SYSCTL_RD,
+	    &sp_bus_waits, "1062: SPMI transfers that waited for another driver's");
+	(void)nami_kpi_sysctl_add_proc("power", "crumb", NAMI_SYSCTL_RW, "I",
+	    NULL, 0, sysctl_sweet_crumb, "1130: klog crumb every N s (0 = off)");
+	sweet_spmi_register_regmaps();
+}
+NAMI_STARTUP_ENTRY(NAMI_PHASE_BUS, "qcom-spmi", sweet_spmi_startup);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

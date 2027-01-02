@@ -148,6 +148,10 @@ static const char *sv_prof_decline_reason;
 static bool sv_initialized;
 static int sv_kernel_on = 1;
 static const int sv_video_ops;
+static void *sv_lock;
+static void *nami_kpi_mtx_alloc(const char *name) { (void)name; return (void *)1; }
+static void nami_kpi_delay_us(uint32_t us) { (void)us; }
+static void sv_register_sysctls(void) {}
 
 static struct {
 	uintptr_t efuse;
@@ -579,14 +583,14 @@ class TestSys60VenusProfile(unittest.TestCase):
 
         venus_toml = tomllib.loads((REPO / "kexts" / "soc" / "qcom" / "QcomVenus" / "kext.toml").read_text())["kext"]
         self.assertEqual(venus_toml["name"], "QcomVenus")
-        self.assertEqual(venus_toml["version"], "2.0.0")
+        self.assertEqual(venus_toml["version"], "2.0.1")
         self.assertEqual(venus_toml["kpi_abi_version"], 2)
         self.assertEqual(venus_toml["provides"], ["nami_video_ops"])
         self.assertEqual(venus_toml["sources"], ["xnu/src/bsd/dev/nami/qcom/nami_venus.c"])
 
         cam_toml = tomllib.loads((REPO / "kexts" / "soc" / "qcom" / "QcomCamera" / "kext.toml").read_text())["kext"]
         self.assertEqual(cam_toml["name"], "QcomCamera")
-        self.assertEqual(cam_toml["version"], "2.0.0")
+        self.assertEqual(cam_toml["version"], "2.0.1")
         self.assertEqual(cam_toml["kpi_abi_version"], 2)
         self.assertEqual(sorted(cam_toml["provides"]), ["nami_camera_isp_ops", "nami_camera_ops"])
         self.assertEqual(

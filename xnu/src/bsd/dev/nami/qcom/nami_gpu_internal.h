@@ -8,15 +8,16 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
-#include <kern/locks.h>
 #include <kern/thread.h>
-#include <vm/pmap.h>
 #include <sys/sysctl.h>
+#include "nami_kpi.h"
 #include "nami_a6xx.h"
 
 extern struct a6_gpu sweet_gpu_dev;
 extern volatile bool sweet_gpu_is_ready;
-extern lck_mtx_t sweet_gpu_lock;
+extern nami_kpi_mtx_t sweet_gpu_lock;
+void nami_gpu_perf_register_sysctls(void);
+void sweet_gbud_init_locks(void);
 
 bool sweet_gpu_in_pool(uint64_t pa, size_t len);
 void sweet_gpu_ensure_awake_locked(void);

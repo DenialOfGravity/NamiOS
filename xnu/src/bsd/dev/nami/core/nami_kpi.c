@@ -39,6 +39,7 @@
 #include "nami_sysctl.h"
 #include "nami_kpi.h"
 
+extern unsigned panic_active(void);
 extern kern_return_t clear_wait(thread_t thread, wait_result_t result);
 extern struct processor *thread_bind(struct processor *processor);
 extern vm_offset_t io_map(vm_offset_t phys_addr, vm_size_t size, unsigned int flags,
@@ -291,6 +292,32 @@ nami_kpi_mtx_unlock(nami_kpi_mtx_t mtx)
 	}
 }
 
+/*
+ * nami_kpi_mtx_sleep / nami_kpi_mtx_sleep_deadline: sleep atomically releasing
+ * an opaque nami_kpi_mtx_t and re-acquiring it on wakeup (SYS-82). Portable kexts
+ * cannot pass an opaque nami_kpi_mtx_t directly to lck_mtx_sleep*().
+ */
+wait_result_t
+nami_kpi_mtx_sleep(nami_kpi_mtx_t mtx, void *event, int interruptible)
+{
+	if (mtx == NULL) {
+		return THREAD_AWAKENED;
+	}
+	return lck_mtx_sleep((lck_mtx_t *)mtx, LCK_SLEEP_DEFAULT, (event_t)event,
+	    (wait_interrupt_t)interruptible);
+}
+
+wait_result_t
+nami_kpi_mtx_sleep_deadline(nami_kpi_mtx_t mtx, void *event,
+    int interruptible, uint64_t deadline)
+{
+	if (mtx == NULL) {
+		return THREAD_AWAKENED;
+	}
+	return lck_mtx_sleep_deadline((lck_mtx_t *)mtx, LCK_SLEEP_DEFAULT,
+	    (event_t)event, (wait_interrupt_t)interruptible, deadline);
+}
+
 nami_kpi_rw_t
 nami_kpi_rw_alloc(const char *name)
 {
@@ -386,6 +413,39 @@ vfs_context_t
 nami_kpi_vfs_context_kernel(void)
 {
 	return vfs_context_kernel();
+}
+
+/*
+ * nami_kpi_rootfs_ready: checks whether rootvnode has been mounted without
+ * requiring portable kexts to include private <sys/vnode_internal.h> (SYS-82).
+ */
+bool
+nami_kpi_rootfs_ready(void)
+{
+	return rootvnode != NULLVP;
+}
+
+/*
+ * nami_kpi_panic_active: panic_active() is in Private.exports (not Mach.exports);
+ * portable bus/SCM drivers query panic state to avoid sleeping on mutexes during panic (SYS-82).
+ */
+bool
+nami_kpi_panic_active(void)
+{
+	return panic_active() != 0u;
+}
+
+/*
+ * nami_kpi_strnstr: strnstr() is in Private.exports and public BSDKernel.exports
+ * omits strstr()/strnstr(); portable drivers use this bounded substring search (SYS-82).
+ */
+char *
+nami_kpi_strnstr(const char *s, const char *find, size_t slen)
+{
+	if (s == NULL || find == NULL) {
+		return NULL;
+	}
+	return strnstr(s, find, slen);
 }
 
 /*
@@ -836,6 +896,7 @@ nami_kpi_sysctl_parent(const char *subsys)
 	if (strcmp(subsys, "sec") == 0)     return &sysctl__nami_sec_children;
 	if (strcmp(subsys, "debug") == 0)   return &sysctl__nami_debug_children;
 	if (strcmp(subsys, "nami") == 0)    return &sysctl__nami_children;
+	if (strcmp(subsys, "kern") == 0)    return &sysctl__kern_children;
 	return NULL;
 }
 

@@ -4,8 +4,8 @@
 # Kext definitions live in the central `kexts/` registry (SYS-38).
 #
 # Pixel 7 Pro uses Google Tensor G2 (GS201 / Exynos-derived SoC + Mali-G710 MC10 GPU), so none of
-# the Qualcomm Snapdragon kexts apply. Only the two generic OSS base kexts are selected today;
-# every hardware block required for phased bring-up is tracked in [[missing]] below (see SYS-78).
+# the Qualcomm Snapdragon kexts apply. The two generic OSS base kexts plus five portable Exynos/board
+# kexts are selected for Phase 1-3 bring-up; remaining hardware blocks are tracked in [[missing]] below (see SYS-78).
 
 [pack]
 device = "cheetah"
@@ -17,38 +17,27 @@ kexts = [
   # Generic OSS platform kexts (2)
   "NamiCoreCrypto",
   "NamiAMFI",
+
+  # Samsung Exynos / Google Tensor G2 (GS201) SoC kexts (2)
+  "ExynosSoC",
+  "ExynosDisplayDECON",
+
+  # Independent board peripheral IC kexts (3)
+  "NamiPanelS6E3HC4",
+  "NamiPMICMax77759",
+  "NamiTouchSynapticsTCM",
 ]
 
 # Hardware on Pixel 7 Pro (cheetah / GS201) that no kext drives yet (tracked in SYS-78).
 [[missing]]
-category = "soc/exynos"
-feature = "SoC fabric, ACPM, CMU, pinctrl, USI, UFS, USB DWC3, SysMMU v8"
-chip = "Google Tensor G2 (GS201)"
+category = "soc/usb"
+feature = "USB gadget networking & console (Synopsys DWC3)"
+chip = "Synopsys DWC3 (0x11210000)"
 
 [[missing]]
 category = "soc/gpu"
 feature = "GPU (requires MaliG710CSF kext + NamiMetalMali.bundle)"
 chip = "ARM Mali-G710 MC10 CSF"
-
-[[missing]]
-category = "soc/display"
-feature = "display controller (Command-Mode DSC)"
-chip = "Exynos DECON0 / DPP / DSIM0"
-
-[[missing]]
-category = "periph/panel"
-feature = "screen"
-chip = "Samsung S6E3HC4 (1440x3120 120 Hz LTPO)"
-
-[[missing]]
-category = "periph/touch"
-feature = "touch"
-chip = "Synaptics TCM SPI"
-
-[[missing]]
-category = "periph/pmic"
-feature = "PMIC, charger, fuel gauge, USB-C TCPC"
-chip = "Samsung S2MPG12/S2MPG13 + Maxim MAX77759 + NXP PCA9468"
 
 [[missing]]
 category = "periph/haptic"

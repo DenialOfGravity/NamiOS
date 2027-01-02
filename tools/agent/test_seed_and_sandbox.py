@@ -14,12 +14,15 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 AGENT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = AGENT_DIR.parent.parent
 if str(AGENT_DIR) not in sys.path:
     sys.path.insert(0, str(AGENT_DIR))
+
+from _pytest_compat import ensure_pf_sandbox, pytest, run_module  # noqa: E402
+
+if __name__ == '__main__':
+    ensure_pf_sandbox()
 
 import palock
 import pf_env
@@ -421,3 +424,7 @@ class TestRecordCheckPruner:
             'file:/var/local/bin/wip-paused',
             'file:/var/local/bin/misc-unknown',
         }
+
+
+if __name__ == '__main__':
+    sys.exit(run_module(globals()))

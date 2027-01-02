@@ -1,0 +1,22 @@
+# ExynosDisplayDECON — Samsung Exynos / Google Tensor (GS201) DECON0 / DPP0 / DSIM0
+# display controller drop-in kext (SYS-78).
+
+[kext]
+name = "ExynosDisplayDECON"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "portable"
+category = "soc/exynos"
+status = "experimental"
+verified_on = []
+in_tree = false
+generic = false
+depends = []
+provides = [
+  "nami_dpu_ops",
+]
+description = "Samsung Exynos / Google Tensor G2 (GS201) DECON0/DPP0/DSIM0 display & MIPI DSI host driver"
+feature = "the display controller and backlight"
+sources = [
+  "src/exynos_decon.c",
+]

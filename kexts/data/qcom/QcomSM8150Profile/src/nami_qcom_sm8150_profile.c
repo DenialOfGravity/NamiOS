@@ -13,6 +13,7 @@
 #include "nami_a6xx_profile.h"
 #include "nami_qcom_pmic_profile.h"
 #include "nami_mdss_profile.h"
+#include "nami_venus_profile.h"
 
 /* ---- Adreno 640 (SM8150 / msmnile) structural hardware tables ---- */
 
@@ -246,6 +247,79 @@ static const struct nami_mdss_profile sm8150_mdss_profile = {
 	.has_dest_scaler      = true,
 };
 
+/*
+ * Qualcomm SM8150 Venus 5.x video codec profile (SYS-60 Step 4; unverified on silicon).
+ * Clock (3 GCC AXI clocks, 4 VideoCC branches), Trion PLL0, TBU vote, and SMMU stream IDs
+ * verified against Linux v6.14 (`videocc-sm8150.c`, `gcc-sm8150.c`) and LOS-msm4.14
+ * (`sm8150-vidc.dtsi`). RPMh BCM names are unconfirmed without a live cmd-db dump (left
+ * NULL/0) and LLCC slice activation (`vidsc0`/`vidsc1`) is flagged via `needs_llcc_slices`
+ * so QcomVenus declines safely until confirmed on silicon.
+ */
+static const struct nami_venus_branch sm8150_venus_branches[] = {
+	{ "mvsc_core", 0x850u, 0u, { 0u, 0u, 0u } },
+	{ "mvs0_core", 0x890u, 1u, { 0u, 0u, 0u } },
+	{ "mvs1_core", 0x8d0u, 1u, { 0u, 0u, 0u } },
+	{ "iris_ahb",  0x8f4u, 1u, { 0u, 0u, 0u } },
+};
+
+static const struct nami_venus_profile sm8150_venus_profile = {
+	.name                = "SM8150 Venus 5.x",
+	.soc                 = "sm8150",
+	.silicon_verified    = false,
+	.hfi_version         = 4u,
+	.pas_id              = 9u,
+	.needs_llcc_slices   = true,
+	.gcc_ahb_off         = 0xb004u,
+	.gcc_xo_off          = 0xb040u,
+	.gcc_axi_offs        = { 0xb024u, 0xb028u, 0xb02cu, 0u }, /* axi0, axi1, axic */
+	.gcc_axi_count       = 3u,
+	.gcc_tbu_vote_off    = 0x7d054u,
+	.efuse_video_off     = 0u,
+	.efuse_low_fmax_mask = 0u,
+	.pll_l_low_fmax      = 0u,
+	.efuse_required      = false,
+	.pll0 = {
+		.type          = NAMI_ALPHA_PLL_TRION,
+		.offset        = 0x42cu,
+		.l             = 0x14u,
+		.alpha         = 0xd555u,
+		.cal_l         = 0x44u,
+		.config_ctl    = 0x20485699u,
+		.config_ctl_u  = 0x00002267u,
+		.config_ctl_u1 = 0x00000024u,
+		.user_ctl      = 0x00000000u,
+		.user_ctl_u    = 0x00000805u,
+		.user_ctl_u1   = 0x000000d0u,
+		.test_ctl      = 0x0u,
+		.test_ctl_u    = 0x0u,
+		.test_ctl_u1   = 0x00000020u,
+	},
+	.vcc_end_off         = 0xb94u,
+	.iris_rcg_off        = 0x7f0u,
+	.iris_rcg_src        = 1u,
+	.iris_rcg_divf       = 3u,
+	.gdsc_mvsc_off       = 0x814u,
+	.gdsc_mvs0_off       = 0x874u,
+	.gdsc_mvs1_off       = 0x8b4u,
+	.vcc_xo_off          = 0x984u,
+	.branches            = sm8150_venus_branches,
+	.branch_count        = (uint32_t)(sizeof(sm8150_venus_branches) / sizeof(sm8150_venus_branches[0])),
+	.rpmh_rail           = "mmcx.lvl",
+	.rpmh_rail_corner    = 64u,
+	.bcms                = NULL,   /* unconfirmed without live cmd-db dump */
+	.bcm_count           = 0u,
+	.bcm_fallback_a      = NULL,
+	.bcm_fallback_b      = NULL,
+	.smmu_ns_sids        = {
+		{ 0x1300u, 0x0u },     /* sm8150-vidc.dtsi: 0x1300 mask 0x60 expanded */
+		{ 0x1320u, 0x0u },
+		{ 0x1340u, 0x0u },
+		{ 0x1360u, 0x0u },
+	},
+	.smmu_ns_sid_count   = 4u,
+	.smmu_np_sid         = { 0x1304u, 0x60u },
+};
+
 static const struct nami_profile_desc sm8150_gpu_chipid_desc = {
 	NAMI_OPS_INIT(NAMI_PROFILE_DESC_ABI_VERSION, struct nami_profile_desc),
 	.domain           = NAMI_A6XX_PROFILE_DOMAIN,
@@ -324,6 +398,45 @@ static const struct nami_profile_desc sm8150_mdss_nile_desc = {
 	.data_size        = sizeof(sm8150_mdss_profile),
 };
 
+static const struct nami_profile_desc sm8150_venus_soc_desc = {
+	NAMI_OPS_INIT(NAMI_PROFILE_DESC_ABI_VERSION, struct nami_profile_desc),
+	.domain           = NAMI_VENUS_PROFILE_DOMAIN,
+	.key              = "sm8150",
+	.owner            = "QcomSM8150Profile",
+	.priority         = NAMI_PROFILE_PRIO_SOC,
+	.flags            = NAMI_PROFILE_FLAG_NONE,
+	.data_abi_version = NAMI_VENUS_PROFILE_ABI_VERSION,
+	.reserved         = 0u,
+	.data             = &sm8150_venus_profile,
+	.data_size        = sizeof(sm8150_venus_profile),
+};
+
+static const struct nami_profile_desc sm8150_venus_compat_desc = {
+	NAMI_OPS_INIT(NAMI_PROFILE_DESC_ABI_VERSION, struct nami_profile_desc),
+	.domain           = NAMI_VENUS_PROFILE_DOMAIN,
+	.key              = "qcom,sm8150",
+	.owner            = "QcomSM8150Profile",
+	.priority         = NAMI_PROFILE_PRIO_SOC,
+	.flags            = NAMI_PROFILE_FLAG_NONE,
+	.data_abi_version = NAMI_VENUS_PROFILE_ABI_VERSION,
+	.reserved         = 0u,
+	.data             = &sm8150_venus_profile,
+	.data_size        = sizeof(sm8150_venus_profile),
+};
+
+static const struct nami_profile_desc sm8150_venus_nile_desc = {
+	NAMI_OPS_INIT(NAMI_PROFILE_DESC_ABI_VERSION, struct nami_profile_desc),
+	.domain           = NAMI_VENUS_PROFILE_DOMAIN,
+	.key              = "qcom,msmnile",
+	.owner            = "QcomSM8150Profile",
+	.priority         = NAMI_PROFILE_PRIO_SOC,
+	.flags            = NAMI_PROFILE_FLAG_NONE,
+	.data_abi_version = NAMI_VENUS_PROFILE_ABI_VERSION,
+	.reserved         = 0u,
+	.data             = &sm8150_venus_profile,
+	.data_size        = sizeof(sm8150_venus_profile),
+};
+
 #ifndef KERNEL
 void nami_qcom_sm8150_profile_init(void);
 void
@@ -338,6 +451,9 @@ nami_qcom_sm8150_profile_init(void)
 	(void)nami_profile_register(&sm8150_mdss_soc_desc);
 	(void)nami_profile_register(&sm8150_mdss_compat_desc);
 	(void)nami_profile_register(&sm8150_mdss_nile_desc);
+	(void)nami_profile_register(&sm8150_venus_soc_desc);
+	(void)nami_profile_register(&sm8150_venus_compat_desc);
+	(void)nami_profile_register(&sm8150_venus_nile_desc);
 }
 #ifdef KERNEL
 NAMI_PROFILE_INIT_ENTRY("qcom-sm8150-profile", nami_qcom_sm8150_profile_init);

@@ -27,16 +27,23 @@ Kexts that other people build and host are listed in [community/](community/READ
 | `QcomAudioADSP` | Audio DSP, microphone, motion sensors, call audio | `QcomSoC` |
 | `QcomModemIPA` | Modem services: mobile data, SIM, calls, GNSS | `QcomSoC` |
 | `QcomWCN399x` | Wi-Fi and Bluetooth | `QcomSoC` |
-| `QcomCameraVenus` | Camera and hardware video | `QcomSoC` |
+| `QcomVenus` | Hardware video codec (profile-driven `"video.venus"`) | `QcomSoC` |
+| `QcomCamera` | Camera ISP/ICP (SM7250-only) | `QcomSoC` |
+| **`soc/exynos/`: Samsung Exynos / Google Tensor (GS201)** | | |
+| `ExynosSoC` | Tensor G2 / Exynos foundation: ACPM IPC & S2MPG12 regulators, PMU reboot, S3C WDT, UFSHCI, USI/S3C SPI, multi-bank pinctrl GPIO & physical keys (`!in_tree`, experimental) | – |
+| `ExynosDisplayDECON` | DECON0 / DPP0 / DSIM0 display controller & MIPI DSI host (`!in_tree`, experimental) | – |
 | **`periph/`: separate chips on the board** | | |
 | `NamiPanelS6E3HC2` | Samsung 90 Hz OLED panel | – |
+| `NamiPanelS6E3HC4` | Samsung 120 Hz LTPO OLED panel (`!in_tree`, experimental) | – |
 | `NamiTouchSecTS` | Samsung touchscreen | – |
+| `NamiTouchSynapticsTCM` | Synaptics TCM v1 (S3908) SPI touchscreen (`!in_tree`, experimental) | – |
 | `NamiAmpCS35L41` | Cirrus speaker amplifiers | – |
 | `NamiHapticDRV2624` | TI haptics driver | – |
 | `NamiNFCST54J` | ST NFC controller | – |
 | `NamiRT5514` | Realtek microphone DSP | – |
 | `NamiFPC` | FPC fingerprint sensor | – |
 | `NamiPMICQcom` | Qualcomm charger, buttons, torch | `QcomSoC` |
+| `NamiPMICMax77759` | Maxim MAX77759 fuel gauge & charger (`!in_tree`, experimental) | – |
 
 A dash means that the kext needs only the base kernel. GPU, display, audio, modem, Wi-Fi/Bluetooth and camera do not need one
 another: they meet through `core/` and `QcomSoC` (through its versioned interface header `qcom/nami_qcom_soc.h`), and each can
@@ -52,6 +59,7 @@ they are not tied to Qualcomm. Leaving out or swapping a `periph/` kext does not
 | Pixel 5a (`barbet`) | 15 | experimental, never booted |
 | Pixel 4a (`sunfish`) | 15 | experimental, never booted |
 | Pixel 4 (`flame`) | 11 | experimental, never booted |
+| Pixel 7 Pro (`cheetah`) | 7 | experimental, never booted |
 
 The other phones have a different panel (`sofef01` or `nt37280`) and STMicro FTM5 touch. **Neither has a kext yet**, which makes
 them good first contributions. Each `kexts.toml` says what it leaves out and why.

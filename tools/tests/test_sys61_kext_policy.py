@@ -83,11 +83,14 @@ class TestSys61Contracts(unittest.TestCase):
             portable,
             sorted([
                 "QcomSM7150Profile", "QcomSM8150Profile", "QcomSM7250Profile",
-                "QcomSM8250Profile", "QcomSM8350Profile",
-                "QcomPCIeDWC", "QcomMHI",
+                "QcomSM8250Profile", "QcomSM8350Profile", "QcomSM8450Profile",
+                "QcomAdrenoA7xx", "QcomPCIeDWC", "QcomMHI",
                 "QcomSMMU", "QcomThermal", "QcomQSEE",
-                "NamiPanelS6E3HC2", "NamiRT5514", "NamiPMICQcom",
-                "NamiTouchSecTS", "NamiAmpCS35L41", "NamiHapticDRV2624",
+                "ExynosSoC", "ExynosDisplayDECON",
+                "NamiPanelS6E3HC2", "NamiPanelS6E3HC4",
+                "NamiRT5514", "NamiPMICQcom", "NamiPMICMax77759",
+                "NamiTouchSecTS", "NamiTouchSynapticsTCM",
+                "NamiAmpCS35L41", "NamiHapticDRV2624",
                 "NamiNFCST54J", "NamiFPC",
             ]),
         )
@@ -98,7 +101,7 @@ class TestSys61Contracts(unittest.TestCase):
                 "QcomSoC", "QcomIPC",
                 "QcomStorageUFS", "QcomUSB", "QcomPMU",
                 "QcomAdrenoA6xx", "QcomDisplayMDSS",
-                "QcomAudioADSP", "QcomCameraVenus", "QcomModemIPA", "QcomWCN399x",
+                "QcomAudioADSP", "QcomCamera", "QcomModemIPA", "QcomVenus", "QcomWCN399x",
             ]),
         )
 

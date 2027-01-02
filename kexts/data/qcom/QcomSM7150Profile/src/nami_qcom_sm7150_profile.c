@@ -13,6 +13,7 @@
 #include "nami_a6xx_profile.h"
 #include "nami_qcom_pmic_profile.h"
 #include "nami_mdss_profile.h"
+#include "nami_venus_profile.h"
 
 /* ---- Adreno 618 (SM7150 / sdmmagpie) structural hardware tables ---- */
 
@@ -250,6 +251,82 @@ static const struct nami_mdss_profile sm7150_mdss_profile = {
 	.has_dest_scaler      = true,
 };
 
+/*
+ * Qualcomm SM7150 Venus 5.4 video codec profile (SYS-60 Step 4; unverified on silicon).
+ * Clock, Fabia PLL0, TBU vote, and SMMU stream IDs verified against Linux v6.14
+ * (`videocc-sm7150.c`, `gcc-sm7150.c`) and LOS-msm4.14 (`sdmmagpie-vidc.dtsi`).
+ * RPMh BCM names are unconfirmed without a live cmd-db dump (left NULL/0 so QcomVenus
+ * declines safely until confirmed on silicon).
+ */
+static const struct nami_venus_branch sm7150_venus_branches[] = {
+	{ "mvsc_ctl_axi", 0x9ccu, 0u, { 0u, 0u, 0u } },
+	{ "mvs0_axi",     0x9ecu, 0u, { 0u, 0u, 0u } },
+	{ "mvs1_axi",     0xa0cu, 0u, { 0u, 0u, 0u } },
+	{ "mvsc_core",    0x850u, 0u, { 0u, 0u, 0u } },
+	{ "mvs0_core",    0x890u, 1u, { 0u, 0u, 0u } },
+	{ "mvs1_core",    0x8d0u, 1u, { 0u, 0u, 0u } },
+	{ "venus_ahb",    0xa6cu, 0u, { 0u, 0u, 0u } },
+	{ "iris_ahb",     0x8f4u, 1u, { 0u, 0u, 0u } },
+};
+
+static const struct nami_venus_profile sm7150_venus_profile = {
+	.name                = "SM7150 Venus 5.4",
+	.soc                 = "sm7150",
+	.silicon_verified    = false,
+	.hfi_version         = 4u,
+	.pas_id              = 9u,
+	.needs_llcc_slices   = false,
+	.gcc_ahb_off         = 0xb004u,
+	.gcc_xo_off          = 0xb028u,
+	.gcc_axi_offs        = { 0xb01cu, 0u, 0u, 0u },
+	.gcc_axi_count       = 1u,
+	.gcc_tbu_vote_off    = 0x7d044u,
+	.efuse_video_off     = 0u,     /* 0x00786018 bit meanings unconfirmed */
+	.efuse_low_fmax_mask = 0u,
+	.pll_l_low_fmax      = 0u,
+	.efuse_required      = false,
+	.pll0 = {
+		.type          = NAMI_ALPHA_PLL_FABIA,
+		.offset        = 0x42cu,
+		.l             = 0x19u,
+		.alpha         = 0x0u,
+		.cal_l         = 0x0u,
+		.config_ctl    = 0x20485699u,
+		.config_ctl_u  = 0x00002067u,
+		.config_ctl_u1 = 0x0u,
+		.user_ctl      = 0x00000001u,
+		.user_ctl_u    = 0x00004805u,
+		.user_ctl_u1   = 0x0u,
+		.test_ctl      = 0x0u,
+		.test_ctl_u    = 0x40000000u,
+		.test_ctl_u1   = 0x0u,
+	},
+	.vcc_end_off         = 0xb94u,
+	.iris_rcg_off        = 0x7f0u,
+	.iris_rcg_src        = 1u,
+	.iris_rcg_divf       = 3u,
+	.gdsc_mvsc_off       = 0x814u,
+	.gdsc_mvs0_off       = 0x874u,
+	.gdsc_mvs1_off       = 0x8b4u,
+	.vcc_xo_off          = 0x984u,
+	.branches            = sm7150_venus_branches,
+	.branch_count        = (uint32_t)(sizeof(sm7150_venus_branches) / sizeof(sm7150_venus_branches[0])),
+	.rpmh_rail           = "cx.lvl",
+	.rpmh_rail_corner    = 64u,
+	.bcms                = NULL,   /* unconfirmed without live cmd-db dump */
+	.bcm_count           = 0u,
+	.bcm_fallback_a      = NULL,
+	.bcm_fallback_b      = NULL,
+	.smmu_ns_sids        = {
+		{ 0x1080u, 0x0u },     /* sdmmagpie-vidc.dtsi: 0x1080 mask 0x60 expanded */
+		{ 0x10a0u, 0x0u },
+		{ 0x10c0u, 0x0u },
+		{ 0x10e0u, 0x0u },
+	},
+	.smmu_ns_sid_count   = 4u,
+	.smmu_np_sid         = { 0x1084u, 0x60u },
+};
+
 static const struct nami_profile_desc sm7150_gpu_chipid_desc = {
 	NAMI_OPS_INIT(NAMI_PROFILE_DESC_ABI_VERSION, struct nami_profile_desc),
 	.domain           = NAMI_A6XX_PROFILE_DOMAIN,
@@ -328,6 +405,45 @@ static const struct nami_profile_desc sm7150_mdss_magpie_desc = {
 	.data_size        = sizeof(sm7150_mdss_profile),
 };
 
+static const struct nami_profile_desc sm7150_venus_soc_desc = {
+	NAMI_OPS_INIT(NAMI_PROFILE_DESC_ABI_VERSION, struct nami_profile_desc),
+	.domain           = NAMI_VENUS_PROFILE_DOMAIN,
+	.key              = "sm7150",
+	.owner            = "QcomSM7150Profile",
+	.priority         = NAMI_PROFILE_PRIO_SOC,
+	.flags            = NAMI_PROFILE_FLAG_NONE,
+	.data_abi_version = NAMI_VENUS_PROFILE_ABI_VERSION,
+	.reserved         = 0u,
+	.data             = &sm7150_venus_profile,
+	.data_size        = sizeof(sm7150_venus_profile),
+};
+
+static const struct nami_profile_desc sm7150_venus_compat_desc = {
+	NAMI_OPS_INIT(NAMI_PROFILE_DESC_ABI_VERSION, struct nami_profile_desc),
+	.domain           = NAMI_VENUS_PROFILE_DOMAIN,
+	.key              = "qcom,sm7150",
+	.owner            = "QcomSM7150Profile",
+	.priority         = NAMI_PROFILE_PRIO_SOC,
+	.flags            = NAMI_PROFILE_FLAG_NONE,
+	.data_abi_version = NAMI_VENUS_PROFILE_ABI_VERSION,
+	.reserved         = 0u,
+	.data             = &sm7150_venus_profile,
+	.data_size        = sizeof(sm7150_venus_profile),
+};
+
+static const struct nami_profile_desc sm7150_venus_magpie_desc = {
+	NAMI_OPS_INIT(NAMI_PROFILE_DESC_ABI_VERSION, struct nami_profile_desc),
+	.domain           = NAMI_VENUS_PROFILE_DOMAIN,
+	.key              = "qcom,sdmmagpie",
+	.owner            = "QcomSM7150Profile",
+	.priority         = NAMI_PROFILE_PRIO_SOC,
+	.flags            = NAMI_PROFILE_FLAG_NONE,
+	.data_abi_version = NAMI_VENUS_PROFILE_ABI_VERSION,
+	.reserved         = 0u,
+	.data             = &sm7150_venus_profile,
+	.data_size        = sizeof(sm7150_venus_profile),
+};
+
 #ifndef KERNEL
 void nami_qcom_sm7150_profile_init(void);
 void
@@ -342,6 +458,9 @@ nami_qcom_sm7150_profile_init(void)
 	(void)nami_profile_register(&sm7150_mdss_soc_desc);
 	(void)nami_profile_register(&sm7150_mdss_compat_desc);
 	(void)nami_profile_register(&sm7150_mdss_magpie_desc);
+	(void)nami_profile_register(&sm7150_venus_soc_desc);
+	(void)nami_profile_register(&sm7150_venus_compat_desc);
+	(void)nami_profile_register(&sm7150_venus_magpie_desc);
 }
 #ifdef KERNEL
 NAMI_PROFILE_INIT_ENTRY("qcom-sm7150-profile", nami_qcom_sm7150_profile_init);

@@ -1,0 +1,31 @@
+# QcomAdrenoA7xx — Standalone portable Qualcomm Adreno 7xx (SM8450+ / A730/A740/A750)
+# GPU, GMU v3, and BR-only ring kernel foundation kext (SYS-77 Stage 3A).
+#
+# Experimental / unverified on silicon. Uses only portable KPI ABI v2 APIs
+# (core/nami_kpi.h, core/nami_gpu.h, core/nami_profile.h) plus versioned
+# QcomSoC RPMh cmd-db lookups (nami_qcom_soc.h). Cleanly declines with a single
+# log line when Adreno 7xx hardware/profile is absent (zero impact on A6xx /
+# Pixel 5).
+
+[kext]
+name = "QcomAdrenoA7xx"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "portable"
+category = "soc/qcom"
+status = "experimental"
+verified_on = []
+in_tree = false
+generic = false
+depends = ["QcomSoC"]
+provides = [
+  "nami_gpu_accel_ops",
+  "nami_gpu_caps",
+  "nami_gpu_surface_ops",
+]
+description = "Qualcomm Adreno 7xx (SM8450+ / A730/A740/A750) GPU, GMU v3, and BR-only ring foundation"
+feature = "graphics (Adreno 7xx)"
+sources = [
+  "src/nami_a7xx_hw.c",
+  "src/nami_a7xx.c",
+]

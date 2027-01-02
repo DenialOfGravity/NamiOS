@@ -12,6 +12,7 @@ extern char log_buf[LOG_SIZE];
 extern uint32_t log_len;
 
 void log_set_pl011(uintptr_t base);
+void log_set_exynos_uart(uintptr_t base);
 void log_printf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void log_vprintf(const char *fmt, va_list ap);
 int fmt_vsnprintf(char *out, unsigned size, const char *fmt, va_list ap);

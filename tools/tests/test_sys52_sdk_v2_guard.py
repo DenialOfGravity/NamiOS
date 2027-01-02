@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import importlib.util
 import os
-import os
 import re
 import shutil
 import subprocess
@@ -32,14 +31,23 @@ _XNU_NODRIVERS_DIR = Path(
     os.environ.get("NAMI_XNU_BUILD_DIR")
     or (Path.home() / "redfin27-build" / "work" / "xnu-nodrivers")
 )
-DEFAULT_NODRIVERS_KERNEL = (
-    _XNU_NODRIVERS_DIR
-    / "dst"
-    / "System"
-    / "Library"
-    / "Kernels"
-    / "kernel.development.nami"
-)
+
+
+def _find_nodrivers_kernel() -> Path:
+    env_k = os.environ.get("NAMI_TEST_KERNEL")
+    if env_k:
+        p = Path(env_k).expanduser()
+        if p.is_file():
+            return p
+    kdir = _XNU_NODRIVERS_DIR / "dst" / "System" / "Library" / "Kernels"
+    for name in ("kernel.release.nami", "kernel.development.nami"):
+        cand = kdir / name
+        if cand.is_file():
+            return cand
+    return kdir / "kernel.release.nami"
+
+
+DEFAULT_NODRIVERS_KERNEL = _find_nodrivers_kernel()
 
 
 def _load_mod(name: str, path: Path):
@@ -158,7 +166,7 @@ class TestSys52PortabilityGuards(unittest.TestCase):
         rx = re.compile(r"\b(" + "|".join(re.escape(s) for s in sorted(dep_ids)) + r")\b")
 
         _, redfin_kexts = bdk.resolve_device_kexts("redfin", repo_root=REPO_ROOT)
-        self.assertEqual(len(redfin_kexts), 25)
+        self.assertEqual(len(redfin_kexts), 26)
 
         registry = bdk.load_kext_registry(REPO_ROOT)
         hits: list[str] = []

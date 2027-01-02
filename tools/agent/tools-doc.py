@@ -81,7 +81,7 @@ FOLDERS = ('tools', 'tools/agent', 'tools/agent/prof', 'tools/agent/re', 'tools/
            'tools/ios27root', 'tools/pacstrip', 'tools/namitool', 'phone/tools', 'phone/namictl', 'phone/audio', 'phone/bt', 'phone/haptics',
            'phone/fps', 'phone/ios27-shims', 'phone/store')
 EXT = ('.py', '.sh', '.ps1', '.c', '.m', '.cpp')
-SKIP = {'phone/tools/venus_h264.c', 'tools/agent/sweetmon/lz4py.py', 'tools/agent/conftest.py'}    # library/pytest config files
+SKIP = {'phone/tools/venus_h264.c', 'tools/agent/sweetmon/lz4py.py', 'tools/agent/conftest.py', 'tools/agent/_pytest_compat.py'}    # library/pytest config files
 ARG = re.compile(r"""\s*(\[(?:[^\[\]]|\[[^\]]*\])*\]|\([^)]*\)|"[^"]*"|<[^>]*>|\.{2,3}|\||[a-z]+(?=\s\|)|(?<=\|\s)[a-z]+|--?[A-Za-z]\S*|0x\w+|[\d,]+
                      |\S*\.(json|swtr|hmt|hmcap|txt|plist|png|tsv)\b|[A-Z][A-Z0-9_]*(=[A-Z]\w*)?(?=[\s:.|\[]|$))""", re.X)
 KEEP_CASE = ('xnu', 'pa', 'pa27', 'iOS', 'sweetmon', 'hmbench5')

@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -75,6 +76,7 @@ def _load(name: str, path: Path):
 
 nkl = _load("nami_kext_link_sys79e", TOOLS_DIR / "nami-kext-link.py")
 bdk = _load("build_device_kexts_sys79e", TOOLS_DIR / "build-device-kexts.py")
+mk = _load("mk_nami_kext_sys79e", TOOLS_DIR / "mk-nami-kext.py")
 
 
 def _strip_comments(src: str) -> str:
@@ -82,15 +84,40 @@ def _strip_comments(src: str) -> str:
     return re.sub(r"//[^\n]*", "", src)
 
 
-def _find_kexts_dir() -> Path | None:
+def _find_kexts_dir(kern: Path | None = None) -> Path | None:
     env = os.environ.get("NAMI_TEST_KEXTS_DIR")
-    candidates = []
     if env:
-        candidates.append(Path(env).expanduser())
-    candidates.append(Path.home() / "redfin27-build" / "kexts-sys79e")
-    for p in candidates:
-        if p.is_dir() and (p / "QcomSoC.kext").is_file() and (p / "NamiPMICQcom.kext").is_file():
-            return p
+        p = Path(env).expanduser()
+        return p if p.is_dir() else None
+
+    kuuid = nkl.extract_kernel_uuid(kern) if kern is not None else None
+    _, expected_kexts = bdk.resolve_device_kexts("redfin", repo_root=REPO_ROOT)
+    expected_names = {kd["name"] for kd in expected_kexts}
+
+    roots = [Path.home() / "ios27-redfin-data" / "builds" / "kexts", Path.home() / "redfin27-build"]
+    manifests: list[Path] = []
+    for root in roots:
+        if root.is_dir():
+            manifests.extend(root.glob("*/kexts-manifest.json"))
+    manifests.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+
+    for mf in manifests:
+        try:
+            data = json.loads(mf.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if data.get("device") != "redfin":
+            continue
+        entries = data.get("kext_entries") or []
+        if any(e.get("dirty") for e in entries):
+            continue
+        if {e.get("name") for e in entries} != expected_names:
+            continue
+        if kuuid and data.get("kernel_uuid") != kuuid:
+            continue
+        kdir = mf.parent
+        if all((kdir / f"{name}.kext").is_file() for name in expected_names):
+            return kdir
     return None
 
 
@@ -100,13 +127,14 @@ def _find_kernel() -> Path | None:
         p = Path(env).expanduser()
         if p.is_file():
             return p
-    for slot in ("xnu-nodrivers-slot-1", "xnu-nodrivers"):
-        cand = (
-            Path.home() / "redfin27-build" / "work" / slot
-            / "dst" / "System" / "Library" / "Kernels" / "kernel.development.nami"
-        )
-        if cand.is_file():
-            return cand
+    for slot in ("xnu-nodrivers", "xnu-nodrivers-slot-1"):
+        for kname in ("kernel.release.nami", "kernel.development.nami"):
+            cand = (
+                Path.home() / "redfin27-build" / "work" / slot
+                / "dst" / "System" / "Library" / "Kernels" / kname
+            )
+            if cand.is_file():
+                return cand
     return None
 
 
@@ -623,9 +651,30 @@ extern "C" int cpp_regmap_adc_smoke(void) {
             self.assertIn("SYS79E_REGMAP_ADC_OK", r_run.stdout)
 
     def test_built_redfin_kexts_zero_pmic_imports_and_strict_prelink(self):
-        kdir = _find_kexts_dir()
+        kern = _find_kernel()
+        kdir = _find_kexts_dir(kern)
         if kdir is None:
-            self.skipTest("no built kexts dir (set NAMI_TEST_KEXTS_DIR or build ~/redfin27-build/kexts-sys79e)")
+            xnu_build = Path(
+                os.environ.get("NAMI_XNU_BUILD_DIR")
+                or (Path.home() / "redfin27-build" / "work" / "xnu-nodrivers")
+            )
+            try:
+                mk.find_toolchain()
+            except FileNotFoundError:
+                self.skipTest("no matching redfin kext pack and XNU cross-toolchain not installed")
+            if kern is None or not (xnu_build / "build" / "xnu.obj" / "EXPORT_HDRS").is_dir():
+                self.skipTest("no matching redfin kext pack and local NAMI_NO_DRIVERS=1 kernel not built")
+            td = tempfile.TemporaryDirectory(prefix="sys79e-kexts-")
+            self.addCleanup(td.cleanup)
+            kdir = Path(td.name)
+            bdk.build_device_kexts(
+                "redfin",
+                kdir,
+                kernel_path=kern,
+                xnu_build_dir=xnu_build,
+                repo_root=REPO_ROOT,
+                verify_sync=True,
+            )
 
         kpaths = nkl.collect_kext_paths(kext_dirs=[str(kdir)])
         self.assertGreaterEqual(len(kpaths), 25)
@@ -653,7 +702,6 @@ extern "C" int cpp_regmap_adc_smoke(void) {
         self.assertIn("_nami_regmap_read", pmic_qcom_undefs)
         self.assertIn("_nami_adc_register", pmic_qcom_undefs)
 
-        kern = _find_kernel()
         if kern is not None:
             _, info = nkl.prelink_kexts(kern, kpaths, base_va=0xFFFFFE0008000000, strict=True)
             self.assertEqual(info["count"], len(kpaths))

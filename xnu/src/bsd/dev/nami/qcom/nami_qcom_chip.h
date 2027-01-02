@@ -1,8 +1,9 @@
 /*
- * nami_qcom_chip.h — is this the chip the camera, video and display drivers were written for? (SYS-60)
+ * nami_qcom_chip.h — is this the chip the SM7250-only camera drivers were written for? (SYS-60)
  *
- * QcomCameraVenus and QcomDisplayMDSS carry SM7250 register offsets, but other phones' packs hold the same
- * kexts. Every block with such facts asks here before its first hardware access. Two sources name the chip:
+ * QcomCamera (`nami_cam.c`, `nami_ife.c`, `nami_icp.c`) carries SM7250 register offsets and Pixel 5 board
+ * wiring. Every block with SM7250-only facts asks here before its first hardware access. Two sources name
+ * the chip:
  *
  *   - the image: /chosen/nami-board "soc" (devices/<codename>/device.toml), nami_board_soc();
  *   - the phone: the root "compatible" of the bootloader's live device tree (nami_fdt), if it names a

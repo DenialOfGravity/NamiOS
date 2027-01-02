@@ -187,15 +187,54 @@ def _probe_kernel_meta(path):
         return None, False
 
 
-def pick_nodrivers_slot(arg=None, *, work_dir=None, want_uuid=None, prefer_config=None, extra_candidates=None):
+def _manifest_kernel_hints(manifest=None, *, kernel_path=None):
+    """Extract `(want_uuid, want_cfg, prefer_path)` from an explicit `kernel_path` and/or `kexts-manifest.json`."""
+    want_uuid = None
+    want_cfg = None
+    prefer_path = None
+    if isinstance(kernel_path, str) and kernel_path.strip():
+        kp = os.path.expanduser(kernel_path.strip())
+        want_cfg = _kernel_config_from_path(kp)
+        if os.path.isfile(kp):
+            prefer_path = kp
+            want_uuid, _ = _probe_kernel_meta(kp)
+    if isinstance(manifest, dict):
+        if want_uuid is None:
+            raw_uuid = manifest.get('kernel_uuid')
+            if isinstance(raw_uuid, str) and raw_uuid.strip():
+                want_uuid = raw_uuid.strip().upper()
+        if want_cfg is None:
+            raw_cfg = manifest.get('kernel_config')
+            if isinstance(raw_cfg, str) and raw_cfg.strip():
+                want_cfg = raw_cfg.strip().lower()
+        raw_ver = manifest.get('kernel_verified')
+        if isinstance(raw_ver, str) and raw_ver.strip():
+            vpath = os.path.expanduser(raw_ver.strip())
+            if want_cfg is None:
+                want_cfg = _kernel_config_from_path(vpath)
+            if prefer_path is None and os.path.isfile(vpath):
+                prefer_path = vpath
+    return want_uuid, want_cfg, prefer_path
+
+
+def pick_nodrivers_slot(
+    arg=None,
+    *,
+    work_dir=None,
+    want_uuid=None,
+    prefer_config=None,
+    prefer_path=None,
+    extra_candidates=None,
+):
     """Return `(slot_dir, kernel_path)` for the best valid base-kernel build, or `(None, None)`.
 
     Ranking order across `xnu-nodrivers` and `xnu-nodrivers-slot-*`:
       1. Exact `LC_UUID` match with `want_uuid` (from `kexts-manifest.json`), if provided.
-      2. Stamped `__DATA_CONST,__nami_kabi` table (avoids older pre-`__nami_kabi` kernels).
-      3. Matching kernel config (`prefer_config`, or `XNU_KERNEL_CONFIG`/`KERNEL_CONFIG` env).
-      4. Newest mtime across `dst/System/Library/Kernels/kernel.{release,development,debug}.nami`.
-      5. Config preference tie-breaker (`release` > `development` > `debug`).
+      2. Exact `kernel_verified` path match (`prefer_path`), unless contradicted by `want_uuid`.
+      3. Stamped `__DATA_CONST,__nami_kabi` table (avoids older pre-`__nami_kabi` kernels).
+      4. Matching kernel config (`prefer_config`, or `XNU_KERNEL_CONFIG`/`KERNEL_CONFIG` env).
+      5. Newest mtime across `dst/System/Library/Kernels/kernel.{release,development,debug}.nami`.
+      6. Config preference tie-breaker (`release` > `development` > `debug`).
     """
     w = os.path.expanduser(work_dir) if work_dir else WORK
     if arg:
@@ -204,6 +243,11 @@ def pick_nodrivers_slot(arg=None, *, work_dir=None, want_uuid=None, prefer_confi
         cands = [os.path.join(w, 'xnu-nodrivers')] + sorted(glob.glob(os.path.join(w, 'xnu-nodrivers-slot-*')))
 
     want_uuid_u = want_uuid.strip().upper() if isinstance(want_uuid, str) and want_uuid.strip() else None
+    prefer_real = (
+        os.path.realpath(os.path.expanduser(prefer_path.strip()))
+        if isinstance(prefer_path, str) and prefer_path.strip() and os.path.isfile(os.path.expanduser(prefer_path.strip()))
+        else None
+    )
     if prefer_config is None:
         env_cfg = (os.environ.get('XNU_KERNEL_CONFIG') or os.environ.get('KERNEL_CONFIG') or '').strip().lower()
         want_cfg = env_cfg or None
@@ -221,8 +265,15 @@ def pick_nodrivers_slot(arg=None, *, work_dir=None, want_uuid=None, prefer_confi
         kuuid, has_kabi = _probe_kernel_meta(kcand)
         cfg = _kernel_config_from_path(kcand)
         mtime = os.path.getmtime(kcand)
+        uuid_match = 1 if (want_uuid_u and kuuid == want_uuid_u) else 0
+        path_match = (
+            1
+            if (prefer_real and os.path.realpath(kcand) == prefer_real and (not want_uuid_u or kuuid == want_uuid_u))
+            else 0
+        )
         rank = (
-            1 if (want_uuid_u and kuuid == want_uuid_u) else 0,
+            uuid_match,
+            path_match,
             1 if has_kabi else 0,
             1 if (want_cfg and cfg == want_cfg) else 0,
             mtime,
@@ -254,22 +305,17 @@ def pick_default_kernel(manifest=None, *, slot_arg=None, work_dir=None, default_
     w = os.path.expanduser(work_dir) if work_dir else WORK
     def_k = os.path.expanduser(default_kernel) if default_kernel is not None else DEFAULT_NODRIVERS_KERNEL
 
-    want_uuid = None
-    want_cfg = None
-    verified_cand = None
-    if isinstance(manifest, dict):
-        raw_uuid = manifest.get('kernel_uuid')
-        if isinstance(raw_uuid, str) and raw_uuid.strip():
-            want_uuid = raw_uuid.strip().upper()
-        raw_cfg = manifest.get('kernel_config')
-        if isinstance(raw_cfg, str) and raw_cfg.strip():
-            want_cfg = raw_cfg.strip().lower()
-        raw_ver = manifest.get('kernel_verified')
-        if isinstance(raw_ver, str) and raw_ver.strip():
-            if want_cfg is None:
-                want_cfg = _kernel_config_from_path(raw_ver)
-            if os.path.isfile(raw_ver):
-                verified_cand = raw_ver
+    want_uuid, want_cfg, verified_cand = _manifest_kernel_hints(manifest)
+
+    if slot_arg:
+        _, nd_k = pick_nodrivers_slot(
+            slot_arg,
+            work_dir=w,
+            want_uuid=want_uuid,
+            prefer_config=want_cfg,
+            prefer_path=verified_cand,
+        )
+        return nd_k
 
     if verified_cand is not None:
         v_uuid, v_kabi = _probe_kernel_meta(verified_cand)
@@ -278,15 +324,6 @@ def pick_default_kernel(manifest=None, *, slot_arg=None, work_dir=None, default_
         # If verified_cand lives outside WORK (e.g. an explicit /tmp or archived kernel) and UUID wasn't mismatched:
         if want_uuid is None and not os.path.abspath(verified_cand).startswith(os.path.abspath(w) + os.sep):
             return verified_cand
-
-    if slot_arg:
-        _, nd_k = pick_nodrivers_slot(
-            slot_arg,
-            work_dir=w,
-            want_uuid=want_uuid,
-            prefer_config=want_cfg,
-        )
-        return nd_k
 
     # Preserve test overrides that point DEFAULT_NODRIVERS_KERNEL outside WORK (e.g. missing sentinel path).
     if not os.path.abspath(def_k).startswith(os.path.abspath(w) + os.sep):
@@ -300,6 +337,7 @@ def pick_default_kernel(manifest=None, *, slot_arg=None, work_dir=None, default_
         work_dir=w,
         want_uuid=want_uuid,
         prefer_config=want_cfg,
+        prefer_path=verified_cand,
         extra_candidates=extra,
     )
     return nd_k
@@ -683,13 +721,31 @@ def audit_kexts_dir(
     if not os.path.isdir(kexts_dir):
         die(f'--kexts directory not found: {kexts_dir}')
 
+    # AGT-19: load kexts-manifest.json before checking base-kernel build freshness so multi-slot
+    # builds pick the exact xnu-nodrivers* slot matching kernel_uuid / kernel_verified rather than
+    # an unrelated sibling agent's newer-mtime slot.
+    manifest = None
+    mpath = os.path.join(kexts_dir, 'kexts-manifest.json')
+    if os.path.isfile(mpath):
+        try:
+            with open(mpath, encoding='utf-8') as fh:
+                manifest = json.load(fh)
+        except (OSError, ValueError) as exc:
+            die(f'unreadable {mpath}: {exc}', code=2)
+
     if changed_files is not None:
         ext_sources = external_kext_sources(root)
         base_files, kext_files = classify_xnu_changes(changed_files, ext_sources)
         if base_files:
             # Base-kernel build compiles zero drivers (SYS-75), so a fresh base build proves 0
             # general->driver calls; pair with full .kext Mach-O prelink.
-            nd_slot, nd_kernel = pick_nodrivers_slot(slot_arg)
+            want_uuid, want_cfg, prefer_path = _manifest_kernel_hints(manifest, kernel_path=kernel_path)
+            nd_slot, nd_kernel = pick_nodrivers_slot(
+                slot_arg,
+                want_uuid=want_uuid,
+                prefer_config=want_cfg,
+                prefer_path=prefer_path,
+            )
             if nd_slot is None or nd_kernel is None:
                 shown = ', '.join(base_files[:4])
                 die(
@@ -721,17 +777,10 @@ def audit_kexts_dir(
     if not kext_paths:
         die(f'no *.kext files found in {kexts_dir}', code=2)
 
-    manifest = None
     manifest_sources_by_name = {}
     covered_sources = set()
-    mpath = os.path.join(kexts_dir, 'kexts-manifest.json')
-    if os.path.isfile(mpath):
-        try:
-            with open(mpath, encoding='utf-8') as fh:
-                manifest = json.load(fh)
-        except (OSError, ValueError) as exc:
-            die(f'unreadable {mpath}: {exc}', code=2)
-        entries = manifest.get('kext_entries') if isinstance(manifest, dict) else None
+    if isinstance(manifest, dict):
+        entries = manifest.get('kext_entries')
         if isinstance(entries, list):
             by_fname = {e.get('filename'): e for e in entries if isinstance(e, dict) and e.get('filename')}
             for kp in kext_paths:

@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -49,58 +50,202 @@ chk_abi = _load("check_nami_abi_sys73", TOOLS_DIR / "check-nami-abi.py")
 layer_audit = _load("layer_audit_sys73", TOOLS_DIR / "layer-audit.py")
 
 
-def _find_local_kernel() -> Path | None:
-    kern_env = os.environ.get("NAMI_TEST_KERNEL")
-    if kern_env and Path(kern_env).expanduser().is_file():
-        return Path(kern_env).expanduser()
-    xnu_dir = Path(
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _repo_head_sha() -> str | None:
+    r = subprocess.run(
+        ["git", "-C", str(REPO_ROOT), "rev-parse", "--verify", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    if r.returncode != 0:
+        return None
+    sha = r.stdout.strip().lower()
+    return sha if len(sha) == 40 else None
+
+
+def _slot_dir_for_kernel(kern: Path | None) -> Path:
+    if kern is not None:
+        # <slot>/dst/System/Library/Kernels/kernel.*.nami -> <slot>
+        try:
+            cand = kern.resolve().parents[4]
+            if (cand / "build" / "xnu.obj" / "EXPORT_HDRS").is_dir():
+                return cand
+        except IndexError:
+            pass
+    return Path(
         os.environ.get("NAMI_XNU_BUILD_DIR")
         or (Path.home() / "redfin27-build" / "work" / "xnu-nodrivers")
-    )
-    for slot in (xnu_dir, Path.home() / "redfin27-build" / "work" / "xnu-nodrivers-slot-1"):
-        for kname in ("kernel.release.nami", "kernel.development.nami"):
-            cand = slot / "dst" / "System" / "Library" / "Kernels" / kname
-            if cand.is_file():
-                return cand
-    return None
+    ).expanduser()
 
 
-def _find_clean_redfin_kexts_dir(kern: Path | None) -> Path | None:
-    """Return NAMI_TEST_KEXTS_DIR, or the newest clean redfin kext pack matching `kern`'s UUID."""
-    kdir_env = os.environ.get("NAMI_TEST_KEXTS_DIR")
-    if kdir_env:
-        p = Path(kdir_env).expanduser()
-        return p if p.is_dir() else None
+def _discover_local_kernels() -> tuple[dict[str, Path], Path | None]:
+    """Discover local base kernels across all xnu-nodrivers* slots, keyed by uppercase LC_UUID."""
+    kern_env = os.environ.get("NAMI_TEST_KERNEL")
+    if kern_env:
+        p = Path(kern_env).expanduser()
+        if p.is_file():
+            try:
+                u = nkl.extract_kernel_uuid(p)
+            except (OSError, nkl.KextLinkError):
+                u = None
+            return ({u: p} if u else {}, p)
+        return {}, None
 
-    kuuid = nkl.extract_kernel_uuid(kern) if kern is not None else None
+    work = Path(os.environ.get("REDFIN27_WORK") or (Path.home() / "redfin27-build" / "work")).expanduser()
+    slots: list[Path] = []
+    if os.environ.get("NAMI_XNU_BUILD_DIR"):
+        slots.append(Path(os.environ["NAMI_XNU_BUILD_DIR"]).expanduser())
+    slots.append(work / "xnu-nodrivers")
+    if work.is_dir():
+        slots.extend(sorted(p for p in work.glob("xnu-nodrivers-slot-*") if p.is_dir()))
+
+    cfg_rank = {"kernel.release.nami": 2, "kernel.development.nami": 1, "kernel.debug.nami": 0}
+    seen: set[Path] = set()
+    cands: list[tuple[int, float, int, Path, str | None]] = []
+    for slot in slots:
+        if not slot.is_dir():
+            continue
+        kdir = slot / "dst" / "System" / "Library" / "Kernels"
+        if not kdir.is_dir():
+            continue
+        for kname, cr in cfg_rank.items():
+            cand = kdir / kname
+            try:
+                rp = cand.resolve()
+                if rp in seen or not cand.is_file():
+                    continue
+                seen.add(rp)
+                mt = cand.stat().st_mtime
+                kuuid, has_kabi = layer_audit._probe_kernel_meta(str(cand))
+            except OSError:
+                continue
+            cands.append((1 if has_kabi else 0, mt, cr, cand, kuuid))
+
+    cands.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    by_uuid: dict[str, Path] = {}
+    for _, _, _, cand, kuuid in cands:
+        if kuuid and kuuid not in by_uuid:
+            by_uuid[kuuid] = cand
+    default_kern = cands[0][3] if cands else None
+    return by_uuid, default_kern
+
+
+def _verify_manifest_pack(kdir: Path, data: dict, expected_names: set[str], *, require_clean: bool) -> bool:
+    """Return True iff `kdir` is a complete, uncorrupted redfin pack matching `data`."""
+    if not isinstance(data, dict) or data.get("device") != "redfin":
+        return False
+    entries = data.get("kext_entries")
+    if not isinstance(entries, list) or not entries:
+        return False
+    if require_clean and any(e.get("dirty") for e in entries if isinstance(e, dict)):
+        return False
+    if {e.get("name") for e in entries if isinstance(e, dict)} != expected_names:
+        return False
+    for ent in entries:
+        if not isinstance(ent, dict):
+            return False
+        fname = ent.get("filename") or f"{ent.get('name')}.kext"
+        kf = kdir / fname
+        try:
+            if not kf.is_file():
+                return False
+            want_sha = ent.get("sha256")
+            if isinstance(want_sha, str) and len(want_sha) == 64:
+                if _sha256_file(kf) != want_sha:
+                    return False
+        except OSError:
+            return False
+    return True
+
+
+def _find_local_kernel() -> Path | None:
+    _, default_kern = _discover_local_kernels()
+    return default_kern
+
+
+def _find_matching_kernel_and_kexts() -> tuple[Path | None, Path | None]:
+    """Select a consistent `(kernel, kexts_dir)` pair isolated from concurrent sibling-agent builds."""
+    kernels_by_uuid, default_kern = _discover_local_kernels()
+    explicit_kernel = bool(os.environ.get("NAMI_TEST_KERNEL"))
+    explicit_kuuid = next(iter(kernels_by_uuid), None) if explicit_kernel else None
+
     _, expected_kexts = bdk.resolve_device_kexts("redfin", repo_root=REPO_ROOT)
     expected_names = {kd["name"] for kd in expected_kexts}
 
-    roots = [Path.home() / "ios27-redfin-data" / "builds" / "kexts", Path.home() / "redfin27-build"]
-    manifests: list[Path] = []
-    for root in roots:
-        if root.is_dir():
-            manifests.extend(root.glob("*/kexts-manifest.json"))
-    manifests.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    for env_key, require_manifest in (("NAMI_TEST_KEXTS_DIR", False), ("NAMI_KEXTS_DIR", True)):
+        kdir_env = os.environ.get(env_key, "").strip()
+        if not kdir_env:
+            continue
+        p = Path(kdir_env).expanduser()
+        if not p.is_dir():
+            if env_key == "NAMI_TEST_KEXTS_DIR":
+                return default_kern, None
+            continue
+        mf = p / "kexts-manifest.json"
+        data = None
+        if mf.is_file():
+            try:
+                data = json.loads(mf.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = None
+        if require_manifest and (data is None or not _verify_manifest_pack(p, data, expected_names, require_clean=False)):
+            continue
+        kuuid = (data.get("kernel_uuid") or "").upper() if isinstance(data, dict) else ""
+        if explicit_kuuid and kuuid and kuuid != explicit_kuuid:
+            return default_kern, p
+        return (kernels_by_uuid.get(kuuid) or default_kern), p
 
-    for mf in manifests:
+    pf = Path(os.environ.get("PF27") or (Path.home() / "ios27-redfin-data")).expanduser()
+    roots = [pf / "builds" / "kexts", Path.home() / "redfin27-build"]
+    manifests: list[tuple[float, Path]] = []
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for mf in root.glob("*/kexts-manifest.json"):
+            try:
+                manifests.append((mf.stat().st_mtime, mf))
+            except OSError:
+                continue
+    manifests.sort(key=lambda item: item[0], reverse=True)
+
+    head_sha = _repo_head_sha()
+    best: tuple[tuple[int, int, float], Path | None, Path] | None = None
+    for mt, mf in manifests:
         try:
             data = json.loads(mf.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if data.get("device") != "redfin":
-            continue
-        entries = data.get("kext_entries") or []
-        if any(e.get("dirty") for e in entries):
-            continue
-        if {e.get("name") for e in entries} != expected_names:
-            continue
-        if kuuid and data.get("kernel_uuid") != kuuid:
+        except (OSError, ValueError):
             continue
         kdir = mf.parent
-        if all((kdir / f"{name}.kext").is_file() for name in expected_names):
-            return kdir
-    return None
+        if not _verify_manifest_pack(kdir, data, expected_names, require_clean=True):
+            continue
+        kuuid = (data.get("kernel_uuid") or "").upper() if isinstance(data.get("kernel_uuid"), str) else ""
+        if explicit_kuuid and kuuid != explicit_kuuid:
+            continue
+        matched_kern = kernels_by_uuid.get(kuuid) if kuuid else None
+        if kernels_by_uuid and matched_kern is None:
+            continue
+        sha_match = 1 if (head_sha and data.get("git_sha") == head_sha) else 0
+        kern_match = 1 if matched_kern is not None else 0
+        rank = (sha_match, kern_match, mt)
+        if best is None or rank > best[0]:
+            best = (rank, matched_kern or default_kern, kdir)
+
+    if best is not None:
+        return best[1], best[2]
+    return default_kern, None
+
+
+def _find_clean_redfin_kexts_dir(kern: Path | None) -> Path | None:
+    """Return NAMI_TEST_KEXTS_DIR/NAMI_KEXTS_DIR, or the newest clean redfin kext pack matching `kern`'s UUID."""
+    _, kdir = _find_matching_kernel_and_kexts()
+    return kdir
 
 
 def _build_synthetic_kernel(path: Path, extra_syms: list[str], *, kpi_abi: int = 2) -> Path:
@@ -532,14 +677,10 @@ int main(void) {
             self.assertIn("SYS-73 C runtime accessors PASS", run_r.stdout)
 
     def test_redfin_built_kexts_zero_deprecated(self):
-        kern = _find_local_kernel()
-        kdir = _find_clean_redfin_kexts_dir(kern)
+        kern, kdir = _find_matching_kernel_and_kexts()
         td: tempfile.TemporaryDirectory[str] | None = None
         if kdir is None:
-            xnu_build = Path(
-                os.environ.get("NAMI_XNU_BUILD_DIR")
-                or (Path.home() / "redfin27-build" / "work" / "xnu-nodrivers")
-            )
+            xnu_build = _slot_dir_for_kernel(kern)
             try:
                 mk.find_toolchain()
             except FileNotFoundError:

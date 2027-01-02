@@ -430,7 +430,7 @@ def verified_images():
         src = ''
         try:
             with open(os.path.join(img_dir, 'README.txt'), encoding='utf-8', errors='replace') as fh:
-                m = re.search(r'^\s*(?:build\s+)?source\s+([0-9a-f]{7,40})\b', fh.read(), re.M)
+                m = re.search(r'^\s*(?:build\s+)?source\s+([0-9a-f]{7,40})[ \t]*$', fh.read(), re.M)
             src = m.group(1) if m else ''
         except OSError:
             pass

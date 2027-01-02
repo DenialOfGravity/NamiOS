@@ -40,6 +40,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import hashlib
+import importlib.util
 import os
 import re
 import shutil
@@ -571,7 +572,7 @@ def _parse_dwarfdump_batch_variants(
 
 def _pool_cls():
     main_file = getattr(sys.modules.get("__main__"), "__file__", None)
-    if main_file and os.path.isfile(main_file):
+    if main_file and os.path.isfile(main_file) and importlib.util.find_spec("nami_abi_hash") is not None:
         return concurrent.futures.ProcessPoolExecutor
     return concurrent.futures.ThreadPoolExecutor
 

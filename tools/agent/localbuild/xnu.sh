@@ -5,6 +5,7 @@
 # State in $WORK/xnu: xnu/ (patched source; only files whose content changed are rewritten, so make is
 # incremental like CI's cache), build/xnu.obj, fakeroot/ (headers, libfirehose_kernel, libcc_kext; made once).
 set -uo pipefail
+XNU_START=$(date +%s)
 HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/env.sh"
 R=$1 OUT=$2
@@ -24,7 +25,7 @@ DXB_REPO=https://github.com/blacktop/darwin-xnu-build DXB_SHA=663906528d1cd5ea8f
 RELEASE_URL=https://raw.githubusercontent.com/apple-oss-distributions/distribution-macOS/macos-135/release.json
 LLVM_COMMIT=58c46bae21181fb4240cf964461bea738d96d50e	# compiler-rt profile sources for libcc_kext (UniXNU's pin)
 LIBC_COMMIT=899a3b2d52d95d75e05fb286a5e64975ec3de757	# Libc headers for the same
-mkdir -p "$X" "$SDK" "$DST"
+mkdir -p "$X" "$SDK" "$DST" "$OUT"
 [ -x "$XNU_CLANG" ] || die "no $XNU_CLANG: run the agent's  build-setup xnu-tools  first"
 [ -x "$CLT/bin/ld" ] && [ -x "$CLT/libexec/migcom" ] && [ -x "$XCT/bin/iig" ] || die "toolchain incomplete: build-setup xnu-tools"
 
@@ -354,6 +355,33 @@ if [ $rc = 0 ] && [ -f "$K" ]; then
 		grep -c -x -E 'stlur[bh]?|ldapur(s?[bhw])?|cfinv|setf8|setf16|rmif|axflag|xaflag|frint(32|64)[xz]|sb|bcax|eor3|rax1|xar|sha512(h|h2|su0|su1)|sm3.*|sm4.*|bfcvtn?2?|bfdot|bfmmla|bfmlal[bt]|[su]s?mmla|usdot|sudot|ld64b|st64bv?0?')
 	if [ "$bad" != 0 ]; then say "ISA CHECK FAILED: $bad instructions newer than armv8.2+RCpc+DotProd (see COMPILER.txt)"; exit 1; fi
 	say "ISA check ok (no armv8.4+ instructions)"
+	# AGT-19: record source commit (+ dirty status for direct worktree builds) so mkimage.py and pa27 merge-check
+	# work even when xnu.sh is invoked directly rather than via build.sh (build.sh still overwrites BUILD.txt with stamp).
+	GIT_SRC=${XNU_TREE:-$R}
+	if git -C "$GIT_SRC" rev-parse --verify HEAD >/dev/null 2>&1; then
+		GIT_SHA=$(git -C "$GIT_SRC" rev-parse HEAD)
+		GIT_REF=$(git -C "$GIT_SRC" symbolic-ref --short HEAD 2>/dev/null || git -C "$GIT_SRC" rev-parse --short HEAD)
+		SRC_VAL=$GIT_SHA
+		if [ -z "${XNU_TREE:-}" ] && [ -n "$(git -C "$GIT_SRC" status --porcelain -- xnu/src 2>/dev/null)" ]; then
+			SRC_VAL="${GIT_SHA}-dirty"
+		fi
+		if [ ! -f "$OUT/SOURCE.txt" ]; then
+			{ echo "source $SRC_VAL"
+			  echo "ref $GIT_REF"
+			  echo "kernel_config $KERNEL_CONFIG"; } > "$OUT/SOURCE.txt"
+		fi
+		if [ ! -f "$OUT/BUILD.txt" ]; then
+			HOST_PRETTY=$(grep PRETTY /etc/os-release 2>/dev/null | cut -d= -f2 || true)
+			{ echo "source $SRC_VAL"
+			  echo "ref $GIT_REF"
+			  echo "target xnu"
+			  echo "built $(date -Is) on $(hostname) in $(( $(date +%s) - XNU_START )) s"
+			  echo "host ${HOST_PRETTY:-unknown} $(uname -r)"
+			  echo "kernel_config $KERNEL_CONFIG"
+			  echo "private overlay ${ovl:-none}"
+			  echo "result ok"; } > "$OUT/BUILD.txt"
+		fi
+	fi
 	# the agent's `klog PA` for this kernel: PA = VA(_sweet_log_total) - 0xfffffe0006000000 + 0x100000000
 	va=$(llvm-nm "$K" | awk '$3=="_sweet_log_total"{print $1}')
 	[ -n "$va" ] && python3 -c "import sys;print('klog PA 0x%x  (_sweet_log_total 0x%s)'%(int(sys.argv[1],16)-0xfffffe0006000000+0x100000000,sys.argv[1]))" "$va" | tee "$OUT/KLOG_PA.txt"

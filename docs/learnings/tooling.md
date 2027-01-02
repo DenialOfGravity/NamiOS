@@ -424,3 +424,7 @@ Evidence: AGT-15 host run: python3 -I tools/hooks/agent-check.py . (26/26 passed
 ### L104 · 2027-01-02 01:00 · SYS-54/antigravity · r27-sys54-ncm-1 (ACD2BDBD) · observed
 pa27 merge-check (tools/agent/track.py) classifies any changed file under xnu/src/ that is not listed in a kext's kexts-manifest.json sources array (which contains only .c/.cpp compilation units) as a base-kernel file. Adding a new kext-private header under xnu/src/bsd/dev/nami/qcom/ (such as nami_usb_ncm.h) therefore makes merge-check require a base-kernel boot from that commit even when the change only affects one kext.
 Evidence: r27-sys54-ncm-1 (ACD2BDBD): pa27 merge-check SYS-54 --ref bda054c7 flagged only xnu/src/bsd/dev/nami/qcom/nami_usb_ncm.h as differing from booted base 81acb87b while QcomUSB@2.0.2 matched.
+
+### L105 · 2027-01-02 01:10 · AGT-16/antigravity · r27-usr17-1 (BD04A1CD) · observed
+External command wrappers like timeout and setsid execute binaries via execvp(PATH) and completely bypass bash shell functions: defining pa() { .../pa "$@"; } in a script does not intercept 'timeout 25 pa sh', which still invokes ~/bin/pa (the iOS 16 tool) instead of this checkout's pa27. Always pass an explicit PA_BIN path variable (e.g. timeout 25 "$PA_BIN" sh) to external wrappers, and define pa27() rather than pa() for direct calls.
+Evidence: tools/agent/usb-wedge-repro.sh:25,44,92 (before d6ca56d5); tools/tests/test_subsystems_toml.py TestAgentShellScriptsNoBarePa

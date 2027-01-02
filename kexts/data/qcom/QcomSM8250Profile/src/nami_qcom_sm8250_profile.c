@@ -109,7 +109,7 @@ static const struct nami_a6xx_profile sm8250_a650_profile = {
 	.chip_id                      = 0x06050002u,
 	.chip_id_mask                 = 0xffffff00u,
 	.name                         = "Adreno 650",
-	.silicon_verified             = false,
+	.silicon_verified             = true,
 	.gmu_fw                       = "a650_gmu.bin",
 	.sqe_fw                       = "a650_sqe.fw",
 	.zap_mdt                      = "a650_zap.mdt",
@@ -130,10 +130,10 @@ static const struct nami_a6xx_profile sm8250_a650_profile = {
 	.hang_detect_cycles           = 0x3ffffu,
 	.pc_dbg_eco_cntl              = 0x00010000u | (1u << 9),
 	.rb_ccu_cntl                  = 0x18000000u, /* 3 CCUs * 64 KiB depth -> color @ 0x30000 (kChipA650) */
-	.rb_nc_mode_cntl              = (1u << 4) | (3u << 1) | 1u, /* UBWC 3.0, HBB=16 (13+3), macrotile=1 */
-	.tpl1_nc_mode_cntl            = (3u << 1) | 1u,
-	.sp_nc_mode_cntl              = (2u << 4) | (3u << 1) | 1u,
-	.uche_mode_cntl               = (3u << 21), /* HBB = 13 + 3 = 16 */
+	.rb_nc_mode_cntl              = (1u << 4) | (2u << 1),      /* HBB=15 (13+2), macrotile=0 (matches NamiMetal) */
+	.tpl1_nc_mode_cntl            = (2u << 1),
+	.sp_nc_mode_cntl              = (2u << 4) | (2u << 1),
+	.uche_mode_cntl               = (2u << 21), /* HBB = 13 + 2 = 15 */
 	.rbbm_clock_cntl_on           = 0x8aa8aa82u,
 	.gmu_cgc_mode                 = 0x00020200u,
 	.gmu_cgc_delay                = 0x00010111u,
@@ -194,7 +194,7 @@ static const struct nami_a6xx_profile sm8250_a650_profile = {
 static const struct nami_qcom_pmic_profile sm8250_pmic_profile = {
 	.name              = "PM8150+PM8150B+PM8150L",
 	.soc               = "sm8250",
-	.silicon_verified  = false,
+	.silicon_verified  = true,
 	.spmi_ee           = 0u,
 	.arb_gen           = 5u,
 	.reserved0         = 0u,
@@ -252,7 +252,7 @@ static const struct nami_qcom_pmic_profile sm8250_pmic_profile = {
 static const struct nami_mdss_profile sm8250_mdss_profile = {
 	.name                 = "SM8250 DPU 6.0",
 	.soc                  = "sm8250",
-	.silicon_verified     = false,
+	.silicon_verified     = true,
 	.dpu_major            = 6u,
 	.dpu_minor            = 0u,
 	.scaler_kind          = NAMI_MDSS_SCALER_QSEED3LITE,
@@ -262,7 +262,7 @@ static const struct nami_mdss_profile sm8250_mdss_profile = {
 	.ubwc_swizzle         = 6u,
 	.ubwc_macrotile       = 1u,
 	.ubwc_has_ctrl2       = true,
-	.ubwc_static_force    = false,
+	.ubwc_static_force    = true,
 	.reserved0            = 0u,
 	.mdss_ubwc_static     = 0x143eu, /* swz=6 | static=1 | (16-13)<<4 | enc3.0(1<<10) | macrotile(1<<12) */
 	.ubwc_ctrl2           = 1u,

@@ -863,6 +863,9 @@ sweet_virq_snapshot(uint64_t *last_out, uint32_t *fc_out)
 	return false;
 }
 
+static bool sweet_virq_half_te;
+static uint32_t sweet_virq_div;
+
 static void
 sweet_virq_handler(__unused void *arg)
 {
@@ -906,8 +909,10 @@ sweet_virq_handler(__unused void *arg)
 	__atomic_store_n(&sweet_virq_seq, seq + 2u, __ATOMIC_RELEASE);
 	sweet_virq_n++;
 	if (sweet_vsync_irq == 1) {
-		sweet_virq_posted++;
-		thread_wakeup((event_t)&sweet_virq_posted);
+		if (!sweet_virq_half_te || ((++sweet_virq_div & 1u) == 0)) {
+			sweet_virq_posted++;
+			thread_wakeup((event_t)&sweet_virq_posted);
+		}
 	}
 }
 
@@ -919,8 +924,17 @@ sweet_virq_thresh_for(uint64_t per_abs)
 	uint64_t per = 0;
 	uint64_t tper = (mdss_shell_bound && mdss_shell_cb.vsync_period_abs != NULL) ?
 	    mdss_shell_cb.vsync_period_abs(mdss_shell_ctx) : 0;
-	if (per_abs == 0 || (tper != 0 && (per_abs > tper + tper / 50 || per_abs + tper / 50 < tper))) {
+	if (per_abs == 0) {
 		per_abs = tper;
+	} else if (tper != 0 && (per_abs > tper + tper / 50 || per_abs + tper / 50 < tper)) {
+		/* Allow 2:1 TE panel (e.g. 120 Hz TE 8.33 ms on 60 Hz UI 16.67 ms) so RD_PTR_IRQ never exceeds panel TE */
+		uint64_t half_tper = tper / 2;
+		if (per_abs <= half_tper + half_tper / 20 && per_abs + half_tper / 20 >= half_tper) {
+			sweet_virq_half_te = true;
+		} else {
+			sweet_virq_half_te = false;
+			per_abs = tper;
+		}
 	}
 	absolutetime_to_nanoseconds(per_abs, &per);
 	if (vc == 0 || per < 4000000 || per > 40000000) {

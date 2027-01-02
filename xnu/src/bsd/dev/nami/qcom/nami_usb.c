@@ -121,6 +121,17 @@ static const struct usb_cbcr_desc sm7150_usb_cbcr[] = {
 	{ "clkref",      0x8c010 },
 };
 
+static const struct usb_cbcr_desc sm8250_usb_cbcr[] = {
+	/* SM8250 (kona, gcc-sm8250.c halt_reg); index 0 master and 3 cfg-noc-axi gate DWC3 reads. */
+	{ "master",      0x0f010 },
+	{ "sleep",       0x0f018 },
+	{ "mock-utmi",   0x0f01c },
+	{ "cfg-noc-axi", 0x0f07c },
+	{ "aggre-axi",   0x0f080 },
+	{ "phy-aux",     0x0f054 },
+	{ "phy-com-aux", 0x0f058 },
+};
+
 static const struct usb_cbcr_desc sm8150_usb_cbcr[] = {
 	/* SM8150 (msmnile, Linux v6.14 gcc-sm8150.c); index 0 master and 3 cfg-noc-axi gate DWC3 reads. */
 	{ "master",      0x0f010 },
@@ -214,6 +225,31 @@ static const struct usb_soc_glue usb_soc_glues[] = {
 		.spmi_cc_sid       = 0u,          /* PM6150 SMB5 TYPEC_MISC_STATUS */
 		.spmi_cc_reg       = 0x150bu,
 		.qmp_init_tbl      = NULL,        /* HS cold-boot supported; SS QMP unverified on SM7150 */
+		.qmp_init_n        = 0u,
+	},
+	{
+		.soc               = "sm8250",
+		.gcc_size          = 0x00090000u,
+		.gdscr_off         = 0x0f004u,
+		.usb30_bcr_off     = 0x0f000u,
+		.master_rcgr_off   = 0x0f020u,
+		.master_rcgr_cfg   = 0x00000105u, /* GPLL0_OUT_MAIN 600MHz / 3 = 200MHz */
+		.utmi_rcgr_off     = 0x0f038u,
+		.utmi_rcgr_cfg     = 0x00000001u, /* BI_TCXO 19.2MHz / 1 */
+		.phy_aux_rcgr_off  = 0x0f064u,
+		.phy_aux_rcgr_cfg  = 0x00000001u, /* BI_TCXO 19.2MHz / 1 */
+		.phy_pipe_cbcr_off = 0x0f05cu,    /* BRANCH_HALT_SKIP (from QMP SS PHY) */
+		.hsphy_bcr_off     = 0x12000u,    /* GCC_QUSB2PHY_PRIM_BCR */
+		.ssphy_bcr_off     = 0x50000u,    /* GCC_USB3_PHY_PRIM_BCR */
+		.dpphy_bcr_off     = 0x50008u,    /* GCC_USB3_DP_PHY_PRIM_BCR */
+		.cbcrs             = sm8250_usb_cbcr,
+		.ncbcrs            = (unsigned)(sizeof(sm8250_usb_cbcr) / sizeof(sm8250_usb_cbcr[0])),
+		.master_idx        = 0u,
+		.cfgnoc_idx        = 3u,
+		.aggre_idx         = 4u,
+		.spmi_cc_sid       = 0u,
+		.spmi_cc_reg       = 0u,
+		.qmp_init_tbl      = NULL,        /* USB 2.0 HS-only (480 Mbps) */
 		.qmp_init_n        = 0u,
 	},
 	{

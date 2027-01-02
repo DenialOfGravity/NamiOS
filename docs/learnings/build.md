@@ -164,3 +164,7 @@ Evidence: t3/sys-78-rebase-exynos-tensor-g2-kexts commit 3bc66a32: updating DEFA
 ### L40 · 2027-01-02 00:46 · SYS-77/antigravity · r27-sys78-p5-1 (ACD2BDBD) · observed
 Non-SDK portable kext builds in tools/mk-nami-kext.py stage only public headers into a temporary pexpert_inc directory, so out-of-tree portable kexts declaring depends=["QcomSoC"] require QcomSoC's public platform headers (nami_qcom_soc.h, nami_qcom_scm.h, nami_spmi.h, nami_tlmm.h, nami_geni.h) to be staged alongside *_profile.h (matching --export-sdk) and must import at least one QcomSoC symbol to pass tools/nami_links.py unused-dependency and platform-abi checks.
 Evidence: tools/mk-nami-kext.py:751-760, tools/nami_links.py:130-238; QcomAdrenoA7xx@2.0.0 strict prelink & layer-audit pass in commit d397ed7d
+
+### L41 · 2027-01-02 01:59 · SYS-82/antigravity · r27-usr17-2 (450B4A52) · observed
+tools/agent/localbuild/xnu.sh selects its build slot via XNU_SLOT_DIR (ignoring XNU_BUILD_SLOT) and prints 'ISA check ok' only to stdout without writing build.log; tools/agent/mkimage.py refuses any KERNEL_DIR whose build.log lacks 'ISA check ok', so direct xnu.sh runs outside pa27 build must tee output to $OUT/build.log.
+Evidence: tools/agent/localbuild/xnu.sh:12,356; tools/agent/mkimage.py:761 (SYS-82)

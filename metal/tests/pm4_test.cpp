@@ -92,3 +92,100 @@ TEST(memcpy_layout_is_mesas) {
     CHECK_EQ(w[4], 0x55667788u);     // DST_LO
     CHECK_EQ(w[5], 0x11223344u);     // DST_HI
 }
+
+TEST(a7xx_pm4_packets_match_type7_parity_and_payload) {
+    // Verified opcodes from Mesa 25.0.7 adreno_pm4.xml.h
+    CHECK_EQ(uint32_t(kThreadControl), 0x17u);
+    CHECK_EQ(uint32_t(kEventWrite7), 0x46u);
+    CHECK_EQ(uint32_t(kSetAmble), 0x55u);
+    CHECK_EQ(uint32_t(kSetMode), 0x63u);
+    CHECK_EQ(uint32_t(kSetMarker), 0x65u);
+
+    // CP_SET_MARKER (0x65, 1 word)
+    {
+        Stream s;
+        s.setMarker(0x8u);   // RM6_COMPUTE
+        const auto& w = s.words();
+        CHECK_EQ(w.size(), size_t(2));
+        CHECK_EQ(w[0], mesaPkt7(0x65, 1));
+        CHECK_EQ(w[0], 0x70e50001u);
+        CHECK_EQ(w[1], 0x8u);
+        Header h = decode(w[0]);
+        CHECK(h.kind == Header::kCommand && h.opcode == kSetMarker && h.count == 1u);
+    }
+
+    // CP_SET_MODE (0x63, 1 word)
+    {
+        Stream s;
+        s.setMode(0u);
+        s.setMode(1u);
+        const auto& w = s.words();
+        CHECK_EQ(w.size(), size_t(4));
+        CHECK_EQ(w[0], mesaPkt7(0x63, 1));
+        CHECK_EQ(w[0], 0x70e30001u);
+        CHECK_EQ(w[1], 0u);
+        CHECK_EQ(w[2], mesaPkt7(0x63, 1));
+        CHECK_EQ(w[3], 1u);
+    }
+
+    // CP_SET_AMBLE (0x55, 3 words: addr lo, addr hi, dwords | (type << 20))
+    {
+        Stream s;
+        s.setAmble(0x1122334455667780ull, 0x123u, 1u);
+        const auto& w = s.words();
+        CHECK_EQ(w.size(), size_t(4));
+        CHECK_EQ(w[0], mesaPkt7(0x55, 3));
+        CHECK_EQ(w[0], 0x70d58003u);
+        CHECK_EQ(w[1], 0x55667780u);
+        CHECK_EQ(w[2], 0x11223344u);
+        CHECK_EQ(w[3], 0x00100123u);
+        Header h = decode(w[0]);
+        CHECK(h.kind == Header::kCommand && h.opcode == kSetAmble && h.count == 3u);
+    }
+
+    // CP_THREAD_CONTROL (0x17, 1 word)
+    // 0x17 = 001 0111 (4 ones -> parity bit 23 = 1); count 1 -> parity bit 15 = 0 => 0x70970001
+    {
+        Stream s;
+        s.threadControl(0x08000001u);   // CP_SET_THREAD_BR | CONCURRENT_BIN_DISABLE
+        s.threadControl(0x80000003u);   // CP_SET_THREAD_BOTH | SYNC_THREADS
+        const auto& w = s.words();
+        CHECK_EQ(w.size(), size_t(4));
+        CHECK_EQ(w[0], mesaPkt7(0x17, 1));
+        CHECK_EQ(w[0], 0x70970001u);
+        CHECK_EQ(w[1], 0x08000001u);
+        CHECK_EQ(w[2], 0x70970001u);
+        CHECK_EQ(w[3], 0x80000003u);
+        Header h = decode(w[0]);
+        CHECK(h.kind == Header::kCommand && h.opcode == kThreadControl && h.count == 1u);
+    }
+
+    // CP_EVENT_WRITE7 (0x46: 1-word, 4-word 32-bit write, and 5-word 64-bit write)
+    {
+        Stream s;
+        s.eventWrite7(51u);   // CACHE_INVALIDATE7 (no memory write)
+        s.eventWrite7(0x08000016u, 0x0000001020304050ull, 0xdeadbeefu);   // RB_DONE_TS + WRITE_ENABLED | EV_WRITE_USER_32B
+        s.eventWrite7(0x08100016u, 0x0000001020304060ull, 0x11223344u, 0x55667788u);   // EV_WRITE_USER_64B
+        const auto& w = s.words();
+        CHECK_EQ(w.size(), size_t(2 + 5 + 6));
+        // 1-word form
+        CHECK_EQ(w[0], mesaPkt7(0x46, 1));
+        CHECK_EQ(w[0], 0x70460001u);
+        CHECK_EQ(w[1], 51u);
+        // 4-word form
+        CHECK_EQ(w[2], mesaPkt7(0x46, 4));
+        CHECK_EQ(w[2], 0x70460004u);
+        CHECK_EQ(w[3], 0x08000016u);
+        CHECK_EQ(w[4], 0x20304050u);
+        CHECK_EQ(w[5], 0x00000010u);
+        CHECK_EQ(w[6], 0xdeadbeefu);
+        // 5-word form (5 = 101 -> 2 ones -> parity bit 15 = 1 => 0x70468005)
+        CHECK_EQ(w[7], mesaPkt7(0x46, 5));
+        CHECK_EQ(w[7], 0x70468005u);
+        CHECK_EQ(w[8], 0x08100016u);
+        CHECK_EQ(w[9], 0x20304060u);
+        CHECK_EQ(w[10], 0x00000010u);
+        CHECK_EQ(w[11], 0x11223344u);
+        CHECK_EQ(w[12], 0x55667788u);
+    }
+}

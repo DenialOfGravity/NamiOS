@@ -1963,3 +1963,311 @@ TEST(gpu55_g33_argbuf_write_hazard_tracking) {
         CHECK(sawFlushBeforeExec);
     }
 }
+
+// --- (SYS-77 Stage 3C) Adreno 7xx (A730 / A740 / A750) compute PM4 stream & zero-regression A620 checks -----------------
+namespace {
+struct ChipGuard {
+    const a6xx::ChipInfo& prev;
+    ChipGuard() : prev(a6xx::chip()) {}
+    ~ChipGuard() { a6xx::selectChip(prev); }
+};
+
+struct ChipRig {
+    explicit ChipRig(const a6xx::ChipInfo& chip) {
+        auto f = std::make_unique<FakeGpu>(chip);
+        fake = f.get();
+        gpu = std::make_unique<Gpu>(HMETAL_TRANSPORT_OF(f));
+        std::string why;
+        queue = CommandQueue::make(*gpu, &why);
+    }
+    ChipGuard guard;
+    FakeGpu* fake;
+    std::unique_ptr<Gpu> gpu;
+    std::shared_ptr<CommandQueue> queue;
+};
+
+struct StreamAudit {
+    uint32_t threadControl = 0;
+    uint32_t threadControlWord = 0;
+    uint32_t setMarkerCompute = 0;
+    uint32_t eventWrite7Inv = 0;
+    uint32_t eventWrite7Flush = 0;
+    uint32_t eventWrite7RbDone = 0;
+    uint32_t eventWrite6Inv = 0;
+    uint32_t eventWrite6FlushTs = 0;
+    uint32_t execCs = 0;
+    uint32_t execCsIndirect = 0;
+    uint32_t legacyHlsqWrites = 0;   // any Type-4 write in 0xb800..0xbfff
+    uint32_t a7OnlyRegWrites = 0;
+    bool sawA7Invalidate = false;
+    bool sawA7CsCntl = false;
+    bool sawA7FsCntl0 = false;
+    bool sawA7SpCsCntl1 = false;
+    bool sawA7UnknownA9be = false;
+    bool sawA7VgprConfig = false;
+    bool sawA7Ndrange0 = false;
+    bool sawA7Ndrange6 = false;
+    bool sawA7CsCntl1 = false;
+    bool sawA7KernelGroupX = false;
+    bool sawA7LastLocalSize = false;
+    bool sawA7CsBindless0 = false;
+    bool sawA6CsCntl = false;
+    bool sawA6Ndrange0 = false;
+    uint32_t lastA7SpCsCntl1Val = 0;
+    uint32_t lastA7CsCntlVal = 0;
+    uint32_t lastA7LastLocalSizeVal = 0;
+};
+
+StreamAudit auditStream(const std::vector<uint32_t>& w) {
+    using namespace a6xx;
+    StreamAudit a{};
+    for (size_t i = 0; i < w.size();) {
+        const pm4::Header h = pm4::decode(w[i]);
+        CHECK(h.kind != pm4::Header::kBad);
+        if (h.kind == pm4::Header::kBad) break;
+        if (h.kind == pm4::Header::kRegisters) {
+            for (uint32_t k = 0; k < h.count; k++) {
+                const uint32_t reg = h.reg + k;
+                const uint32_t val = w[i + 1 + k];
+                if (reg >= 0xb800u && reg <= 0xbfffu) a.legacyHlsqWrites++;
+                if (reg == REG_A7XX_HLSQ_INVALIDATE_CMD) { a.sawA7Invalidate = true; a.a7OnlyRegWrites++; }
+                if (reg == REG_A7XX_HLSQ_CS_CNTL) { a.sawA7CsCntl = true; a.lastA7CsCntlVal = val; a.a7OnlyRegWrites++; }
+                if (reg == REG_A7XX_HLSQ_FS_CNTL_0) { a.sawA7FsCntl0 = true; a.a7OnlyRegWrites++; }
+                if (reg == REG_A7XX_SP_CS_CNTL_1) { a.sawA7SpCsCntl1 = true; a.lastA7SpCsCntl1Val = val; }
+                if (reg == REG_A7XX_SP_CS_UNKNOWN_A9BE) { a.sawA7UnknownA9be = true; a.a7OnlyRegWrites++; }
+                if (reg == REG_A7XX_SP_CS_VGPR_CONFIG) { a.sawA7VgprConfig = true; a.a7OnlyRegWrites++; }
+                if (reg == REG_A7XX_HLSQ_CS_NDRANGE_0) { a.sawA7Ndrange0 = true; a.a7OnlyRegWrites++; }
+                if (reg == REG_A7XX_HLSQ_CS_NDRANGE_6) { a.sawA7Ndrange6 = true; a.a7OnlyRegWrites++; }
+                if (reg == REG_A7XX_HLSQ_CS_CNTL_1) { a.sawA7CsCntl1 = true; a.a7OnlyRegWrites++; }
+                if (reg == REG_A7XX_HLSQ_CS_KERNEL_GROUP_X) { a.sawA7KernelGroupX = true; a.a7OnlyRegWrites++; }
+                if (reg == REG_A7XX_HLSQ_CS_LAST_LOCAL_SIZE) { a.sawA7LastLocalSize = true; a.lastA7LastLocalSizeVal = val; a.a7OnlyRegWrites++; }
+                if (reg == REG_A7XX_SP_CS_BINDLESS_BASE) { a.sawA7CsBindless0 = true; }
+                if (reg == REG_A6XX_HLSQ_CS_CNTL) { a.sawA6CsCntl = true; }
+                if (reg == REG_A6XX_HLSQ_CS_NDRANGE_0) { a.sawA6Ndrange0 = true; }
+            }
+        } else if (h.kind == pm4::Header::kCommand) {
+            if (h.opcode == CP_THREAD_CONTROL && h.count >= 1) {
+                a.threadControl++;
+                a.threadControlWord = w[i + 1];
+            } else if (h.opcode == CP_SET_MARKER && h.count >= 1 && (w[i + 1] & 0xfu) == RM6_COMPUTE) {
+                a.setMarkerCompute++;
+            } else if (h.opcode == CP_EVENT_WRITE7 && h.count >= 1) {
+                const uint32_t w0 = w[i + 1];
+                const uint32_t ev = w0 & CP_EVENT_WRITE7_0_EVENT__MASK;
+                if (ev == CACHE_INVALIDATE7) a.eventWrite7Inv++;
+                if (ev == CACHE_FLUSH7) a.eventWrite7Flush++;
+                if (ev == RB_DONE_TS && (w0 & CP_EVENT_WRITE7_0_WRITE_ENABLED) != 0) a.eventWrite7RbDone++;
+                if (ev == CACHE_INVALIDATE && (w0 & CP_EVENT_WRITE7_0_WRITE_ENABLED) == 0) a.eventWrite6Inv++;
+                if (ev == CACHE_FLUSH_TS) a.eventWrite6FlushTs++;
+            } else if (h.opcode == CP_EXEC_CS) {
+                a.execCs++;
+            } else if (h.opcode == CP_EXEC_CS_INDIRECT) {
+                a.execCsIndirect++;
+            }
+        }
+        i += 1 + h.count;
+    }
+    return a;
+}
+}  // namespace
+
+TEST(a7xx_compute_dispatch_a730_a740_a750_emits_sp_cs_and_zero_legacy_hlsq) {
+    using namespace a6xx;
+    const ChipInfo* const chips[] = {&kChipA730, &kChipA740, &kChipA750};
+    for (const ChipInfo* chipPtr : chips) {
+        ChipRig r(*chipPtr);
+        CHECK(isA7xx(a6xx::chip()));
+        CHECK_EQ(a6xx::chip().chipId, chipPtr->chipId);
+
+        std::string why;
+        auto out = newBuffer(*r.gpu, 4096, &why);
+        auto cbuf = newBuffer(*r.gpu, 64, &why);
+        auto args = newBuffer(*r.gpu, 64, &why);
+        CHECK(out != nullptr && cbuf != nullptr && args != nullptr);
+
+        // 1. Batched fill_id dispatches through CommandBuffer (verifies prelude, SP_CS_*, batching, and closeCompute tail)
+        {
+            auto cb = r.queue->commandBuffer();
+            const uint32_t c1[4] = {0x1234, 0, 0, 0}, c2[4] = {0x5678, 0, 0, 0};
+            CHECK(cb->dispatch(kernels::fill_id, kGroups16, nullptr, {Binding{out.get(), 0}}, c1));
+            CHECK(cb->dispatch(kernels::fill_id, kGroups16, nullptr, {Binding{out.get(), 0}}, c2));
+            CHECK(cb->error().empty());
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(r.fake->stats().faults, 0u);
+            CHECK_EQ(r.fake->stats().dispatches, 2u);
+
+            const StreamAudit a = auditStream(cb->streamForTesting());
+            CHECK_EQ(a.legacyHlsqWrites, 0u);
+            CHECK(a.threadControl >= 1u);
+            CHECK_EQ(a.threadControlWord, a7xxThreadControl0(CP_SET_THREAD_BR, false, true));
+            CHECK_EQ(a.setMarkerCompute, 1u);   // batched dispatches share one CP_SET_MARKER(RM6_COMPUTE)
+            CHECK_EQ(a.execCs, 2u);
+            CHECK(a.sawA7Invalidate);
+            CHECK(a.sawA7CsCntl);
+            CHECK(a.sawA7FsCntl0);
+            CHECK(a.sawA7SpCsCntl1);
+            CHECK(a.sawA7UnknownA9be);
+            CHECK(a.sawA7VgprConfig);
+            CHECK(a.sawA7Ndrange0);
+            CHECK(a.sawA7Ndrange6);
+            CHECK(a.sawA7CsCntl1);
+            CHECK(a.sawA7KernelGroupX);
+            CHECK(a.sawA7LastLocalSize);
+            CHECK_EQ(a.lastA7LastLocalSizeVal, a7xxLastLocalSize(64, 1, 1));
+            // Verify THREADSIZE encoded in A7XX_SP_CS_CNTL_1 bit 8 (not bit 9)
+            const uint32_t expectTs = kernels::fill_id.doubleThreadsize ? A7XX_SP_CS_CNTL_1_THREADSIZE(THREAD128) : 0u;
+            CHECK_EQ(a.lastA7SpCsCntl1Val & A7XX_SP_CS_CNTL_1_THREADSIZE__MASK, expectTs);
+            CHECK_EQ(a.lastA7SpCsCntl1Val & A7XX_SP_CS_CNTL_1_THREADSIZE_SCALAR, 0u);
+            CHECK(a.eventWrite7Inv >= 1u);
+            CHECK(a.eventWrite7RbDone >= 1u);
+            CHECK(a.eventWrite7Flush >= 1u);
+            CHECK_EQ(a.eventWrite6Inv, 0u);
+            CHECK_EQ(a.eventWrite6FlushTs, 0u);
+        }
+
+        // 2. Indirect dispatch (CP_EXEC_CS_INDIRECT) on A7xx with fill_id_air
+        {
+            auto* aw = static_cast<uint32_t*>(args->contents());
+            aw[0] = 4; aw[1] = 2; aw[2] = 1;
+            const uint32_t local[3] = {8, 8, 1};
+            Bindings b{{Binding{out.get(), 0}, Binding{cbuf.get(), 0}}, {}, {}, {}};
+            auto cb = r.queue->commandBuffer();
+            CHECK(cb->dispatchIndirect(kernels::fill_id_air, *args, 0, local, b));
+            CHECK(cb->error().empty());
+            cb->commit();
+            cb->waitUntilCompleted();
+            CHECK(cb->status() == CommandBuffer::kCompleted);
+            CHECK_EQ(r.fake->stats().faults, 0u);
+            CHECK_EQ(r.fake->stats().lastDispatch.groups[0], 4u);
+            CHECK_EQ(r.fake->stats().lastDispatch.groups[1], 2u);
+            CHECK_EQ(r.fake->stats().lastDispatch.groups[2], 1u);
+
+            const StreamAudit a = auditStream(cb->streamForTesting());
+            CHECK_EQ(a.legacyHlsqWrites, 0u);
+            CHECK_EQ(a.execCsIndirect, 1u);
+            CHECK_EQ(a.setMarkerCompute, 1u);
+            CHECK(a.sawA7LastLocalSize);
+            CHECK_EQ(a.lastA7LastLocalSizeVal, a7xxLastLocalSize(8, 8, 1));
+        }
+    }
+}
+
+TEST(a7xx_compute_bindless_constlen512_and_fault_checks) {
+    using namespace a6xx;
+    // 1. A730 allows constlen up to 512 vec4 (max_const_compute = 512); A620 still refuses > 256.
+    {
+        Kernel bigConst = kernels::end_only;
+        bigConst.constlen = 300;
+        {
+            ChipRig r(kChipA730);
+            std::string why;
+            auto prog = newBuffer(*r.gpu, 4ull * bigConst.numWords, &why);
+            auto tbl = newBuffer(*r.gpu, compute::kTableBytes, &why);
+            CHECK(prog != nullptr && tbl != nullptr);
+            memcpy(prog->contents(), bigConst.words, 4ull * bigConst.numWords);
+            pm4::Stream s;
+            const uint32_t loc[3] = {1, 1, 1};
+            CHECK(compute::encode(s, bigConst, kGroups16, loc, Bindings{}, nullptr, prog->gpuAddress(), tbl->gpuAddress(),
+                                  static_cast<uint8_t*>(tbl->contents()), &why));
+            const StreamAudit a = auditStream(s.words());
+            CHECK_EQ(a.legacyHlsqWrites, 0u);
+            CHECK(a.sawA7CsCntl);
+            CHECK_EQ(a.lastA7CsCntlVal, a7xxHlsqCsCntl(300));
+        }
+        {
+            Rig r6;   // default A620
+            Encoded e(r6, bigConst, kGroups16, nullptr, Bindings{});
+            CHECK(!e.ok);
+            CHECK(e.error.find("256") != std::string::npos);
+        }
+    }
+
+    // 2. A740 bindless CS set writes REG_A7XX_SP_CS_BINDLESS_BASE (0xa9e8) + REG_A7XX_HLSQ_INVALIDATE_CMD (0xab1f),
+    //    with zero legacy HLSQ mirror writes (0xb9c0 / 0xb800..0xbfff).
+    {
+        ChipRig r(kChipA740);
+        std::string why;
+        auto prog = newBuffer(*r.gpu, 4ull * kernels::end_only.numWords, &why);
+        auto tbl = newBuffer(*r.gpu, compute::kTableBytes, &why);
+        auto bl = newBuffer(*r.gpu, 4096, &why);
+        CHECK(prog != nullptr && tbl != nullptr && bl != nullptr);
+        memcpy(prog->contents(), kernels::end_only.words, 4ull * kernels::end_only.numWords);
+        Bindings b{};
+        b.bindlessSets[0] = Bindings::BindlessSet{bl->gpuAddress(), 4};
+        pm4::Stream s;
+        const uint32_t loc[3] = {1, 1, 1};
+        CHECK(compute::encode(s, kernels::end_only, kGroups16, loc, b, nullptr, prog->gpuAddress(), tbl->gpuAddress(),
+                              static_cast<uint8_t*>(tbl->contents()), &why));
+        const StreamAudit a = auditStream(s.words());
+        CHECK_EQ(a.legacyHlsqWrites, 0u);
+        CHECK(a.sawA7CsBindless0);
+        CHECK(a.sawA7Invalidate);
+    }
+
+    // 3. Negative checks on A730 FakeGpu: legacy 0xb990 write faults; tailTimestampBit (EV_WRITE_ALWAYSON) fails wait.
+    {
+        ChipRig r(kChipA730);
+        int e = 0;
+        auto bo = r.gpu->newBo(65536, 0, &e);
+        CHECK(bo != nullptr);
+        pm4::Stream s;
+        const uint32_t v = 0xffu;
+        s.registers(REG_A6XX_HLSQ_CS_NDRANGE_0, &v, 1);
+        memcpy(bo->cpu(), s.words().data(), 4 * s.words().size());
+        uint32_t fence = 0;
+        CHECK_EQ(r.gpu->submit(0, *bo, 0, uint32_t(s.words().size()), {}, &fence), 0);
+        CHECK_EQ(r.gpu->wait(0, fence, 1000000000), ETIMEDOUT);
+        CHECK(r.fake->stats().lastFault.find("legacy A6xx HLSQ register") != std::string::npos);
+
+        ChipRig r2(kChipA730);
+        compute::Options opt;
+        opt.tailTimestampBit = true;
+        auto cb = r2.queue->commandBuffer();
+        CHECK(cb->dispatch(kernels::end_only, kGroups16, nullptr, std::vector<Binding>{}, nullptr, opt));
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kError);
+        CHECK(r2.fake->stats().lastFault.find("would wait forever") != std::string::npos);
+    }
+
+    // 4. Negative check on A620 FakeGpu: CP_THREAD_CONTROL (0x17) must be rejected on A6xx.
+    {
+        Rig r6;
+        Raw raw(r6);
+        pm4::Stream s;
+        s.threadControl(a7xxThreadControl0(CP_SET_THREAD_BR, false, true));
+        CHECK_EQ(raw.submit(s.words()), ETIMEDOUT);
+        CHECK(r6.fake->stats().lastFault.find("CP_THREAD_CONTROL (0x17) emitted on non-A7xx") != std::string::npos);
+    }
+}
+
+TEST(a620_compute_stream_zero_regression_no_a7xx_packets) {
+    using namespace a6xx;
+    Rig r;
+    CHECK(!isA7xx(a6xx::chip()));
+    CHECK_EQ(a6xx::chip().chipGen, 6u);
+    auto out = buffer(r, 4096, 0);
+    auto cb = r.queue->commandBuffer();
+    const uint32_t c[4] = {0x1234, 0, 0, 0};
+    CHECK(cb->dispatch(kernels::fill_id, kGroups16, nullptr, {Binding{out.get(), 0}}, c));
+    cb->commit();
+    cb->waitUntilCompleted();
+    CHECK(cb->status() == CommandBuffer::kCompleted);
+    CHECK_EQ(r.fake->stats().faults, 0u);
+
+    const StreamAudit a = auditStream(cb->streamForTesting());
+    CHECK_EQ(a.threadControl, 0u);
+    CHECK_EQ(a.a7OnlyRegWrites, 0u);
+    CHECK_EQ(a.eventWrite7Inv, 0u);
+    CHECK_EQ(a.eventWrite7Flush, 0u);
+    CHECK_EQ(a.eventWrite7RbDone, 0u);
+    CHECK(a.sawA6CsCntl);
+    CHECK(a.sawA6Ndrange0);
+    CHECK(a.legacyHlsqWrites > 0u);
+    CHECK(a.eventWrite6Inv >= 1u);
+    CHECK(a.eventWrite6FlushTs >= 1u);
+    CHECK_EQ(a.execCs, 1u);
+    CHECK_EQ(a.setMarkerCompute, 1u);
+}

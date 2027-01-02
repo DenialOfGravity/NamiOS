@@ -23,9 +23,14 @@ enum Opcode : uint8_t {
     kNop = 0x10,              // CP_NOP: the words that follow are skipped (markers, padding)
     kWaitMemWrites = 0x12,    // CP_WAIT_MEM_WRITES: the memory writes before it have landed
     kWaitForMe = 0x13,        // CP_WAIT_FOR_ME: the micro engine has caught up with the prefetch parser
+    kThreadControl = 0x17,    // CP_THREAD_CONTROL (A7xx): select BR/BV pipe and thread sync
     kWaitForIdle = 0x26,      // CP_WAIT_FOR_IDLE: everything before it is done
     kMemWrite = 0x3d,         // CP_MEM_WRITE: address (2 words), then the words to write there
     kIndirectBuffer = 0x3f,   // CP_INDIRECT_BUFFER: address (2 words), size in words
+    kEventWrite7 = 0x46,      // CP_EVENT_WRITE7 (A7xx, adreno_pm4.xml:311): event & optional memory write (same 0x46 opcode as A6xx CP_EVENT_WRITE)
+    kSetAmble = 0x55,         // CP_SET_AMBLE: preamble/postamble/bin-preamble IB (3 words)
+    kSetMode = 0x63,          // CP_SET_MODE: command processor draw-state mode (1 word)
+    kSetMarker = 0x65,        // CP_SET_MARKER: render/compute mode marker (1 word)
     kMemToMem = 0x73,         // CP_MEM_TO_MEM
     kMemcpy = 0x75,           // CP_MEMCPY (A6xx and later): words, source (2 words), destination (2 words)
 };
@@ -92,6 +97,14 @@ public:
     void memWrite(uint64_t address, const uint32_t* values, uint32_t count);
     void memcpy(uint64_t destination, uint64_t source, uint32_t words);
     void indirect(uint64_t address, uint32_t words);
+    // A7xx (and shared A6xx/A7xx) CP control packet emitters (zero effect on existing A6xx packet bytes)
+    void setMarker(uint32_t markerWord);
+    void setMode(uint32_t mode);
+    void setAmble(uint64_t address, uint32_t dwords, uint32_t ambleType);
+    void threadControl(uint32_t threadWord);
+    void eventWrite7(uint32_t eventWord);
+    void eventWrite7(uint32_t eventWord, uint64_t address, uint32_t payload0);
+    void eventWrite7(uint32_t eventWord, uint64_t address, uint32_t payload0, uint32_t payload1);
     // any type-7 packet: OPCODE with WORDS after its header (the compute dispatch's packets, compute.cpp)
     void packet(uint32_t opcode, const uint32_t* words, uint32_t count);
 

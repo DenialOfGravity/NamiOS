@@ -70,6 +70,7 @@ backlight_node = true
 
 [storage]
 ab_backend = "qcom_gpt"
+shim_ufs_write_partition = "" # experimental/ramdisk bring-up; set "userdata" once NamiOS owns userdata
 
 [boot]
 fish = "sunfish"

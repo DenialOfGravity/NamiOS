@@ -482,7 +482,7 @@ _NAMI_BOARD_RESERVED_KEYS = frozenset({
     'boot-fish', 'audio-cfg', 'audio-mic-codec', 'audio-mic-codec-addr', 'audio-mic-codec-reset-pin',
     'audio-mic-codec-ldo', 'battery-profile', 'default-boot-args', 'pmic-volup',
     'display-panel', 'panel-width-mm', 'panel-height-mm',
-    'tlmm-pin-tiles', 'geni-clk-override', 'ab-backend',
+    'tlmm-pin-tiles', 'geni-clk-override', 'ab-backend', 'shim-ufs-write-partition',
 })
 
 DEFAULT_METAL_PLUGIN_NAME = 'NamiMetal'
@@ -927,6 +927,15 @@ def build_nami_board_node(device_data, phandle_val, fdt_only=False, fdt_source=N
     storage = device_data.get('storage') or {}
     ab_backend = str(storage.get('ab_backend') or 'none').strip().lower() or 'none'
     props.append(('ab-backend', cstr(ab_backend)))
+    raw_ufs_part = str(storage.get('shim_ufs_write_partition') or '').strip()
+    if raw_ufs_part.lower() == 'none':
+        raw_ufs_part = ''
+    if raw_ufs_part:
+        if len(raw_ufs_part) > 35 or not re.fullmatch(r'[A-Za-z0-9_-]+', raw_ufs_part):
+            raise ValueError(
+                f"[storage].shim_ufs_write_partition {raw_ufs_part!r} must be 1..35 ASCII [A-Za-z0-9_-] chars or empty"
+            )
+    props.append(('shim-ufs-write-partition', cstr(raw_ufs_part)))
     fw = device_data.get('firmware') or {}
     if fw.get('wlan_board_data'):
         props.append(('wlan-board-data', cstr(str(fw['wlan_board_data']))))

@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifdef KERNEL
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <pexpert/arm64/nami_board.h>
@@ -26,6 +27,12 @@
 #include "nami_wdt.h"
 
 NAMI_KEXT_PLATFORM_PROVIDE("ExynosSoC", NAMI_EXYNOS_SOC_ABI_VERSION);
+#else
+#include <stdio.h>
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
+#endif
 
 /* Secure PMU SMC & register offsets (GS101/GS201). */
 #define TENSOR_SMC_PMU_SEC_REG  0x82000504ULL
@@ -42,17 +49,154 @@ NAMI_KEXT_PLATFORM_PROVIDE("ExynosSoC", NAMI_EXYNOS_SOC_ABI_VERSION);
 #define RTC_WTSR_EN             0x01u
 #define RTC_COLDRST_EN          0x10u
 
-/* Samsung S3C/Exynos WDT register offsets. */
-#define EXYNOS_WTCON            0x00u
-#define EXYNOS_WTDAT            0x04u
-#define EXYNOS_WTCNT            0x08u
-#define EXYNOS_WTCLRINT         0x0cu
-#define EXYNOS_WTCON_ENABLE     (1u << 5)
-#define EXYNOS_WDT_PET_MS       5000u
+/* Samsung S3C/Exynos WDT register offsets and bits. */
+#define EXYNOS_WTCON                 0x00u
+#define EXYNOS_WTDAT                 0x04u
+#define EXYNOS_WTCNT                 0x08u
+#define EXYNOS_WTCLRINT              0x0cu
+#define EXYNOS_WTCON_RSTEN           (1u << 0)
+#define EXYNOS_WTCON_INTEN           (1u << 2)
+#define EXYNOS_WTCON_CLKSEL_SHIFT    3u
+#define EXYNOS_WTCON_CLKSEL_MASK     (3u << 3)
+#define EXYNOS_WTCON_ENABLE          (1u << 5)
+#define EXYNOS_WTCON_PRESCALER_SHIFT 8u
+#define EXYNOS_WTCON_PRESCALER_MASK  (0xffu << 8)
+#define EXYNOS_WDT_COUNT_MASK        0xffffu
+#define EXYNOS_WDT_DEFAULT_RELOAD    22500u /* 30 s @ 24.576 MHz / (256 * 128) = 750 Hz */
+#define EXYNOS_WDT_PET_S             5u
+#define EXYNOS_WDT_PET_MS            (EXYNOS_WDT_PET_S * 1000u)
 
-static uint64_t exynos_pmu_pa;
 static volatile uint32_t *exynos_wdt_va[2];
 static uint32_t exynos_wdt_reload[2];
+
+static inline void
+exynos_wdt_mb(void)
+{
+#ifdef __aarch64__
+	__asm__ volatile ("dsb sy" ::: "memory");
+#else
+	__sync_synchronize();
+#endif
+}
+
+/*
+ * Decide whether the kernel should adopt and pet a shim-armed Exynos WDT.
+ *
+ * Mirrors QcomSoC's qcom_wdt_start(): adopt any shim-armed hardware WDT by
+ * default (even when XNU's Apple MACHINE_TIMEOUT switch `wdt=-1` is set in
+ * device.toml), while honoring explicit disable overrides:
+ *   - `namiwdt=0` / `namiwdt=-1`
+ *   - `exynoswdt=0` / `exynoswdt=-1`
+ *   - `flamewdt=0` / `flamewdt=-1`
+ *   - `wdt=0`
+ */
+static bool
+exynos_wdt_should_keep_armed(bool has_namiwdt, int namiwdt,
+    bool has_exynoswdt, int exynoswdt,
+    bool has_flamewdt, int flamewdt,
+    bool has_wdt, int wdt_arg)
+{
+	if (has_namiwdt && namiwdt <= 0) {
+		return false;
+	}
+	if (has_exynoswdt && exynoswdt <= 0) {
+		return false;
+	}
+	if (has_flamewdt && flamewdt <= 0) {
+		return false;
+	}
+	if (has_wdt && wdt_arg == 0) {
+		return false;
+	}
+	return true;
+}
+
+static uint32_t
+exynos_wdt_clksel_div(uint32_t wtcon)
+{
+	return 16u << ((wtcon & EXYNOS_WTCON_CLKSEL_MASK) >> EXYNOS_WTCON_CLKSEL_SHIFT);
+}
+
+static uint32_t
+exynos_wdt_prescaler_div(uint32_t wtcon)
+{
+	return ((wtcon & EXYNOS_WTCON_PRESCALER_MASK) >> EXYNOS_WTCON_PRESCALER_SHIFT) + 1u;
+}
+
+/*
+ * Adopt or disable one Exynos WDT MMIO block.
+ * Returns true if the watchdog is armed and was adopted (with an immediate pet).
+ */
+static bool
+exynos_wdt_adopt_regs(volatile uint32_t *w, bool keep_armed, uint32_t *out_reload,
+    uint32_t *out_con_before, uint32_t *out_con_after)
+{
+	if (w == NULL) {
+		return false;
+	}
+	uint32_t con = w[EXYNOS_WTCON / 4u];
+	uint32_t dat = w[EXYNOS_WTDAT / 4u] & EXYNOS_WDT_COUNT_MASK;
+	uint32_t reload = dat ? dat : EXYNOS_WDT_DEFAULT_RELOAD;
+	if (out_reload != NULL) {
+		*out_reload = reload;
+	}
+	if (out_con_before != NULL) {
+		*out_con_before = con;
+	}
+	if (!(con & EXYNOS_WTCON_ENABLE)) {
+		if (out_con_after != NULL) {
+			*out_con_after = con;
+		}
+		return false;
+	}
+	if (!keep_armed) {
+		w[EXYNOS_WTCON / 4u] = con & ~(EXYNOS_WTCON_ENABLE | EXYNOS_WTCON_INTEN | EXYNOS_WTCON_RSTEN);
+		exynos_wdt_mb();
+		if (out_con_after != NULL) {
+			*out_con_after = w[EXYNOS_WTCON / 4u];
+		}
+		return false;
+	}
+	/* Immediate pet on takeover before the periodic petting thread runs. */
+	w[EXYNOS_WTCNT / 4u] = reload;
+	w[EXYNOS_WTCLRINT / 4u] = 1u;
+	exynos_wdt_mb();
+	if (out_con_after != NULL) {
+		*out_con_after = w[EXYNOS_WTCON / 4u];
+	}
+	return true;
+}
+
+static bool
+exynos_wdt_pet_regs(volatile uint32_t *w, uint32_t reload)
+{
+	if (w == NULL) {
+		return false;
+	}
+	if (!(w[EXYNOS_WTCON / 4u] & EXYNOS_WTCON_ENABLE)) {
+		return false;
+	}
+	uint32_t cnt = (reload & EXYNOS_WDT_COUNT_MASK) ? (reload & EXYNOS_WDT_COUNT_MASK) : EXYNOS_WDT_DEFAULT_RELOAD;
+	w[EXYNOS_WTCNT / 4u] = cnt;
+	w[EXYNOS_WTCLRINT / 4u] = 1u;
+	return true;
+}
+
+static bool
+exynos_wdt_pet_nosleep(void)
+{
+	bool any = false;
+	for (unsigned i = 0; i < 2u; i++) {
+		if (exynos_wdt_pet_regs(exynos_wdt_va[i], exynos_wdt_reload[i])) {
+			any = true;
+		}
+	}
+	exynos_wdt_mb();
+	return any;
+}
+
+#ifdef KERNEL
+static uint64_t exynos_pmu_pa;
 
 uint64_t
 exynos_pmu_sec_read(uint64_t reg_pa)
@@ -138,34 +282,22 @@ static const struct nami_reboot_ops exynos_pmu_reboot_ops = {
 
 /* --- Exynos S3C Watchdogs (CL0 / CL1) --- */
 
-static bool
-exynos_wdt_pet_nosleep(void)
-{
-	bool any = false;
-	for (unsigned i = 0; i < 2u; i++) {
-		volatile uint32_t *w = exynos_wdt_va[i];
-		if (w == NULL) {
-			continue;
-		}
-		if (w[EXYNOS_WTCON / 4u] & EXYNOS_WTCON_ENABLE) {
-			uint32_t cnt = exynos_wdt_reload[i] ? exynos_wdt_reload[i] : 0x8000u;
-			w[EXYNOS_WTCNT / 4u] = cnt;
-			w[EXYNOS_WTCLRINT / 4u] = 1u;
-			any = true;
-		}
-	}
-	__asm__ volatile ("dsb sy" ::: "memory");
-	return any;
-}
-
 static void
 exynos_wdt_thread(__unused void *arg, __unused wait_result_t wr)
 {
-	for (;;) {
+	int reboot_s = 0;
+	if (!PE_parse_boot_argn("namireboot", &reboot_s, sizeof(reboot_s))) {
+		(void)PE_parse_boot_argn("flamereboot", &reboot_s, sizeof(reboot_s));
+	}
+	for (int t = 0; reboot_s <= 0 || t < reboot_s; t += (int)EXYNOS_WDT_PET_S) {
 		if (!exynos_wdt_pet_nosleep()) {
 			return;
 		}
 		nami_kpi_sleep_ms(EXYNOS_WDT_PET_MS);
+	}
+	printf("NAMI EXYNOS WDT: namireboot=%d reached, no more pets: reset follows\n", reboot_s);
+	for (;;) {
+		nami_kpi_sleep_ms(1000000u);
 	}
 }
 
@@ -197,10 +329,16 @@ exynos_wdt_start(void)
 		return false;
 	}
 
-	int wdt_arg = -1;
-	(void)PE_parse_boot_argn("wdt", &wdt_arg, sizeof(wdt_arg));
-	bool keep_armed = (wdt_arg > 0);
+	int namiwdt = 1, exynoswdt = 1, flamewdt = 1, wdt_arg = -1;
+	bool has_namiwdt = PE_parse_boot_argn("namiwdt", &namiwdt, sizeof(namiwdt));
+	bool has_exynoswdt = PE_parse_boot_argn("exynoswdt", &exynoswdt, sizeof(exynoswdt));
+	bool has_flamewdt = PE_parse_boot_argn("flamewdt", &flamewdt, sizeof(flamewdt));
+	bool has_wdt = PE_parse_boot_argn("wdt", &wdt_arg, sizeof(wdt_arg));
+	bool keep_armed = exynos_wdt_should_keep_armed(
+	    has_namiwdt, namiwdt, has_exynoswdt, exynoswdt,
+	    has_flamewdt, flamewdt, has_wdt, wdt_arg);
 	bool any_armed = false;
+	bool any_disabled = false;
 
 	for (unsigned i = 0; i < 2u; i++) {
 		if (pa[i] == 0) {
@@ -211,23 +349,26 @@ exynos_wdt_start(void)
 		if (w == NULL) {
 			continue;
 		}
-		uint32_t con = w[EXYNOS_WTCON / 4u];
-		uint32_t dat = w[EXYNOS_WTDAT / 4u];
 		exynos_wdt_va[i] = w;
-		exynos_wdt_reload[i] = dat ? dat : 0x8000u;
-		if (con & EXYNOS_WTCON_ENABLE) {
-			if (!keep_armed) {
-				w[EXYNOS_WTCON / 4u] = con & ~EXYNOS_WTCON_ENABLE;
-				__asm__ volatile ("dsb sy" ::: "memory");
-				printf("NAMI EXYNOS WDT%u: disabled (con %#x -> %#x)\n",
-				    i, con, w[EXYNOS_WTCON / 4u]);
-			} else {
-				any_armed = true;
-			}
+		uint32_t reload = 0, con_before = 0, con_after = 0;
+		bool adopted = exynos_wdt_adopt_regs(w, keep_armed, &reload, &con_before, &con_after);
+		exynos_wdt_reload[i] = reload;
+		if (adopted) {
+			any_armed = true;
+			printf("NAMI EXYNOS WDT%u: adopted shim-armed watchdog (con %#x presc=/%u div=/%u reload %u)\n",
+			    i, con_before, exynos_wdt_prescaler_div(con_before),
+			    exynos_wdt_clksel_div(con_before), reload);
+		} else if ((con_before & EXYNOS_WTCON_ENABLE) != 0 && !keep_armed) {
+			any_disabled = true;
+			printf("NAMI EXYNOS WDT%u: disabled by boot-arg (con %#x -> %#x)\n",
+			    i, con_before, con_after);
 		}
 	}
 
 	if (!any_armed) {
+		if (!any_disabled) {
+			printf("NAMI EXYNOS WDT: not armed by shim\n");
+		}
 		return false;
 	}
 
@@ -267,3 +408,4 @@ exynos_platform_init_early(void)
 }
 
 NAMI_STARTUP_ENTRY(NAMI_STARTUP_RANK_PROFILE, "exynos-platform", exynos_platform_init_early);
+#endif /* KERNEL */

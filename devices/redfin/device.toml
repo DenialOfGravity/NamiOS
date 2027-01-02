@@ -84,6 +84,7 @@ backlight_node = true
 
 [storage]
 ab_backend = "qcom_gpt"
+shim_ufs_write_partition = "userdata"
 
 [boot]
 fish = "redfin"             # optional bootfish species (defaults to [device].codename; unknown -> "default")

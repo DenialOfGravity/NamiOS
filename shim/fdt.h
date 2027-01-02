@@ -69,6 +69,9 @@ int fdt_chosen_u64(uintptr_t fdt, const char *prop, uint64_t *out);
 int fdt_chosen_u32_cells(uintptr_t fdt, const char *prop, uint32_t *a, uint32_t *b);
 int fdt_chosen_u32_triple(uintptr_t fdt, const char *prop, uint32_t *a, uint32_t *b, uint32_t *c);
 
+/* Read a string property from /chosen (NUL-terminated into out). Returns 1 if present (even if empty). */
+int fdt_chosen_str(uintptr_t fdt, const char *prop, char *out, uint32_t cap);
+
 /* Read root `model` string into `out` (NUL-terminated). Returns length, or 0 if absent. */
 uint32_t fdt_root_model(uintptr_t fdt, char *out, uint32_t cap);
 

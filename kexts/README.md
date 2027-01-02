@@ -34,6 +34,7 @@ Kexts that other people build and host are listed in [community/](community/READ
 | `ExynosSysMMU` | SysMMU v8 multi-domain IOMMU with 36-bit PA 2-level page tables & LRU display-surface slot cache (`!in_tree`, experimental) | – |
 | `ExynosDisplayDECON` | DECON0 / DPP0 / DSIM0 display controller & MIPI DSI host (`!in_tree`, experimental) | – |
 | `ExynosPCIeDWC` | Synopsys DesignWare PCIe Gen3 Root Complex (ELBI + DBI + iATU v2) for BCM4389 Wi-Fi 6E & Modem 5300 (`!in_tree`, experimental) | – |
+| `ExynosUSB` | Synopsys DWC3 USB Ethernet gadget (CDC-ECM/CDC-NCM 1.0, `ue0`, UDP netlog; `!in_tree`, experimental) | – |
 | **`periph/`: separate chips on the board** | | |
 | `NamiPanelS6E3HC2` | Samsung 90 Hz OLED panel | – |
 | `NamiPanelS6E3HC4` | Samsung 120 Hz LTPO OLED panel (`!in_tree`, experimental) | – |
@@ -61,7 +62,7 @@ they are not tied to Qualcomm. Leaving out or swapping a `periph/` kext does not
 | Pixel 5a (`barbet`) | 15 | experimental, never booted |
 | Pixel 4a (`sunfish`) | 15 | experimental, never booted |
 | Pixel 4 (`flame`) | 11 | experimental, never booted |
-| Pixel 7 Pro (`cheetah`) | 9 | experimental, never booted |
+| Pixel 7 Pro (`cheetah`) | 10 | experimental, never booted |
 
 The other phones have a different panel (`sofef01` or `nt37280`) and STMicro FTM5 touch. **Neither has a kext yet**, which makes
 them good first contributions. Each `kexts.toml` says what it leaves out and why.

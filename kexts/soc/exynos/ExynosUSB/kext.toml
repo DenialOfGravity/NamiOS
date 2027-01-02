@@ -1,0 +1,29 @@
+# ExynosUSB — Samsung Exynos / Google Tensor G2 (GS201) Synopsys DWC3 USB
+# Ethernet gadget drop-in kext (SYS-78 Phase 3).
+#
+# Out-of-tree (`in_tree = false`), portable pure-C KPI ABI v2 kext with zero
+# peer kext dependencies. Discovers GS201/Exynos USBDRD DWC3 (`samsung,exynos9-dwusb`
+# / `samsung,exynos-dwusb` + child `synopsys,dwc3` / `snps,dwc3`) in live FDT,
+# performs warm-handoff from ABL fastboot without tearing down live PHY rails
+# (with cold reset fallback when PD is active), brings up `ue0` at 192.168.7.2/24
+# in CDC-ECM or CDC-NCM 1.0 mode, and registers `nami_netlog_ops`.
+
+[kext]
+name = "ExynosUSB"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "portable"
+category = "soc/exynos"
+status = "experimental"
+verified_on = []
+in_tree = false
+generic = false
+depends = []
+provides = [
+  "nami_netlog_ops",
+]
+description = "Samsung Exynos / Google Tensor G2 (GS201) Synopsys DWC3 USB Ethernet gadget (CDC-ECM/CDC-NCM 1.0, ue0, netlog)"
+feature = "USB gadget networking & console (Synopsys DWC3)"
+sources = [
+  "src/exynos_usb.c",
+]

@@ -56,7 +56,7 @@ They reach the phone through `pa27` or the command server.
 | [`tools/agent/fb-shot.py`](../tools/agent/fb-shot.py) | Panel-buffer dump (/dev/pmem 0xa0000000, 1088x2340 BGRA, stride 4352; same layout as agent/tmp/fb2png.py) -> PNG |
 | [`tools/agent/hand-trace.py`](../tools/agent/hand-trace.py) | Interactive start/stop real hand-swipe kdebug + klog trace (GPU-24). |
 | [`tools/agent/labtrace.sh`](../tools/agent/labtrace.sh) | One exp-run.py trace on the phone (exp-run.py copies this file to /var/tmp/labtrace.sh over ssh and runs it with /bin/sh). |
-| [`tools/agent/pa-session.sh`](../tools/agent/pa-session.sh) | Free-form UI session recorder (called as `pa session ...`; also runs on its own). |
+| [`tools/agent/pa-session.sh`](../tools/agent/pa-session.sh) | Free-form UI session recorder (called as `pa27 session ...`; also runs on its own). |
 | [`tools/agent/touch-replay.py`](../tools/agent/touch-replay.py) | Replay a recorded touch stream on the phone, sample for sample, with its own timing (GPU-28). |
 | [`tools/agent/twrp-hfs.py`](../tools/agent/twrp-hfs.py) | List or copy files of the iOS 16 root (HFS+ on userdata) while the phone is in TWRP. |
 | [`tools/agent/pwr-drain.sh`](../tools/agent/pwr-drain.sh) | PWR-03 repeatable battery drain & top-waker sampler (survives USB unplug). |

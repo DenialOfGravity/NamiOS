@@ -420,7 +420,7 @@ class Phase3TrainAndTestRunnerTests(unittest.TestCase, SandboxMixin):
     def test_subsystem_classifier_fail_closed_and_merge_safe(self):
         # Known subsystems + merge_safe conf file -> only known tags
         tags = self.train_mod.classify_paths([
-            'xnu/src/iokit/Kernel/arm/SweetFramebuffer.cpp',
+            'xnu/src/iokit/Kernel/arm/nami/NamiFramebuffer.cpp',
             'xnu/src/iokit/conf/files.arm64',
         ])
         self.assertEqual(tags, ['mdp'])

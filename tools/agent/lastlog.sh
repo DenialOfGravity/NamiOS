@@ -1,13 +1,13 @@
 #!/bin/bash
 PA_BIN=${PA_BIN:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/pa}
-pa() { "$PA_BIN" "$@"; }	# pa27 of this checkout, never ~/bin/pa (iOS 16)
+pa27() { "$PA_BIN" "$@"; }	# pa27 of this checkout, never ~/bin/pa (iOS 16)
 # lastlog.sh [--current] [--lines N]: the previous boot's klog from the reset-surviving copy in the alt_ramoops
 # carve-out (xnu 1311 stall-det, LASTLOG: 0xb8241000, two 2 MB slots, bsd/dev/nami/qcom/sweet_ufs.c).
 # The running kernel names the previous slot in nami.ufs.lastlog; this reads its header and ring from
 # /dev/pmem via SSH /var/local/bin/pmem-dump (as klog.py), unwraps it and writes
 # logs/lastlog-<date>.txt, then prints the last N (60) lines and every "SWEET STALL" line.
 # --current: this boot's slot instead (checks that lines land in the copy).
-# Read only. Needs the phone up in iOS (pa sh) and a 1311+ kernel.
+# Read only. Needs the phone up in iOS (pa27 sh) and a 1311+ kernel.
 set -uo pipefail
 . "$(dirname "$(readlink -f "$0")")/pf-env.sh"
 REPO=${REPO:-$HOME/ios27-redfin}
@@ -20,13 +20,13 @@ while [ $# -gt 0 ]; do
 	esac
 	shift
 done
-desc=$(pa sh '/var/local/bin/sctl nami.ufs.lastlog' 2>/dev/null | tr -d '\r')
+desc=$(pa27 sh '/var/local/bin/sctl nami.ufs.lastlog' 2>/dev/null | tr -d '\r')
 [ -n "$desc" ] || { echo "lastlog: no nami.ufs.lastlog (phone down or kernel before 1311)"; exit 1; }
 mkdir -p "$P/logs"
 out=$P/logs/lastlog-$(date +%Y%m%d-%H%M%S)$([ $which = cur ] && echo -current).txt
 booted_json=${PF:-$P}/state/booted.json
 if [ "$which" = prev ] && printf '%s' "$desc" | grep -q 'ufs crash #'; then
-	pa sh '/var/local/bin/sctl nami.ufs.lastlog_text' 2>/dev/null | sed '1s/^nami\.ufs\.lastlog_text: //' > "$out"
+	pa27 sh '/var/local/bin/sctl nami.ufs.lastlog_text' 2>/dev/null | sed '1s/^nami\.ufs\.lastlog_text: //' > "$out"
 	python3 - "$out" "$lines" "$booted_json" "$desc" <<'PY'
 import json, os, re, sys, time
 
@@ -74,7 +74,7 @@ print('\n'.join(st))
 PY
 	exit 0
 fi
-bootargs=$(pa sh '/var/local/bin/sctl kern.bootargs' 2>/dev/null | tr -d '\r') || true
+bootargs=$(pa27 sh '/var/local/bin/sctl kern.bootargs' 2>/dev/null | tr -d '\r') || true
 ticks_per_ms=24000
 case " $bootargs " in *" tb24=0 "*) ticks_per_ms=19200;; esac
 cd "$REPO" && python3 -I - "$which" "$desc" "$out" "$lines" "$ticks_per_ms" "$booted_json" <<'PY'

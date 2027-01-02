@@ -16,7 +16,7 @@ MESA_BUILD=${MESA_BUILD:-$M/build-host}
 BIN=${IR3SWEEP_BIN:-/tmp/ir3sweep-a620}
 
 [ -f "$MESA_BUILD/src/compiler/air/libair.a" ] || {
-	echo "ir3sweep.sh: missing host hmesa build at $MESA_BUILD (run: pa build hmesa <branch>)" >&2
+	echo "ir3sweep.sh: missing host hmesa build at $MESA_BUILD (run: pa27 build hmesa <branch>)" >&2
 	exit 1
 }
 

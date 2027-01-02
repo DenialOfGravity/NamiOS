@@ -47,13 +47,13 @@ _XNU_NODRIVERS_DIR = Path(
 
 
 def _find_nodrivers_kernel() -> Path | None:
-    if SCRATCH_KERNEL.is_file():
-        return SCRATCH_KERNEL
     kdir = _XNU_NODRIVERS_DIR / "dst" / "System" / "Library" / "Kernels"
     for name in ("kernel.release.nami", "kernel.development.nami"):
         p = kdir / name
         if p.is_file():
             return p
+    if SCRATCH_KERNEL.is_file():
+        return SCRATCH_KERNEL
     return None
 
 
@@ -427,6 +427,75 @@ test_decoders(void)
     assert(mali_g710_popcount64(0x0000000F00070007ULL) == 10u);
     assert(mali_g710_popcount64(0ULL) == 0u);
     assert(mali_g710_popcount64(~0ULL) == 64u);
+
+    /* AS_LOCKADDR encoding */
+    assert(mali_g710_as_lockaddr(0x100000000ULL, 4096u) == (0x100000000ULL | 11ULL));
+    assert(mali_g710_as_lockaddr(0x100200000ULL, 0x200000u) == (0x100200000ULL | 20ULL));
+    assert(mali_g710_as_lockaddr(0x100000000ULL, 0u) == 47ULL);
+    assert(mali_g710_as_lockaddr(~0ULL - 1024ULL, 4096u) == 47ULL);
+
+    /* CSF instruction encoders */
+    assert(mali_csf_nop() == 0ULL);
+    assert(mali_csf_move48(92u, 0x000123456789ULL) == ((1ULL << 56) | (92ULL << 48) | 0x000123456789ULL));
+    assert(mali_csf_move32(94u, 0x12345678u) == ((2ULL << 56) | (94ULL << 48) | 0x12345678ULL));
+    assert(mali_csf_call(92u, 94u) == ((32ULL << 56) | (92ULL << 40) | (94ULL << 32)));
+    assert(mali_csf_wait(0xFFu) == ((3ULL << 56) | (0xFFULL << 16)));
+    assert(mali_csf_req_resource(0xFu) == ((34ULL << 56) | 0xFULL));
+    assert(mali_csf_sync_add64_csg(92u, 94u) == ((51ULL << 56) | (92ULL << 40) | (94ULL << 32) | (2ULL << 1)));
+
+    /* 30-bit Ring-0 fence sequence wrap comparison */
+    assert(mali_g710_fence_seq_done(0u, 0u));
+    assert(mali_g710_fence_seq_done(5u, 5u));
+    assert(mali_g710_fence_seq_done(6u, 5u));
+    assert(!mali_g710_fence_seq_done(4u, 5u));
+    assert(mali_g710_fence_seq_done(1u, 0x3FFFFFFFu));
+    assert(!mali_g710_fence_seq_done(0x3FFFFFFFu, 1u));
+
+    /* CSF firmware binary header & TLV entry parser */
+    uint8_t fw[128];
+    memset(fw, 0, sizeof(fw));
+    /* Header: magic 0xC3F13A6E, minor=3, major=0, hash=0xDEADBEEF, entries_end=0x44 */
+    fw[0] = 0x6Eu; fw[1] = 0x3Au; fw[2] = 0xF1u; fw[3] = 0xC3u;
+    fw[4] = 3u; fw[5] = 0u;
+    fw[8] = 0xEFu; fw[9] = 0xBEu; fw[10] = 0xADu; fw[11] = 0xDEu;
+    fw[0x10] = 0x44u;
+    /* Entry 0 at 0x14: type=0 (IFACE), size=24 (0x18) -> ends at 0x2C */
+    fw[0x14] = 0u; fw[0x15] = 24u;
+    /* flags = READ|WRITE|CACHE(3), va=0x04000000..0x04001000, data=0x50..0x60 */
+    fw[0x18] = (uint8_t)(MALI_FW_IF_READ | MALI_FW_IF_WRITE | (3u << 3));
+    fw[0x1C + 3] = 0x04u;
+    fw[0x20 + 1] = 0x10u; fw[0x20 + 3] = 0x04u;
+    fw[0x24] = 0x50u;
+    fw[0x28] = 0x60u;
+    /* Entry 1 at 0x2C: type=0 (IFACE), size=24 (0x18), protected -> ends at 0x44 */
+    fw[0x2C] = 0u; fw[0x2D] = 24u;
+    fw[0x30] = (uint8_t)MALI_FW_IF_PROTECTED;
+    fw[0x34 + 3] = 0x08u;
+    fw[0x38 + 1] = 0x10u; fw[0x38 + 3] = 0x08u;
+
+    struct mali_g710_fw_header fh;
+    assert(mali_g710_fw_parse_header(fw, sizeof(fw), &fh));
+    assert(fh.magic == MALI_FW_MAGIC && fh.major == 0u && fh.minor == 3u);
+    assert(fh.git_hash == 0xDEADBEEFu && fh.entries_end == 0x44u);
+
+    uint32_t cur = MALI_FW_HEADER_SIZE;
+    struct mali_g710_fw_entry ent;
+    struct mali_g710_fw_iface sec;
+    assert(mali_g710_fw_next_entry(fw, fh.entries_end, &cur, &ent));
+    assert(ent.type == MALI_FW_ENTRY_IFACE && ent.size == 24u);
+    assert(mali_g710_fw_decode_iface(fw, sizeof(fw), &ent, &sec));
+    assert(!sec.is_protected && sec.va_start == MALI_SHARED_IFACE_VA && sec.va_size == 0x1000u);
+    assert(sec.data_start == 0x50u && sec.data_size == 0x10u && sec.cache_mode == 3u);
+
+    assert(mali_g710_fw_next_entry(fw, fh.entries_end, &cur, &ent));
+    assert(mali_g710_fw_decode_iface(fw, sizeof(fw), &ent, &sec));
+    assert(sec.is_protected);
+    assert(cur == fh.entries_end);
+    assert(!mali_g710_fw_next_entry(fw, fh.entries_end, &cur, &ent));
+
+    /* Bad magic must fail */
+    fw[0] = 0u;
+    assert(!mali_g710_fw_parse_header(fw, sizeof(fw), &fh));
 }
 
 static void
@@ -446,6 +515,7 @@ test_gs201_fdt_and_probe(void)
     assert(fdt.has_pd_emb_g3d && fdt.pd_emb_g3d_pa == 0x18062000ULL);
     assert(fdt.pmu_pwr_mask == 1u);
     assert(fdt.pmu_status_reg_off == 0x2004u);
+    assert(!fdt.has_l2_hash);
     assert(fdt.gpu0_cmu_cal_id == 0x0B040006u);
     assert(fdt.gpu1_cmu_cal_id == 0x0B040005u);
     assert(fdt.dvfs_max_freq_khz == 0xDBBA0u);
@@ -637,11 +707,20 @@ main(int argc, char **argv)
         kd = reg["MaliG710CSF"]
         self.assertEqual(kd["class"], "portable")
         self.assertEqual(kd["kpi_abi_version"], 2)
-        self.assertEqual(kd["version"], "2.0.0")
+        self.assertEqual(kd["version"], "2.1.0")
         self.assertEqual(kd["category"], "soc/exynos")
         self.assertFalse(kd["in_tree"])
         self.assertEqual(kd["depends"], [])
-        self.assertEqual(kd["provides"], ["nami_gpu_caps", "nami_gpu_pm_ops"])
+        self.assertEqual(
+            kd["provides"],
+            [
+                "nami_gpu_caps",
+                "nami_gpu_pm_ops",
+                "nami_gpu_surface_ops",
+                "nami_gpu_scanout_ops",
+                "nami_gpu_accel_ops",
+            ],
+        )
 
         _, cheetah_kexts = bdk.resolve_device_kexts("cheetah", repo_root=REPO_ROOT, registry=reg)
         cheetah_names = [k["name"] for k in cheetah_kexts]

@@ -1,18 +1,21 @@
-# MaliG710CSF — ARM Mali-G710 MC10 CSF (Valhall v10) GPU hardware probe,
-# Exynos PMU power-domain safety guard, and capability drop-in kext (SYS-78).
+# MaliG710CSF — ARM Mali-G710 MC10 CSF (Valhall v10) GPU kernel driver,
+# Exynos PMU power-domain guard, LPAE MMU, CSF firmware/MCU runner, DMA pool,
+# and NamiAccelerator v2 backend drop-in kext (SYS-78).
 #
 # Out-of-tree (`in_tree = false`), portable pure-C KPI ABI v2 kext with zero
 # peer kext dependencies (`depends = []`). Discovers `/mali@...`, GIC SPI
 # interrupts (`JOB`/`MMU`/`GPU`), and Exynos G3D power domains (`pd-g3d` and
 # `pd-embedded_g3d`) dynamically from live FDT with zero hardcoded board PAs.
 # Verifies both G3D power domains are powered on before touching GPU MMIO,
-# reads Valhall/CSF v10 identity and feature registers, publishes `nami_gpu_caps`
-# + `nami_gpu_pm_ops` (thermal cap hook) + `nami.gpu.mali_info` sysctl, and
-# cleanly declines on non-Mali boards (Pixel 5 / QEMU).
+# boots the Mali CSF MCU firmware (`mali_csffw*.bin`) asynchronously once
+# rootfs mounts, manages AS0 (MCU) & AS1 (user 48-bit VA windows) 4-level
+# LPAE page tables, submits command streams on CSG0 Queue 0 with `SYNC_ADD64`
+# fences + JOB IRQ wakeups, backs v2 BOs via a lazy contiguous/SG DMA pool,
+# and cleanly declines on non-Mali boards (Pixel 5 / QEMU).
 
 [kext]
 name = "MaliG710CSF"
-version = "2.0.0"
+version = "2.1.0"
 kpi_abi_version = 2
 class = "portable"
 category = "soc/exynos"
@@ -24,9 +27,15 @@ depends = []
 provides = [
   "nami_gpu_caps",
   "nami_gpu_pm_ops",
+  "nami_gpu_surface_ops",
+  "nami_gpu_scanout_ops",
+  "nami_gpu_accel_ops",
 ]
-description = "ARM Mali-G710 MC10 CSF (Valhall v10) GPU hardware probe, PMU power-domain guard & capabilities"
-feature = "GPU hardware probe & capabilities (Mali-G710 CSF)"
+description = "ARM Mali-G710 MC10 CSF (Valhall v10) kernel GPU driver, CSF MCU runner, LPAE MMU & DMA pool"
+feature = "GPU Metal/CSF execution (Mali-G710 CSF)"
 sources = [
   "src/mali_g710_csf.c",
+  "src/mali_g710_mmu.c",
+  "src/mali_g710_fw.c",
+  "src/mali_g710_pool.c",
 ]

@@ -4232,6 +4232,32 @@ hm_dynlib_error(MTLDynamicLibraryError code, NSString *msg)
 	return ok;
 }
 
+/*
+ * MTLBinaryArchiveInternal SPI lookup selectors called by Metal's MultiLevelFunctionCache
+ * when probing an archive array on a specialized-function / stitched-library cache miss.
+ * Returning nil tells Metal the key is not cached in this archive so it moves on cleanly.
+ */
+- (id)newSpecializedFunctionWithHash:(const void *)hash libraryPath:(NSString *)libraryPath
+{
+	(void)hash;
+	(void)libraryPath;
+	return nil;
+}
+
+- (id)newStitchedLibraryWithKey:(const void *)key descriptors:(id)descriptors
+{
+	(void)key;
+	(void)descriptors;
+	return nil;
+}
+
+- (id)getBinaryDataForKey:(const void *)key reflectionType:(NSUInteger)reflectionType
+{
+	(void)key;
+	(void)reflectionType;
+	return nil;
+}
+
 @end
 
 /* Simple FNV-1a 64-bit checksum for NMDL dynamic library containers */

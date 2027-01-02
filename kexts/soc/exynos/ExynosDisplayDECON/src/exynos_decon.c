@@ -304,7 +304,7 @@ ed_dpu_get_caps(__unused void *ctx, struct nami_display_caps *out)
 	out->max_refresh_hz   = edisp.refresh_hz ? edisp.refresh_hz : 60u;
 	out->supported_mods   = NAMI_DISP_MOD_LINEAR;
 	out->enabled_mods     = NAMI_DISP_MOD_LINEAR;
-	out->scanout_carve_pa = edisp.fb_pa;
+	out->scanout_carve_pa = 0u; /* keep active boot FB dedicated to linear scanout (never alias as scanout slot 0) */
 	out->scanout_slot_len = (uint64_t)edisp.fb_stride * edisp.fb_h;
 	out->scanout_align    = 64u;
 	return true;

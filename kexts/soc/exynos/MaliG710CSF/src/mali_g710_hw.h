@@ -1,16 +1,17 @@
 /*
  * mali_g710_hw.h — Pure-C dual-compilable register definitions, bitfield
- * decoders, FDT discovery, and PMU-guarded hardware probe logic for ARM
- * Mali-G710 (Valhall v10 / CSF) GPUs on Google Tensor G2 (GS201) / Exynos
- * SoCs (SYS-78).
+ * decoders, CSF firmware parser, LPAE PTE helpers, CSF instruction encoders,
+ * FDT discovery, and PMU-guarded hardware probe logic for ARM Mali-G710
+ * (Valhall v10 / CSF) GPUs on Google Tensor G2 (GS201) / Exynos SoCs (SYS-78).
  *
- * Hardware register layout & GS201 PMU power-domain facts verified against:
+ * Hardware register layout, Valhall v10 CSF ABI & GS201 PMU power-domain facts
+ * verified against:
  *   - ARM Mali Valhall / CSF v10 architecture & upstream Linux `panthor`
- *     (`drivers/gpu/drm/panthor/panthor_regs.h`, dual MIT/GPL-2.0)
+ *     (`drivers/gpu/drm/panthor/panthor_{regs,fw}.h`, dual MIT/GPL-2.0)
  *   - Pixel 7 Pro (`cheetah`) live Android 17 DTB (`/mali@28000000`,
  *     `pd-g3d@18061E00`, `pd-embedded_g3d@18062000`, GIC SPIs 0x149/0x14a/0x148)
- *   - GS201 PMU status bit-0 & Mali-G710 GPU_ID/CSF_ID register facts cross-checked
- *     against `hackios-cheetah-27.2/drivers/board/lynx_mali.c` (reference only).
+ *   - GS201 Mali-G710 CSF bring-up sequences cross-checked against
+ *     `hackios-cheetah-27.2/drivers/board/lynx_mali.c` (MIT / APSL-2.0).
  *
  * Dual-compiles in portable XNU kexts (C11), host ASan+UBSan unit tests (C11),
  * and C++20 header checks (zero kernel-private headers, zero heap allocations,
@@ -31,10 +32,14 @@ extern "C" {
 #endif
 
 /* ==========================================================================
- * 1. ARM Mali Valhall / CSF v10 Register Map (4 KiB GPU Control Page)
+ * 1. ARM Mali Valhall / CSF v10 Register Map
  * ========================================================================== */
 
 #define MALI_GPU_CTRL_PAGE_SIZE              0x1000u
+#define MALI_GPU_MMIO_SIZE                   0x10000u /* Control + JOB + MMU + AS0..AS7 */
+#define MALI_GPU_DOORBELL_OFF                0x80000u /* Doorbell n at GPU_PA + 0x80000 + n * 0x10000 */
+#define MALI_GPU_DOORBELL_STRIDE             0x10000u
+#define MALI_GPU_DOORBELL_MAP_SIZE           0x20000u /* Doorbell 0 (GLB/kernel) + Doorbell 1 (CSG0 user) */
 
 /* GPU identification & architecture feature registers */
 #define MALI_REG_GPU_ID                      0x000u
@@ -69,7 +74,7 @@ extern "C" {
 #define MALI_REG_THREAD_MAX_BARRIER_SIZE     0x0A8u
 #define MALI_REG_THREAD_FEATURES             0x0ACu
 
-/* Core present & power-ready 64-bit bitmasks (LO/HI pairs) */
+/* Core present, power-ready, power-on & transition 64-bit bitmasks (LO/HI pairs) */
 #define MALI_REG_SHADER_PRESENT_LO           0x100u
 #define MALI_REG_SHADER_PRESENT_HI           0x104u
 #define MALI_REG_TILER_PRESENT_LO            0x110u
@@ -82,12 +87,60 @@ extern "C" {
 #define MALI_REG_TILER_READY_HI              0x154u
 #define MALI_REG_L2_READY_LO                 0x160u
 #define MALI_REG_L2_READY_HI                 0x164u
+#define MALI_REG_SHADER_PWRON_LO             0x180u
+#define MALI_REG_SHADER_PWRON_HI             0x184u
+#define MALI_REG_TILER_PWRON_LO              0x190u
+#define MALI_REG_TILER_PWRON_HI              0x194u
+#define MALI_REG_L2_PWRON_LO                 0x1A0u
+#define MALI_REG_L2_PWRON_HI                 0x1A4u
+#define MALI_REG_SHADER_PWRTRANS_LO          0x200u
+#define MALI_REG_TILER_PWRTRANS_LO           0x210u
+#define MALI_REG_L2_PWRTRANS_LO              0x220u
+
+/* Optional L2 slice hash registers (programmed ONLY when DT `l2-hash-values` exists; untouched on GS201) */
+#define MALI_REG_ASN_HASH(n)                 (0x2C0u + 4u * (uint32_t)(n))
+#define MALI_L2_CONFIG_HASH_ENABLE           (1u << 24)
 
 /* Coherency & CSF MCU control/status registers */
 #define MALI_REG_COHERENCY_FEATURES          0x300u
 #define MALI_REG_COHERENCY_ENABLE            0x304u
+#define MALI_COHERENCY_NONE                  31u
 #define MALI_REG_MCU_CONTROL                 0x700u
 #define MALI_REG_MCU_STATUS                  0x704u
+
+/* JOB & MMU interrupt registers */
+#define MALI_REG_JOB_IRQ_RAWSTAT             0x1000u
+#define MALI_REG_JOB_IRQ_CLEAR               0x1004u
+#define MALI_REG_JOB_IRQ_MASK                0x1008u
+#define MALI_REG_JOB_IRQ_STATUS              0x100Cu
+#define MALI_REG_MMU_IRQ_RAWSTAT             0x2000u
+#define MALI_REG_MMU_IRQ_CLEAR               0x2004u
+#define MALI_REG_MMU_IRQ_MASK                0x2008u
+#define MALI_REG_MMU_IRQ_STATUS              0x200Cu
+
+/* MMU Address Space register blocks (AS0..AS7, 0x40 stride from 0x2400) */
+#define MALI_REG_AS(n)                       (0x2400u + 0x40u * (uint32_t)(n))
+#define MALI_AS_TRANSTAB_LO                  0x00u
+#define MALI_AS_TRANSTAB_HI                  0x04u
+#define MALI_AS_MEMATTR_LO                   0x08u
+#define MALI_AS_MEMATTR_HI                   0x0Cu
+#define MALI_AS_LOCKADDR_LO                  0x10u
+#define MALI_AS_LOCKADDR_HI                  0x14u
+#define MALI_AS_COMMAND                      0x18u
+#define MALI_AS_FAULTSTATUS                  0x1Cu
+#define MALI_AS_FAULTADDRESS_LO              0x20u
+#define MALI_AS_FAULTADDRESS_HI              0x24u
+#define MALI_AS_STATUS                       0x28u
+#define MALI_AS_TRANSCFG_LO                  0x30u
+#define MALI_AS_TRANSCFG_HI                  0x34u
+
+#define MALI_AS_CMD_NOP                      0u
+#define MALI_AS_CMD_UPDATE                   1u
+#define MALI_AS_CMD_LOCK                     2u
+#define MALI_AS_CMD_UNLOCK                   3u
+#define MALI_AS_CMD_FLUSH_PT                 4u
+#define MALI_AS_CMD_FLUSH_MEM                5u
+#define MALI_AS_STATUS_ACTIVE                (1u << 0)
 
 /* GPU_IRQ_* bits */
 #define MALI_GPU_IRQ_FAULT                   (1u << 0)
@@ -103,6 +156,8 @@ extern "C" {
 #define MALI_GPU_CMD_NOP                     0x000u
 #define MALI_GPU_CMD_SOFT_RESET              0x101u
 #define MALI_GPU_CMD_HARD_RESET              0x201u
+/* FLUSH_CACHES (code 4): L2 clean+inv (3), LSC clean+inv (3), OTHER inv (2) */
+#define MALI_GPU_CMD_FLUSH_L2_LSC            0x23304u
 
 /* GPU_STATUS bits */
 #define MALI_GPU_STATUS_ACTIVE               (1u << 0)
@@ -112,7 +167,11 @@ extern "C" {
 #define MALI_GPU_STATUS_PROTECTED_ACTIVE     (1u << 4)
 #define MALI_GPU_STATUS_PROTECTED_READY      (1u << 5)
 
-/* MCU_STATUS values */
+/* MCU_CONTROL requests & MCU_STATUS values */
+#define MALI_MCU_REQ_DISABLE                 0u
+#define MALI_MCU_REQ_ENABLE                  1u
+#define MALI_MCU_REQ_AUTO                    2u
+
 #define MALI_MCU_STATUS_DISABLED             0u
 #define MALI_MCU_STATUS_ENABLED              1u
 #define MALI_MCU_STATUS_HALT                 2u
@@ -122,6 +181,380 @@ extern "C" {
 #define MALI_EXYNOS_PD_CONFIG_OFF            0x00u
 #define MALI_EXYNOS_PD_STATUS_OFF            0x04u
 #define MALI_EXYNOS_PD_DEFAULT_PWR_MASK      0x01u
+
+/* ==========================================================================
+ * 1b. ARMv8 / LPAE 4-Level Page Table & GPU Virtual Address Layout
+ * ========================================================================== */
+
+#define MALI_GPU_PAGE_SIZE                   4096u
+#define MALI_GPU_PAGE_SHIFT                  12u
+#define MALI_GPU_PAGE_MASK                   0xFFFULL
+
+/*
+ * CSF MEMATTR table (8 x 1-byte entries, selected by PTE bits [4:2]):
+ *   0: 0x88 WB GPU cache policy
+ *   1: 0x8F WB allocating
+ *   2: 0x8D write-allocate
+ *   3: 0x88 outer WB
+ *   4: 0x8D outer write-allocate
+ *   5: 0x4C non-cacheable
+ *   6: 0x08 shared with host
+ */
+#define MALI_MEMATTR_TABLE                   0x00084C8D888D8F88ULL
+#define MALI_ATTR_CACHED                     0u
+#define MALI_ATTR_NON_CACHEABLE              5u
+#define MALI_ATTR_SHARED                     6u
+
+/* AArch64 4 KiB granule (6), WB table walks (2 << 24), read-allocate (1 << 30) */
+#define MALI_TRANSCFG_VALUE                  (6ULL | (2ULL << 24) | (1ULL << 30))
+#define MALI_TRANSCFG_UNMAPPED               1ULL
+
+#define MALI_PTE_VALID_TABLE                 3ULL
+#define MALI_PTE_AF                          (1ULL << 10)
+#define MALI_PTE_SH_OS                       (2ULL << 8)  /* Outer shareable: coherent between tiler & shaders */
+#define MALI_PTE_RW                          (1ULL << 6)  /* AP = 01 */
+#define MALI_PTE_RO                          (3ULL << 6)  /* AP = 11 */
+#define MALI_PTE_NX                          (1ULL << 54) /* Execute-never */
+#define MALI_PTE_ADDR_MASK                   0x0000FFFFFFFFF000ULL
+
+/* GPU virtual address partitioning (software-chosen VAs, NOT board physical addresses) */
+#define MALI_SHARED_IFACE_VA                 0x04000000u /* Fixed by Mali CSF firmware ABI */
+#define MALI_MCU_ZONE_VA                     0x05400000u /* AS0 MCU-visible (<28-bit) suspend/user I/O zone */
+#define MALI_MCU_ZONE_SIZE                   0x00040000u /* 256 KiB: suspend buffer + queue user I/O + fwlog */
+#define MALI_AS1_KVM_VA                      0x800000000000ULL /* AS1 kernel-half VA for CSG0 ring & seqno */
+#define MALI_USER_WIN_START_VA               0x000100000000ULL /* 4 GiB */
+#define MALI_USER_WIN_SIZE                   0x000100000000ULL /* 4 GiB per client */
+#define MALI_USER_WIN_COUNT                  64u               /* 64 x 4 GiB = 0x1_0000_0000..0x41_0000_0000 (<2^39) */
+
+/*
+ * Encode Mali AS_LOCKADDR for locking/flushing [va, va + len) in a 48-bit AS.
+ * Hardware takes `aligned_base | (log2(aligned_size) - 1)` with region_width in [11..47]
+ * (i.e. 4 KiB to full 256 TiB 48-bit space).
+ */
+static inline uint64_t
+mali_g710_as_lockaddr(uint64_t va, uint64_t len)
+{
+	if (len == 0u || va + len < va) {
+		return 47ULL; /* full 48-bit space */
+	}
+	uint64_t start = va & ~MALI_GPU_PAGE_MASK;
+	uint64_t end   = (va + len + MALI_GPU_PAGE_MASK) & ~MALI_GPU_PAGE_MASK;
+	if (end <= start) {
+		return 47ULL;
+	}
+	uint64_t diff = start ^ (end - 1ULL);
+	uint32_t width = 12u; /* minimum 4 KiB -> bits [11:0], field = 11 */
+	while (width < 48u && (diff >> width) != 0ULL) {
+		width++;
+	}
+	if (width >= 48u) {
+		return 47ULL;
+	}
+	uint64_t mask = ~((1ULL << width) - 1ULL);
+	return (start & mask) | (uint64_t)(width - 1u);
+}
+
+/* ==========================================================================
+ * 1c. Mali CSF Shared Firmware Interface (GLB / CSG / CS) & Ring Instructions
+ * ========================================================================== */
+
+#define MALI_USER_DOORBELL                   1u
+
+/* Global control block (word indices at SHARED_IFACE_VA) */
+#define MALI_GLB_VERSION_W                   0u
+#define MALI_GLB_FEATURES_W                  1u
+#define MALI_GLB_INPUT_VA_W                  2u
+#define MALI_GLB_OUTPUT_VA_W                 3u
+#define MALI_GLB_GROUP_NUM_W                 4u
+#define MALI_GLB_GROUP_STRIDE_W              5u
+#define MALI_GROUP_CONTROL_0                 0x1000u
+
+/* Global input / output byte offsets */
+#define MALI_GLB_REQ                         0x00u
+#define MALI_GLB_ACK                         0x00u
+#define MALI_GLB_ACK_IRQ_MASK                0x04u
+#define MALI_GLB_DB_REQ                      0x08u
+#define MALI_GLB_DB_ACK                      0x08u
+#define MALI_GLB_PROGRESS_TIMER              0x10u
+#define MALI_GLB_FATAL_STATUS                0x10u
+#define MALI_GLB_PWROFF_TIMER                0x14u
+#define MALI_GLB_ALLOC_EN_LO                 0x18u
+#define MALI_GLB_ALLOC_EN_HI                 0x1Cu
+
+#define MALI_GLB_REQ_CFG_PROGRESS_TIMER      (1u << 1)
+#define MALI_GLB_REQ_CFG_ALLOC_EN            (1u << 2)
+#define MALI_GLB_REQ_CFG_PWROFF_TIMER        (1u << 3)
+#define MALI_GLB_REQ_PING                    (1u << 8)
+
+/* Group control, input, output byte offsets */
+#define MALI_GROUP_FEATURES                  0x00u
+#define MALI_GROUP_INPUT_VA                  0x04u
+#define MALI_GROUP_OUTPUT_VA                 0x08u
+#define MALI_GROUP_SUSPEND_SIZE              0x0Cu
+#define MALI_GROUP_STREAM_NUM                0x14u
+#define MALI_GROUP_STREAM_STRIDE             0x18u
+#define MALI_STREAM_CONTROL_0                0x40u
+
+#define MALI_CSG_REQ                         0x00u
+#define MALI_CSG_ACK                         0x00u
+#define MALI_CSG_ACK_IRQ_MASK                0x04u
+#define MALI_CSG_DB_REQ                      0x08u
+#define MALI_CSG_DB_ACK                      0x08u
+#define MALI_CSG_IRQ_ACK                     0x0Cu /* input */
+#define MALI_CSG_IRQ_REQ                     0x0Cu /* output */
+#define MALI_CSG_ALLOW_COMPUTE_LO            0x20u
+#define MALI_CSG_ALLOW_COMPUTE_HI            0x24u
+#define MALI_CSG_ALLOW_FRAGMENT_LO           0x28u
+#define MALI_CSG_ALLOW_FRAGMENT_HI           0x2Cu
+#define MALI_CSG_ALLOW_OTHER                 0x30u
+#define MALI_CSG_EP_REQ_LO                   0x34u
+#define MALI_CSG_EP_REQ_HI                   0x38u
+#define MALI_CSG_SUSPEND_BUF_LO              0x40u
+#define MALI_CSG_SUSPEND_BUF_HI              0x44u
+#define MALI_CSG_CONFIG                      0x50u
+
+#define MALI_CSG_STATE_MASK                  0x7u
+#define MALI_CSG_STATE_TERMINATE             0u
+#define MALI_CSG_STATE_START                 1u
+#define MALI_CSG_REQ_EP_CFG                  (1u << 4)
+#define MALI_CSG_REQ_STATUS_UPDATE           (1u << 5)
+#define MALI_CSG_SYNC_UPDATE                 (1u << 28)
+#define MALI_CSG_REQ_IDLE                    (1u << 29)
+
+/* Command stream control, input, output byte offsets */
+#define MALI_STREAM_FEATURES                 0x00u
+#define MALI_STREAM_INPUT_VA                 0x04u
+#define MALI_STREAM_OUTPUT_VA                0x08u
+
+#define MALI_CS_REQ                          0x00u
+#define MALI_CS_ACK                          0x00u
+#define MALI_CS_CONFIG                       0x04u
+#define MALI_CS_ACK_IRQ_MASK                 0x0Cu
+#define MALI_CS_BASE_LO                      0x10u
+#define MALI_CS_BASE_HI                      0x14u
+#define MALI_CS_SIZE                         0x18u
+#define MALI_CS_USER_INPUT_LO                0x30u
+#define MALI_CS_USER_INPUT_HI                0x34u
+#define MALI_CS_USER_OUTPUT_LO               0x38u
+#define MALI_CS_USER_OUTPUT_HI               0x3Cu
+
+#define MALI_CS_STATUS_CMD_PTR_LO            0x40u
+#define MALI_CS_STATUS_CMD_PTR_HI            0x44u
+#define MALI_CS_STATUS_WAIT                  0x48u
+#define MALI_CS_STATUS_BLOCKED               0x60u
+#define MALI_CS_FAULT                        0x80u
+#define MALI_CS_FATAL                        0x84u
+#define MALI_CS_FAULT_INFO_LO                0x88u
+#define MALI_CS_FAULT_INFO_HI                0x8Cu
+#define MALI_CS_FATAL_INFO_LO                0x90u
+#define MALI_CS_FATAL_INFO_HI                0x94u
+
+#define MALI_CS_STATE_MASK                   0x7u
+#define MALI_CS_STATE_START                  1u
+#define MALI_CS_REQ_IDLE_BITS                ((1u << 8) | (1u << 10) | (1u << 12))
+#define MALI_CS_TILER_OOM_BIT                (1u << 26)
+#define MALI_CS_FAULT_BIT                    (1u << 30)
+#define MALI_CS_FATAL_BIT                    (1u << 31)
+
+/* Queue user input/output pages */
+#define MALI_CS_USER_INSERT                  0x00u /* 64-bit byte offset */
+#define MALI_CS_USER_EXTRACT                 0x00u /* 64-bit byte offset */
+#define MALI_CS_USER_ACTIVE                  0x08u /* 32-bit active flag */
+
+/* CSF ringbuffer 64-bit instruction encoders (Valhall v10 ISA) */
+static inline uint64_t
+mali_csf_nop(void)
+{
+	return 0ULL;
+}
+
+static inline uint64_t
+mali_csf_move48(uint32_t reg, uint64_t imm48)
+{
+	return (1ULL << 56) | ((uint64_t)(reg & 0xFFu) << 48) | (imm48 & 0xFFFFFFFFFFFFULL);
+}
+
+static inline uint64_t
+mali_csf_move32(uint32_t reg, uint32_t imm32)
+{
+	return (2ULL << 56) | ((uint64_t)(reg & 0xFFu) << 48) | (uint64_t)imm32;
+}
+
+static inline uint64_t
+mali_csf_wait(uint32_t sb_mask)
+{
+	return (3ULL << 56) | ((uint64_t)(sb_mask & 0xFFu) << 16);
+}
+
+static inline uint64_t
+mali_csf_call(uint32_t addr_reg, uint32_t len_reg)
+{
+	return (32ULL << 56) | ((uint64_t)(addr_reg & 0xFFu) << 40) | ((uint64_t)(len_reg & 0xFFu) << 32);
+}
+
+static inline uint64_t
+mali_csf_req_resource(uint32_t res_mask)
+{
+	return (34ULL << 56) | (uint64_t)(res_mask & 0xFu);
+}
+
+/* SYNC_ADD64 [addr_reg] += val_reg, scope CSG (2 << 1 -> raises CSG SYNC_UPDATE + JOB IRQ) */
+static inline uint64_t
+mali_csf_sync_add64_csg(uint32_t addr_reg, uint32_t val_reg)
+{
+	return (51ULL << 56) | ((uint64_t)(addr_reg & 0xFFu) << 40) | ((uint64_t)(val_reg & 0xFFu) << 32) | (2ULL << 1);
+}
+
+/* 30-bit Ring-0 fence sequence wrap comparison matching NamiAccelerator.cpp */
+#define MALI_FENCE_SEQ_MASK                  0x3FFFFFFFu
+#define MALI_FENCE_SEQ_SHIFT                 2u
+
+static inline bool
+mali_g710_fence_seq_done(uint32_t completed_seq, uint32_t fence)
+{
+	uint32_t fseq = fence & MALI_FENCE_SEQ_MASK;
+	if (fseq == 0u) {
+		return true;
+	}
+	uint32_t cseq = completed_seq & MALI_FENCE_SEQ_MASK;
+	return (int32_t)((cseq - fseq) << MALI_FENCE_SEQ_SHIFT) >= 0;
+}
+
+/* ==========================================================================
+ * 1d. Mali CSF Firmware Binary Image Parser (Pure-C, Host-Testable)
+ * ========================================================================== */
+
+#define MALI_FW_MAGIC                        0xC3F13A6Eu
+#define MALI_FW_HEADER_SIZE                  0x14u
+#define MALI_FW_ENTRY_IFACE                  0u
+#define MALI_FW_ENTRY_CONFIG                 1u
+#define MALI_FW_ENTRY_FUTF_TEST              2u
+#define MALI_FW_ENTRY_TRACE_BUFFER           3u
+#define MALI_FW_ENTRY_TIMELINE_METADATA      4u
+#define MALI_FW_ENTRY_BUILD_INFO             6u
+
+#define MALI_FW_IF_READ                      (1u << 0)
+#define MALI_FW_IF_WRITE                     (1u << 1)
+#define MALI_FW_IF_EXECUTE                   (1u << 2)
+#define MALI_FW_IF_CACHE(f)                  (((f) >> 3) & 3u)
+#define MALI_FW_IF_PROTECTED                 (1u << 5)
+#define MALI_FW_IF_SHARED                    (1u << 30)
+#define MALI_FW_IF_ZERO                      (1u << 31)
+
+struct mali_g710_fw_header {
+	uint32_t magic;
+	uint8_t  minor;
+	uint8_t  major;
+	uint32_t git_hash;
+	uint32_t entries_end;
+};
+
+struct mali_g710_fw_entry {
+	uint8_t  type;
+	uint8_t  size;
+	uint16_t flags;
+	uint32_t offset;       /* byte offset of entry header inside firmware image */
+	uint32_t payload_off;  /* offset + 4 */
+	uint32_t payload_len;  /* size - 4 */
+};
+
+struct mali_g710_fw_iface {
+	uint32_t flags;
+	uint32_t va_start;
+	uint32_t va_end;
+	uint32_t data_start;
+	uint32_t data_end;
+	uint32_t va_size;
+	uint32_t data_size;
+	uint8_t  cache_mode;
+	bool     is_protected;
+};
+
+static inline uint32_t
+mali_g710_le32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline bool
+mali_g710_fw_parse_header(const uint8_t *fw, size_t fw_size, struct mali_g710_fw_header *out)
+{
+	if (fw == NULL || out == NULL || fw_size < MALI_FW_HEADER_SIZE) {
+		return false;
+	}
+	memset(out, 0, sizeof(*out));
+	out->magic       = mali_g710_le32(fw + 0x00u);
+	out->minor       = fw[0x04u];
+	out->major       = fw[0x05u];
+	out->git_hash    = mali_g710_le32(fw + 0x08u);
+	out->entries_end = mali_g710_le32(fw + 0x10u);
+
+	if (out->magic != MALI_FW_MAGIC) {
+		return false;
+	}
+	if (out->major != 0u || out->minor < 2u || out->minor > 4u) {
+		return false;
+	}
+	if (out->entries_end < MALI_FW_HEADER_SIZE || out->entries_end > fw_size) {
+		return false;
+	}
+	return true;
+}
+
+static inline bool
+mali_g710_fw_next_entry(const uint8_t *fw, uint32_t entries_end, uint32_t *cursor,
+    struct mali_g710_fw_entry *out)
+{
+	if (fw == NULL || cursor == NULL || out == NULL) {
+		return false;
+	}
+	uint32_t off = *cursor;
+	if (off < MALI_FW_HEADER_SIZE || off >= entries_end || entries_end - off < 4u) {
+		return false;
+	}
+	uint32_t hdr = mali_g710_le32(fw + off);
+	uint8_t  sz  = (uint8_t)((hdr >> 8) & 0xFFu);
+	if (sz < 4u || (uint32_t)sz > entries_end - off) {
+		return false;
+	}
+	out->type        = (uint8_t)(hdr & 0xFFu);
+	out->size        = sz;
+	out->flags       = (uint16_t)((hdr >> 16) & 0xFFFFu);
+	out->offset      = off;
+	out->payload_off = off + 4u;
+	out->payload_len = (uint32_t)sz - 4u;
+	*cursor          = off + (uint32_t)sz;
+	return true;
+}
+
+static inline bool
+mali_g710_fw_decode_iface(const uint8_t *fw, size_t fw_size,
+    const struct mali_g710_fw_entry *ent, struct mali_g710_fw_iface *out)
+{
+	if (fw == NULL || ent == NULL || out == NULL || ent->type != MALI_FW_ENTRY_IFACE ||
+	    ent->payload_len < 20u) {
+		return false;
+	}
+	const uint8_t *p = fw + ent->payload_off;
+	out->flags        = mali_g710_le32(p + 0u);
+	out->va_start     = mali_g710_le32(p + 4u);
+	out->va_end       = mali_g710_le32(p + 8u);
+	out->data_start   = mali_g710_le32(p + 12u);
+	out->data_end     = mali_g710_le32(p + 16u);
+	out->cache_mode   = (uint8_t)MALI_FW_IF_CACHE(out->flags);
+	out->is_protected = ((out->flags & MALI_FW_IF_PROTECTED) != 0u);
+
+	if (out->va_end < out->va_start || out->data_end < out->data_start ||
+	    out->data_end > fw_size || ((out->va_start | out->va_end) & (MALI_GPU_PAGE_SIZE - 1u)) != 0u) {
+		return false;
+	}
+	out->va_size   = out->va_end - out->va_start;
+	out->data_size = out->data_end - out->data_start;
+	if (!out->is_protected && out->data_size > out->va_size) {
+		return false;
+	}
+	return true;
+}
 
 /* ==========================================================================
  * 2. Bitfield & Hardware Feature Decoders
@@ -385,6 +818,10 @@ struct mali_g710_fdt_info {
 	uint32_t pmu_status_reg_off; /* optional DT `gpu_pmu_status_reg_offset` */
 	uint32_t pmu_pwr_mask;       /* DT `gpu_pmu_status_local_pwr_mask` (default 1) */
 
+	/* Optional DT `l2-hash-values` (zuma/GS301 only; absent on GS201 so left untouched) */
+	bool     has_l2_hash;
+	uint32_t l2_hash_values[3];
+
 	/* Optional GS201 DVFS / clock metadata from DT */
 	uint32_t gpu0_cmu_cal_id;
 	uint32_t gpu1_cmu_cal_id;
@@ -598,6 +1035,19 @@ mali_g710_discover_fdt(struct mali_g710_fdt_info *out)
 	(void)mali_g710_get_irq_any(gpu_node, "JOB", "gpu_job", "job", 0u, &out->irq_job);
 	(void)mali_g710_get_irq_any(gpu_node, "MMU", "gpu_mmu", "mmu", 1u, &out->irq_mmu);
 	(void)mali_g710_get_irq_any(gpu_node, "GPU", "gpu_gpu", "gpu", 2u, &out->irq_gpu);
+
+	/* Optional L2 slice hash override (present on zuma/GS301, absent on GS201). */
+	if (nami_fdt_u32_count(gpu_node, "l2-hash-values") >= 3u) {
+		uint32_t h0 = 0u, h1 = 0u, h2 = 0u;
+		if (nami_fdt_get_u32_index(gpu_node, "l2-hash-values", 0u, &h0) &&
+		    nami_fdt_get_u32_index(gpu_node, "l2-hash-values", 1u, &h1) &&
+		    nami_fdt_get_u32_index(gpu_node, "l2-hash-values", 2u, &h2)) {
+			out->has_l2_hash       = true;
+			out->l2_hash_values[0] = h0;
+			out->l2_hash_values[1] = h1;
+			out->l2_hash_values[2] = h2;
+		}
+	}
 
 	/* Optional Exynos PMU / DVFS metadata properties. */
 	out->pmu_pwr_mask = MALI_EXYNOS_PD_DEFAULT_PWR_MASK;

@@ -53,10 +53,11 @@ Nothing from Apple's iOS, Google's images, or Qualcomm's firmware is included in
   `kexts/soc/exynos/ExynosSoC/` (ACPM mailbox client [MIT], PMU/SMC reboot, S3C WDT, Exynos USI/SPI,
   Synopsys DWC3 gadget [APSL-2.0]), `kexts/soc/exynos/ExynosDisplayDECON/` (DECON0/DPP0/DSIM0 scanout &
   DSI host), `kexts/periph/panel/NamiPanelS6E3HC4/`, `kexts/periph/pmic/NamiPMICMax77759/` (MAX77759 FG &
-  charger [APSL-2.0]), and `kexts/periph/touch/NamiTouchSynapticsTCM/` (Synaptics S3908 TCM v1 SPI touch
-  [APSL-2.0 / MIT]).
-- **Mesa / Freedreno / Turnip** (MIT): Mesa 25.0.7 NIR / ir3 shader compiler backend and Freedreno layout/ISA
-  libraries used by `metal/` for Adreno 620.
+  charger [APSL-2.0]), `kexts/periph/touch/NamiTouchSynapticsTCM/` (Synaptics S3908 TCM v1 SPI touch
+  [APSL-2.0 / MIT]), and the Mali-G710 Valhall v10 Metal backend (`metal/mali/{c_api_mali.cpp,compile_mali.c,compile_mali.h,blit_shaders.h}` -> `NamiMetalMali.bundle`, MIT).
+- **Mesa / Freedreno / Turnip / Panfrost** (MIT): Mesa 25.0.7 NIR / ir3 shader compiler backend and Freedreno
+  layout/ISA libraries used by `metal/` for Adreno 620, and Mesa 26.2.6 Panfrost / Bifrost / Valhall shader
+  compiler backend used by `metal/mali/` (`NamiMetalMali.bundle`) for Mali-G710.
 - **iauth** (tiann, <https://github.com/tiann/iauth>, GPL-3.0-or-later): standalone on-device Absinthe/NAC
   daemon design and iCloud/Settings/Sign-Out ObjC compatibility hooks adapted into `phone/store/naminacd.mm`
   and `phone/store/sweet_icloud_shim.m`, and Store SAP session and helper code adapted into

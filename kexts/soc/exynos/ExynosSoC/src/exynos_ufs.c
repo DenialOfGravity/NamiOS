@@ -118,7 +118,7 @@
 
 #define UFS_BLOCK               4096u
 #define BOUNCE_SIZE             (256u << 10)    /* 256 KiB bounce */
-#define PRDT_MAX                32u
+#define PRDT_MAX                64u             /* 64 * 4 KiB = 256 KiB (matches GS201 VS_TX/RXPRDT=0xc) */
 #define PRDT_STRIDE_STD         16u
 #define PRDT_STRIDE_FMP         128u
 #define DESC_PAGE_SIZE          16384u
@@ -563,8 +563,9 @@ eufs_scsi_locked_ex(uint8_t lun, const uint8_t *cdb, size_t cdb_len,
 			if (take > seg_len) {
 				take = seg_len;
 			}
-			if (take > (256u << 10)) {
-				take = (256u << 10);
+			if (take > UFS_BLOCK) {
+				/* GS201 ABL sets VS_TXPRDT/RXPRDT_ENTRY_SIZE=0xc (1<<12 = 4 KiB per PRDT entry). */
+				take = UFS_BLOCK;
 			}
 			struct exynos_prdt_ent *pe =
 			    (struct exynos_prdt_ent *)(ucd_prdt + (size_t)prdt_n * stride);
@@ -857,8 +858,51 @@ eufs_diag_level2_hci_vs(void)
 	return (hce & HCE_EN) && (hcs & HCS_DP) && (hcs & HCS_UTRLRDY) && (dbr == 0u);
 }
 
+static uint32_t
+eufs_crc32_ieee(const uint8_t *buf, size_t len)
+{
+	uint32_t crc = 0xffffffffu;
+	for (size_t i = 0; i < len; i++) {
+		crc ^= (uint32_t)buf[i];
+		for (unsigned b = 0; b < 8u; b++) {
+			crc = (crc & 1u) ? ((crc >> 1) ^ 0xedb88320u) : (crc >> 1);
+		}
+	}
+	return ~crc;
+}
+
+static bool
+eufs_all_zero(const uint8_t *buf, size_t len)
+{
+	for (size_t i = 0; i < len; i++) {
+		if (buf[i] != 0u) {
+			return false;
+		}
+	}
+	return true;
+}
+
 static void
-eufs_diag_level3_gpt_ro(void)
+eufs_dump_hex_block(const char *tag, uint32_t idx, const uint8_t *buf, size_t len)
+{
+	static const char hex[] = "0123456789abcdef";
+	char line[65];
+	for (size_t off = 0; off < len; off += 32u) {
+		size_t n = len - off;
+		if (n > 32u) {
+			n = 32u;
+		}
+		for (size_t j = 0; j < n; j++) {
+			line[j * 2u]      = hex[buf[off + j] >> 4];
+			line[j * 2u + 1u] = hex[buf[off + j] & 0xfu];
+		}
+		line[n * 2u] = '\0';
+		printf("GPTDUMP %s %u %zu %s\n", tag, idx, off, line);
+	}
+}
+
+static void
+eufs_diag_level3_gpt_ro(bool dump_raw)
 {
 	uint32_t cap = eufs_rd(REG_CAP);
 	bool force_32bit = ((cap & CAP_64AS) == 0u);
@@ -1104,6 +1148,75 @@ eufs_diag_level3_gpt_ro(void)
 				    i, pname, (unsigned long long)flba, (unsigned long long)llba,
 				    (unsigned long long)mib, (unsigned long long)attrs);
 			}
+			if (dump_raw) {
+				uint32_t pri_ent_crc = eufs_crc32_ieee(ents, (size_t)nent * esz);
+				bool pri_tail_zero = eufs_all_zero(ents + (size_t)nent * esz,
+				    (size_t)ent_blks * UFS_BLOCK - (size_t)nent * esz);
+				printf("GPTDUMP_BEGIN nent=%u esz=%u ent_blks=%u alt_lba=%llu\n",
+				    nent, esz, ent_blks, (unsigned long long)alt_lba);
+				for (uint32_t i = 0; i < max_e; i++) {
+					eufs_dump_hex_block("ENT", i, ents + (size_t)i * esz, esz);
+					if ((i & 3u) == 3u) {
+						nami_kpi_sleep_ms(15u);
+					}
+				}
+				/* Re-read LBA 0 (MBR), LBA 1 (Primary HDR), and Backup GPT */
+				uint8_t rd0[10] = { 0x28u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u, 0u };
+				int rc0 = eufs_scsi_locked_ex(0u, rd0, sizeof(rd0), UFS_BLOCK, 2, false, &ocs, rhdr);
+				if (rc0 == 0) {
+					const uint8_t *mbr = (const uint8_t *)eufs.bounce_kva;
+					printf("GPTDUMP MBR_META boot_zero=%u tail_zero=%u crc=0x%08x\n",
+					    eufs_all_zero(mbr, 446u) ? 1u : 0u,
+					    eufs_all_zero(mbr + 512u, UFS_BLOCK - 512u) ? 1u : 0u,
+					    eufs_crc32_ieee(mbr, UFS_BLOCK));
+					eufs_dump_hex_block("MBR", 0u, mbr + 446u, 66u);
+				}
+				int rc1 = eufs_scsi_locked_ex(0u, rd10, sizeof(rd10), UFS_BLOCK, 2, false, &ocs, rhdr);
+				if (rc1 == 0) {
+					const uint8_t *ph = (const uint8_t *)eufs.bounce_kva;
+					printf("GPTDUMP PRI_HDR_META pad_zero=%u crc=0x%08x\n",
+					    eufs_all_zero(ph + 92u, UFS_BLOCK - 92u) ? 1u : 0u,
+					    eufs_crc32_ieee(ph, UFS_BLOCK));
+					eufs_dump_hex_block("PRI_HDR", 0u, ph, 96u);
+				}
+				uint8_t rdb[10] = {
+					0x28u, 0u,
+					(uint8_t)(alt_lba >> 24), (uint8_t)(alt_lba >> 16),
+					(uint8_t)(alt_lba >> 8), (uint8_t)alt_lba,
+					0u, 0u, 1u, 0u,
+				};
+				uint64_t bak_ent_lba = 0ULL;
+				int rcb = eufs_scsi_locked_ex(0u, rdb, sizeof(rdb), UFS_BLOCK, 2, false, &ocs, rhdr);
+				if (rcb == 0) {
+					const uint8_t *bh = (const uint8_t *)eufs.bounce_kva;
+					bak_ent_lba = le64_rd(bh + 72u);
+					printf("GPTDUMP BAK_HDR_META pad_zero=%u crc=0x%08x bak_ent_lba=%llu\n",
+					    eufs_all_zero(bh + 92u, UFS_BLOCK - 92u) ? 1u : 0u,
+					    eufs_crc32_ieee(bh, UFS_BLOCK),
+					    (unsigned long long)bak_ent_lba);
+					eufs_dump_hex_block("BAK_HDR", 0u, bh, 96u);
+				}
+				uint32_t bak_ent_crc = 0u;
+				bool bak_tail_zero = false;
+				if (bak_ent_lba != 0ULL) {
+					uint8_t rdbe[10] = {
+						0x28u, 0u,
+						(uint8_t)(bak_ent_lba >> 24), (uint8_t)(bak_ent_lba >> 16),
+						(uint8_t)(bak_ent_lba >> 8), (uint8_t)bak_ent_lba,
+						0u, (uint8_t)(ent_blks >> 8), (uint8_t)ent_blks, 0u,
+					};
+					if (eufs_scsi_locked_ex(0u, rdbe, sizeof(rdbe), ent_blks * UFS_BLOCK, 2, false, &ocs, rhdr) == 0) {
+						const uint8_t *be = (const uint8_t *)eufs.bounce_kva;
+						bak_ent_crc = eufs_crc32_ieee(be, (size_t)nent * esz);
+						bak_tail_zero = eufs_all_zero(be + (size_t)nent * esz,
+						    (size_t)ent_blks * UFS_BLOCK - (size_t)nent * esz);
+					}
+				}
+				printf("GPTDUMP_END pri_ent_crc=0x%08x pri_tail_zero=%u bak_ent_crc=0x%08x bak_tail_zero=%u\n",
+				    pri_ent_crc, pri_tail_zero ? 1u : 0u,
+				    bak_ent_crc, bak_tail_zero ? 1u : 0u);
+				nami_kpi_sleep_ms(3000u);
+			}
 		} else {
 			printf("NAMI UFSPROBE[L3]: READ(10) GPT entries failed rc=%d ocs=%#x\n", rc, ocs);
 		}
@@ -1148,7 +1261,7 @@ eufs_diag_thread(void *arg, __unused wait_result_t wr)
 		goto maybe_reboot;
 	}
 
-	eufs_diag_level3_gpt_ro();
+	eufs_diag_level3_gpt_ro(level >= 4u);
 
 maybe_reboot:
 	{
@@ -1208,9 +1321,22 @@ eufs_probe(__unused void *ctx, struct nami_blkdev_info *info_out)
 		    (unsigned long long)eufs.fdt.hci_pa, hce, hcs);
 		return ENXIO;
 	}
-	if (eufs_rd(REG_UTRLDBR) != 0u) {
-		printf("NAMI EXYNOS UFS: requests still pending in UTRLDBR\n");
-		return EBUSY;
+	uint32_t dbr = eufs_rd(REG_UTRLDBR);
+	if (dbr != 0u) {
+		printf("NAMI EXYNOS UFS: clearing stale UTRLDBR=%#x from prior stage\n", dbr);
+		eufs_wr(REG_UTRLCLR, eufs.fdt.is_exynos ? dbr : ~dbr);
+		for (uint32_t w = 0; w < 50u && eufs_rd(REG_UTRLDBR) != 0u; w++) {
+			nami_kpi_sleep_ms(1u);
+		}
+		if (eufs_rd(REG_UTRLDBR) != 0u) {
+			eufs_wr(REG_UTRLRSR, 0u);
+			nami_kpi_sleep_ms(2u);
+		}
+		if (eufs_rd(REG_UTRLDBR) != 0u) {
+			printf("NAMI EXYNOS UFS: requests still pending in UTRLDBR (%#x)\n",
+			    eufs_rd(REG_UTRLDBR));
+			return EBUSY;
+		}
 	}
 
 	if (eufs.vs_regs != 0) {

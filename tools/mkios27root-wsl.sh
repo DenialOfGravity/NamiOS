@@ -219,8 +219,15 @@ if [ -d "$PRESTRIPPED_DSC" ] && [ -f "$PRESTRIPPED_DSC/dyld_shared_cache_arm64e"
 			"$SYS_SRC/" "$R/private/preboot/Cryptexes/OS/"
 	fi
 	mkdir -p "$R/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld"
-	cp -a "$PRESTRIPPED_DSC"/dyld_shared_cache_arm64e* \
+	chmod 0755 "$R/private/preboot/Cryptexes" "$R/private/preboot/Cryptexes/OS" \
+		"$R/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld"
+	# Dereference symlinks (-L) so host-deduplicated PRESTRIPPED_DSC subcaches become real files in APFS.
+	cp -RLp "$PRESTRIPPED_DSC"/dyld_shared_cache_arm64e* \
 		"$R/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld/"
+	if find "$R/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld" -maxdepth 1 -type l | grep -q .; then
+		echo "ERROR: symlink left inside com.apple.dyld!" >&2
+		exit 1
+	fi
 	if [ "$IS_ROOT" -eq 1 ]; then
 		chown -R 0:0 "$R/private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld"
 	fi
@@ -320,6 +327,7 @@ PYEOF
 say "7. Hard-linking DSC and Cryptex-only files to root paths"
 dsc_rel="private/preboot/Cryptexes/OS/System/Library/Caches/com.apple.dyld"
 mkdir -p "$R/System/Library/Caches/com.apple.dyld"
+chmod 0755 "$R/System/Library/Caches/com.apple.dyld"
 for f in "$R/$dsc_rel"/*; do
 	ln -f "$f" "$R/System/Library/Caches/com.apple.dyld/${f##*/}"
 done

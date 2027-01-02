@@ -36,7 +36,9 @@
 extern void nami_hid_key_phys(int key, int down);
 
 #define EXYNOS_GPIO_MAX_CTRL    16u
+#define EXYNOS_GPIO_MAX_BANKS   24u
 #define EXYNOS_GPIO_MAP_SIZE    0x1000u
+#define EXYNOS_GPIO_BANK_STRIDE 0x20u
 
 /* Standard Samsung Exynos GPIO bank register offsets. */
 #define EXYNOS_GPIO_CON         0x00u   /* 4 bits per pin: 0=in, 1=out, 2..15=func */
@@ -51,8 +53,16 @@ struct exynos_gpio_ctrl {
 	const char *label;
 };
 
+struct exynos_gpio_bank {
+	struct exynos_gpio_ctrl *parent;
+	uint32_t                 bank_off;
+	uint32_t                 phandle;
+};
+
 static struct exynos_gpio_ctrl egpio_ctrls[EXYNOS_GPIO_MAX_CTRL];
 static uint32_t egpio_ctrl_count;
+static struct exynos_gpio_bank egpio_banks[EXYNOS_GPIO_MAX_BANKS];
+static uint32_t egpio_bank_count;
 
 static vm_offset_t alive_d_va;
 static vm_offset_t alive_va;
@@ -190,6 +200,126 @@ static const struct nami_gpio_ops exynos_gpio_ops = {
 	.get_info = egpio_get_info,
 };
 
+/*
+ * Child-bank adapter: Exynos FDT `*-gpios = <&gpp24 3 flags>` references the
+ * child bank phandle with a raw pin index 0..7. Map raw pin indices to the
+ * parent controller's `(bank_off << 4) | bit` encoding transparently.
+ */
+static inline uint32_t
+egpio_bank_encode_pin(const struct exynos_gpio_bank *b, uint32_t pin)
+{
+	return (pin < 8u) ? ((b->bank_off << 4) | pin) : pin;
+}
+
+static bool
+egpio_bank_ready(void *ctx)
+{
+	struct exynos_gpio_bank *b = (struct exynos_gpio_bank *)ctx;
+	return b != NULL && egpio_ready(b->parent);
+}
+
+static int
+egpio_bank_config(void *ctx, uint32_t pin, uint32_t dir_flags, uint32_t pull,
+    uint32_t drive_ma, uint32_t func)
+{
+	struct exynos_gpio_bank *b = (struct exynos_gpio_bank *)ctx;
+	if (b == NULL) {
+		return EINVAL;
+	}
+	return egpio_config(b->parent, egpio_bank_encode_pin(b, pin),
+	    dir_flags, pull, drive_ma, func);
+}
+
+static int
+egpio_bank_read(void *ctx, uint32_t pin)
+{
+	struct exynos_gpio_bank *b = (struct exynos_gpio_bank *)ctx;
+	if (b == NULL) {
+		return -EINVAL;
+	}
+	return egpio_read(b->parent, egpio_bank_encode_pin(b, pin));
+}
+
+static int
+egpio_bank_write(void *ctx, uint32_t pin, int val)
+{
+	struct exynos_gpio_bank *b = (struct exynos_gpio_bank *)ctx;
+	if (b == NULL) {
+		return EINVAL;
+	}
+	return egpio_write(b->parent, egpio_bank_encode_pin(b, pin), val);
+}
+
+static int
+egpio_bank_get_info(void *ctx, uint32_t pin, struct nami_gpio_info *out)
+{
+	struct exynos_gpio_bank *b = (struct exynos_gpio_bank *)ctx;
+	if (b == NULL) {
+		return EINVAL;
+	}
+	return egpio_get_info(b->parent, egpio_bank_encode_pin(b, pin), out);
+}
+
+static const struct nami_gpio_ops exynos_gpio_bank_ops = {
+	NAMI_OPS_INIT(NAMI_GPIO_OPS_ABI_VERSION, struct nami_gpio_ops),
+	.name     = "exynos-pinctrl-bank",
+	.ready    = egpio_bank_ready,
+	.config   = egpio_bank_config,
+	.read     = egpio_bank_read,
+	.write    = egpio_bank_write,
+	.get_info = egpio_bank_get_info,
+};
+
+static bool
+egpio_want_child_bank(const char *nm)
+{
+	if (nm == NULL) {
+		return false;
+	}
+	/* Peripheral-facing banks: PERIC1 (gpp20..27), PERIC0 hsi2c8 (gpp16), HSI2 (gph*), ALIVE keys/IRQs */
+	return strncmp(nm, "gpp2", 4) == 0 ||
+	    strcmp(nm, "gpp16") == 0 ||
+	    strncmp(nm, "gph", 3) == 0 ||
+	    strcmp(nm, "gpa7") == 0 ||
+	    strcmp(nm, "gpa8") == 0 ||
+	    strcmp(nm, "gpa10") == 0;
+}
+
+static void
+egpio_register_child_banks(nami_fdt_node_t parent_node, struct exynos_gpio_ctrl *parent_ctrl)
+{
+	if (parent_ctrl == NULL) {
+		return;
+	}
+	uint32_t bank_idx = 0u;
+	for (nami_fdt_node_t ch = nami_fdt_first_child(parent_node);
+	    ch != NAMI_FDT_NODE_INVALID;
+	    ch = nami_fdt_next_sibling(ch)) {
+		if (nami_fdt_get_prop(ch, "gpio-controller", NULL) == NULL) {
+			continue;
+		}
+		uint32_t bank_off = bank_idx * EXYNOS_GPIO_BANK_STRIDE;
+		bank_idx++;
+		const char *nm = nami_fdt_node_name(ch);
+		if (!egpio_want_child_bank(nm)) {
+			continue;
+		}
+		uint32_t ph = 0u;
+		if (!nami_fdt_get_u32(ch, "phandle", &ph) || ph == 0u) {
+			continue;
+		}
+		if (egpio_bank_count >= EXYNOS_GPIO_MAX_BANKS) {
+			break;
+		}
+		struct exynos_gpio_bank *b = &egpio_banks[egpio_bank_count++];
+		b->parent   = parent_ctrl;
+		b->bank_off = bank_off;
+		b->phandle  = ph;
+		/* pa=0 so parent controller keeps owning nami_gpio_find_by_pa(pa). */
+		(void)nami_gpio_register_controller(&exynos_gpio_bank_ops, b, 0ULL, ph);
+	}
+}
+
 static vm_offset_t
 egpio_add_controller(uint64_t pa, uint32_t phandle, const char *label)
 {
@@ -275,6 +405,7 @@ exynos_gpio_init_early(void)
 	}
 
 	static const char *const keys[] = {
+		"gpio_peric0",
 		"gpio_peric1",
 		"gpio_alive_d",
 		"gpio_alive",
@@ -292,9 +423,31 @@ exynos_gpio_init_early(void)
 			alive_va = va;
 		}
 	}
+
+	/* Second pass: register key child gpio-controller bank phandles (e.g. gpp16, gpp24, gpp25). */
+	if (nami_fdt_available()) {
+		for (nami_fdt_node_t n = nami_fdt_root();
+		    n != NAMI_FDT_NODE_INVALID;
+		    n = nami_fdt_next_node(n, NULL)) {
+			if (!nami_fdt_node_enabled(n) || !egpio_match_compatible(n)) {
+				continue;
+			}
+			uint64_t pa = 0;
+			if (!nami_fdt_get_reg(n, 0u, &pa, NULL) || pa == 0) {
+				continue;
+			}
+			for (uint32_t i = 0; i < egpio_ctrl_count; i++) {
+				if (egpio_ctrls[i].pa == pa) {
+					egpio_register_child_banks(n, &egpio_ctrls[i]);
+					break;
+				}
+			}
+		}
+	}
+
 	if (egpio_ctrl_count > 0) {
-		printf("NAMI EXYNOS GPIO: registered %u pinctrl bank(s) (alive_d=%d alive=%d)\n",
-		    egpio_ctrl_count, alive_d_va != 0 ? 1 : 0, alive_va != 0 ? 1 : 0);
+		printf("NAMI EXYNOS GPIO: registered %u pinctrl block(s) + %u child bank(s) (alive_d=%d alive=%d)\n",
+		    egpio_ctrl_count, egpio_bank_count, alive_d_va != 0 ? 1 : 0, alive_va != 0 ? 1 : 0);
 	}
 }
 

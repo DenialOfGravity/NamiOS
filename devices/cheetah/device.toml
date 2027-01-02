@@ -147,6 +147,8 @@ launchd_unsecure_cache = "1"
 wdt = "-1"
 tb24 = "1"
 sweetfb_noconsole = "1"
+sweetbattery = "1"
+sweetbl = "1"
 
 [adt]
 soc_generation = "H12"
@@ -170,6 +172,7 @@ modem_rfc = ""
 fdt_first = true
 board_only_addrs = [
     "splash_fb",
+    "cmu_peric0",
     "cmu_peric1",
 ]
 
@@ -198,8 +201,10 @@ acpm_sram = 0x18500000      # ACPM shared SRAM (0x48000 B, initdata at +0xA000)
 gpio_alive_d = 0x180d0000   # /pinctrl@180D0000 (gpa10 +0xe0: power bit0, vol-down bit1)
 gpio_alive = 0x180e0000     # /pinctrl@180E0000 (gpa7 +0x20: touch irq; gpa8 +0x40: vol-up bit5)
 gpio_hsi2 = 0x11840000      # /pinctrl@11840000 (gph1 +0x20: touch bus mux bit0)
-gpio_peric1 = 0x10c40000    # /pinctrl@10C40000 (gpp20 +0x00 SPI CS; gpp23 +0x60 RST; gpp25 +0xa0 FG I2C)
-cmu_peric1 = 0x10c00000     # CMU_PERIC1 clock control
+gpio_peric0 = 0x10840000    # /pinctrl@10840000 (gpp16 +0x200: hsi2c8 SCL/SDA)
+gpio_peric1 = 0x10c40000    # /pinctrl@10C40000 (gpp20 +0x00 SPI CS; gpp23 +0x60 RST; gpp24 +0x80 haptic RST; gpp25 +0xa0 FG I2C)
+cmu_peric0 = 0x10800000     # CMU_PERIC0 clock control (USI8 / hsi2c@10970000)
+cmu_peric1 = 0x10c00000     # CMU_PERIC1 clock control (USI0 SPI / USI13 hsi2c@10D60000)
 sysreg_peric1 = 0x10c21000  # SYSREG_PERIC1 USI0 protocol select
 uart_debug = 0x10a00000     # /uart@10A00000 (samsung,exynos-uart, earlycon=exynos4210,0x10A00000)
 uart_bt = 0x181b0000        # /serial@181B0000 (samsung,exynos-uart, BCM4389 BT HCI)

@@ -703,6 +703,50 @@ main(void)
 	assert(nl[30] == 192u && nl[31] == 168u && nl[32] == 7u && nl[33] == 1u);
 	assert((((uint16_t)nl[34] << 8) | nl[35]) == EXYNOS_USB_NETLOG_PORT);
 
+	/* 10. Remote-reboot UDP 5143 control packet parser */
+	uint8_t ctrl[128];
+	memset(ctrl, 0, sizeof(ctrl));
+	ctrl[12] = 0x08u; ctrl[13] = 0x00u; /* IPv4 */
+	ctrl[14] = 0x45u; ctrl[23] = 17u;   /* IHL=5, UDP */
+	ctrl[26] = 192u; ctrl[27] = 168u; ctrl[28] = 7u; ctrl[29] = 1u; /* src=192.168.7.1 */
+	ctrl[30] = 192u; ctrl[31] = 168u; ctrl[32] = 7u; ctrl[33] = 2u; /* dst=192.168.7.2 */
+	ctrl[36] = (uint8_t)(EXYNOS_USB_CTRL_PORT >> 8);
+	ctrl[37] = (uint8_t)(EXYNOS_USB_CTRL_PORT & 0xFFu);
+	const char *fb_cmd = "NAMI_REBOOT_FASTBOOT\n";
+	uint16_t ulen = (uint16_t)(8u + strlen(fb_cmd));
+	ctrl[38] = (uint8_t)(ulen >> 8); ctrl[39] = (uint8_t)(ulen & 0xFFu);
+	memcpy(ctrl + 42u, fb_cmd, strlen(fb_cmd));
+	assert(exynos_usb_parse_remote_cmd(ctrl, 42u + (uint32_t)strlen(fb_cmd)) == EXYNOS_USB_CMD_REBOOT_FASTBOOT);
+	/* Wrong source IP rejected */
+	ctrl[29] = 99u;
+	assert(exynos_usb_parse_remote_cmd(ctrl, 42u + (uint32_t)strlen(fb_cmd)) == EXYNOS_USB_CMD_NONE);
+	ctrl[29] = 1u;
+	/* Wrong UDP port rejected */
+	ctrl[37] ^= 1u;
+	assert(exynos_usb_parse_remote_cmd(ctrl, 42u + (uint32_t)strlen(fb_cmd)) == EXYNOS_USB_CMD_NONE);
+	ctrl[37] ^= 1u;
+	/* Sync & halt commands */
+	const char *sync_cmd = "NAMI_REBOOT_SYNC\r\n";
+	ulen = (uint16_t)(8u + strlen(sync_cmd));
+	ctrl[38] = (uint8_t)(ulen >> 8); ctrl[39] = (uint8_t)(ulen & 0xFFu);
+	memcpy(ctrl + 42u, sync_cmd, strlen(sync_cmd));
+	assert(exynos_usb_parse_remote_cmd(ctrl, 42u + (uint32_t)strlen(sync_cmd)) == EXYNOS_USB_CMD_REBOOT_SYNC);
+	const char *halt_cmd = "NAMI_HALT";
+	ulen = (uint16_t)(8u + strlen(halt_cmd));
+	ctrl[38] = (uint8_t)(ulen >> 8); ctrl[39] = (uint8_t)(ulen & 0xFFu);
+	memcpy(ctrl + 42u, halt_cmd, strlen(halt_cmd));
+	assert(exynos_usb_parse_remote_cmd(ctrl, 42u + (uint32_t)strlen(halt_cmd)) == EXYNOS_USB_CMD_HALT);
+	/* Compatible with tools/flame-cmd.py reboot (UDP 5141, unicast or subnet broadcast) */
+	ctrl[33] = 255u; /* 192.168.7.255 */
+	ctrl[36] = (uint8_t)(EXYNOS_USB_FLAME_CMD_PORT >> 8);
+	ctrl[37] = (uint8_t)(EXYNOS_USB_FLAME_CMD_PORT & 0xFFu);
+	const char *flame_cmd = "reboot\n";
+	ulen = (uint16_t)(8u + strlen(flame_cmd));
+	ctrl[38] = (uint8_t)(ulen >> 8); ctrl[39] = (uint8_t)(ulen & 0xFFu);
+	memcpy(ctrl + 42u, flame_cmd, strlen(flame_cmd));
+	assert(exynos_usb_parse_remote_cmd(ctrl, 42u + (uint32_t)strlen(flame_cmd)) == EXYNOS_USB_CMD_REBOOT_FASTBOOT);
+	assert(exynos_usb_parse_remote_cmd(ctrl, 20u) == EXYNOS_USB_CMD_NONE);
+
 	printf("SYS-78 EXYNOS USB C11 PASS\n");
 	return 0;
 }
@@ -785,7 +829,7 @@ class TestSys78ExynosUSB(unittest.TestCase):
 
     def test_manifest_cheetah_10_kexts_and_redfin_isolation(self):
         reg = bdk.load_kext_registry(REPO_ROOT)
-        self.assertEqual(len(reg), 47)
+        self.assertEqual(len(reg), 48)
         self.assertIn("ExynosUSB", reg)
         kd = reg["ExynosUSB"]
         self.assertEqual(kd["class"], "portable")
@@ -798,7 +842,7 @@ class TestSys78ExynosUSB(unittest.TestCase):
 
         _, cheetah_kexts = bdk.resolve_device_kexts("cheetah", repo_root=REPO_ROOT, registry=reg)
         cheetah_names = [k["name"] for k in cheetah_kexts]
-        self.assertEqual(len(cheetah_names), 13)
+        self.assertEqual(len(cheetah_names), 14)
         self.assertIn("ExynosUSB", cheetah_names)
         self.assertNotIn("QcomUSB", cheetah_names)
 
@@ -830,7 +874,7 @@ class TestSys78ExynosUSB(unittest.TestCase):
                 repo_root=REPO_ROOT,
                 jobs=1,
             )
-            self.assertEqual(len(summary["kexts"]), 13)
+            self.assertEqual(len(summary["kexts"]), 14)
             self.assertIsNotNone(summary["prelink_check"])
             self.assertEqual(summary["prelink_check"]["count"], 13)
 

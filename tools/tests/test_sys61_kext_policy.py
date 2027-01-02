@@ -91,7 +91,7 @@ class TestSys61Contracts(unittest.TestCase):
                 "QcomCamera", "QcomVenus",
                 "QcomAudioADSP", "QcomModemIPA", "QcomWCN399x",
                 "ExynosSoC", "ExynosSysMMU", "ExynosDisplayDECON", "ExynosPCIeDWC", "ExynosUSB",
-                "ExynosThermalTMU", "ExynosCPUFreq",
+                "ExynosThermalTMU", "ExynosCPUFreq", "MaliG710CSF",
                 "NamiPanelS6E3HC2", "NamiPanelS6E3HC4",
                 "NamiRT5514", "NamiPMICQcom", "NamiPMICMax77759",
                 "NamiTouchSecTS", "NamiTouchSynapticsTCM",

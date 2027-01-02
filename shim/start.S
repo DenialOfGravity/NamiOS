@@ -7,7 +7,7 @@
 	.globl _head
 _head:
 	b	_start			/* code0 */
-	.long	0			/* code1 */
+	b	_start			/* code1 (safe if loader jumps to +4) */
 	.quad	0x80000			/* text_offset: ABL/Linux standard 0x80000 */
 	.quad	_end			/* image_size (linked at 0) */
 	.quad	0xa			/* flags: LE, 4K pages, place anywhere */
@@ -40,6 +40,11 @@ _head:
 	msr	hcr_el2, x1
 	isb
 	msr	vttbr_el2, xzr
+	msr	hstr_el2, xzr
+	mrs	x1, midr_el1
+	msr	vpidr_el2, x1
+	mrs	x1, mpidr_el1
+	msr	vmpidr_el2, x1
 	msr	cptr_el2, xzr		/* no FP/SIMD/trace traps; SVE trapped until enabled */
 	msr	mdcr_el2, xzr
 	mov	x1, #3			/* EL1PCTEN | EL1PCEN */
@@ -72,6 +77,10 @@ _head:
 92:
 	mov	x1, #(3 << 20)		/* CPACR_EL1.FPEN=0b11, ZEN=0b00 (SVE off) */
 	msr	cpacr_el1, x1
+	isb
+	ic	iallu
+	tlbi	alle1
+	dsb	sy
 	isb
 	adrp	x1, \el1_label
 	add	x1, x1, :lo12:\el1_label

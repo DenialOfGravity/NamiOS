@@ -113,6 +113,7 @@ extern char _head[], _end[];
 
 static uintptr_t found_pa;
 static uintptr_t found_end;
+static int payload_searched;
 
 uint64_t loader_image_size(void)
 {
@@ -158,28 +159,14 @@ static uintptr_t find_payload(uintptr_t dtb)
 {
 	uint64_t rd_start = 0, rd_end = 0;
 
-	if (found_pa)
+	if (payload_searched)
 		return found_pa;
-	if (fdt_chosen_u64(dtb, "linux,initrd-start", &rd_start) &&
-	    fdt_chosen_u64(dtb, "linux,initrd-end", &rd_end) && rd_end > rd_start + 16) {
-		found_pa = find_by_trailer(rd_start, rd_end);
-		int scanned = !found_pa;
-		for (uintptr_t a = rd_start; !found_pa && a + 8 <= rd_end; a++)
-			if (is_payload_magic((const volatile char *)a))
-				found_pa = a;
-		if (found_pa) {
-			found_end = (uintptr_t)rd_end;
-			log_printf("loader: payload at %lx (initrd +%lx) by %s, at %lu ms\n", found_pa,
-				   found_pa - rd_start, scanned ? "scan" : "trailer", ms_now());
-			return found_pa;
-		}
-	}
+	payload_searched = 1;
 
 	/*
-	 * Android Boot v4 fallback (e.g. Pixel 7 Pro / cloudripper-1.0): ABL ignores
-	 * boot.img's ramdisk during `fastboot boot` and mounts init_boot's stock ramdisk.
-	 * Check for a NAMIXNU/SWEETXNU payload embedded directly behind _end inside the
-	 * loaded ARM64 Image (whose header image_size covers the appended payload).
+	 * 1. Check O(1) for a NAMIXNU/SWEETXNU payload embedded directly behind _end
+	 * inside the loaded ARM64 Image (Android Boot v4 RAM-boot path where ABL
+	 * mounts init_boot's stock ramdisk instead of boot.img's ramdisk).
 	 */
 	uintptr_t shim_end = ((uintptr_t)_end + 15UL) & ~15UL;
 	uint64_t img_sz = loader_image_size();
@@ -195,6 +182,34 @@ static uintptr_t find_payload(uintptr_t dtb)
 			log_printf("loader: embedded payload at %lx (image +%lx) by %s, at %lu ms\n",
 				   found_pa, found_pa - (uintptr_t)_head,
 				   scanned ? "head" : "trailer", ms_now());
+			return found_pa;
+		}
+	}
+
+	/*
+	 * 2. Check O(1) in ABL's concatenated initrd via the SWEETEND/NAMIEND
+	 * trailer (last TRAILER_SLACK bytes) or head magic. Avoid an unbounded
+	 * byte-by-byte uncached scan over multi-MiB stock Android Boot v4
+	 * vendor_kernel_boot+vendor_boot+init_boot ramdisks (32+ MiB on GS201),
+	 * which stalls with MMU/D-cache off until the early AP watchdog resets.
+	 */
+	if (fdt_chosen_u64(dtb, "linux,initrd-start", &rd_start) &&
+	    fdt_chosen_u64(dtb, "linux,initrd-end", &rd_end) && rd_end > rd_start + 16) {
+		found_pa = find_by_trailer(rd_start, rd_end);
+		int scanned = 0;
+		if (!found_pa && is_payload_magic((const volatile char *)(uintptr_t)rd_start)) {
+			found_pa = (uintptr_t)rd_start;
+			scanned = 1;
+		} else if (!found_pa && (rd_end - rd_start) <= (256UL << 10)) {
+			scanned = 1;
+			for (uintptr_t a = (uintptr_t)rd_start; !found_pa && a + 8 <= (uintptr_t)rd_end; a++)
+				if (is_payload_magic((const volatile char *)a))
+					found_pa = a;
+		}
+		if (found_pa) {
+			found_end = (uintptr_t)rd_end;
+			log_printf("loader: payload at %lx (initrd +%lx) by %s, at %lu ms\n", found_pa,
+				   found_pa - rd_start, scanned ? "scan" : "trailer", ms_now());
 			return found_pa;
 		}
 	}

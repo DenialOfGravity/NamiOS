@@ -310,7 +310,10 @@ exynos_acpm_init_early(void)
 	uint64_t mbox_pa = 0, sram_pa = 0, sram_sz = 0;
 
 	if (nami_fdt_available()) {
-		nami_fdt_node_t n = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "google,acpm-ipc");
+		nami_fdt_node_t n = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "google,gs-acpm-ipc");
+		if (n == NAMI_FDT_NODE_INVALID) {
+			n = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "google,acpm-ipc");
+		}
 		if (n == NAMI_FDT_NODE_INVALID) {
 			n = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "samsung,exynos-acpm-ipc");
 		}

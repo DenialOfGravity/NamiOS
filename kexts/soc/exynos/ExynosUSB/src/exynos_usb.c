@@ -1702,7 +1702,11 @@ exynos_usb_check_pd_on(const struct exynos_usb_fdt_info *info)
 	uint32_t st = *(volatile uint32_t *)(pd_va + EXYNOS_PD_STATUS_OFF);
 	__asm__ volatile ("dmb oshld" ::: "memory");
 	nami_kpi_io_unmap(pd_va, sz);
-	return (st & EXYNOS_PD_STATUS_ON_MASK) == EXYNOS_PD_STATUS_ON_MASK;
+	/*
+	 * Legacy Exynos PMU sets bits [3:0] (0xF) when on; GS101/GS201 PMU v2
+	 * sets LOCAL_PWR_CFG bit 0 (0x1). Both read 0 when powered off.
+	 */
+	return (st & EXYNOS_PD_STATUS_ON_MASK) != 0u;
 }
 
 static bool

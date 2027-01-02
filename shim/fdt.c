@@ -456,74 +456,102 @@ static void fdt_walk(uintptr_t fdt, fdt_visit_fn fn, void *ctx)
 			if (cur_pending && depth > 0 && depth < FDT_MAX_DEPTH &&
 			    nameoff < str_end - strings) {
 				uintptr_t pn = strings + nameoff;
-				if (streq_dev(pn, str_end, "#address-cells") && len == 4) {
-					stack[depth].addr_cells = be32(val);
-				} else if (streq_dev(pn, str_end, "#size-cells") && len == 4) {
-					stack[depth].size_cells = be32(val);
-				} else if (streq_dev(pn, str_end, "ranges")) {
-					stack[depth].has_ranges = 1;
-					stack[depth].ranges_ptr = val;
-					stack[depth].ranges_len = len;
-				} else if (streq_dev(pn, str_end, "compatible")) {
-					cur.compat_ptr = val;
-					cur.compat_len = len;
-				} else if (streq_dev(pn, str_end, "status")) {
-					cur.status_ptr = val;
-					cur.status_len = len;
-				} else if (streq_dev(pn, str_end, "device_type")) {
-					cur.devtype_ptr = val;
-					cur.devtype_len = len;
-				} else if (streq_dev(pn, str_end, "label")) {
-					cur.label_ptr = val;
-					cur.label_len = len;
-				} else if (streq_dev(pn, str_end, "reg")) {
-					cur.reg_ptr = val;
-					cur.reg_len = len;
-				} else if (streq_dev(pn, str_end, "reg-names")) {
-					cur.reg_names_ptr = val;
-					cur.reg_names_len = len;
-				} else if (streq_dev(pn, str_end, "model")) {
-					cur.model_ptr = val;
-					cur.model_len = len;
-				} else if (streq_dev(pn, str_end, "format")) {
-					cur.format_ptr = val;
-					cur.format_len = len;
-				} else if (streq_dev(pn, str_end, "gpios")) {
-					cur.gpios_ptr = val;
-					cur.gpios_len = len;
-				} else if ((streq_dev(pn, str_end, "phandle") ||
-					    streq_dev(pn, str_end, "linux,phandle")) && len == 4) {
-					cur.phandle = be32(val);
-					cur.has_phandle = 1;
-				} else if (streq_dev(pn, str_end, "width") && len == 4) {
-					cur.width = be32(val);
-					cur.has_width = 1;
-				} else if (streq_dev(pn, str_end, "height") && len == 4) {
-					cur.height = be32(val);
-					cur.has_height = 1;
-				} else if (streq_dev(pn, str_end, "stride") && len == 4) {
-					cur.stride = be32(val);
-					cur.has_stride = 1;
-				} else if (streq_dev(pn, str_end, "qcom,ee") && len == 4) {
-					cur.qcom_ee = be32(val);
-					cur.has_qcom_ee = 1;
-				} else if (streq_dev(pn, str_end, "redistributor-stride") &&
-					   (len == 4 || len == 8)) {
-					cur.gicr_stride = (len == 8) ? read_cells(val, 2) : be32(val);
-					cur.has_gicr_stride = 1;
-				} else if (streq_dev(pn, str_end, "linux,code") && len == 4) {
-					cur.linux_code = be32(val);
-					cur.has_linux_code = 1;
-				} else if (streq_dev(pn, str_end, "method")) {
-					cur.method_ptr = val;
-					cur.method_len = len;
-				} else if (streq_dev(pn, str_end, "sys_reset") && len == 4) {
-					cur.sys_reset_id = be32(val);
-					cur.has_sys_reset_id = 1;
-				} else if (streq_dev(pn, str_end, "qcom,system-reset")) {
-					cur.has_qcom_sys_reset = 1;
-				} else if (streq_dev(pn, str_end, "qcom,store-hard-reset-reason")) {
-					cur.has_qcom_store_reason = 1;
+				uint8_t c0 = rd_u8(pn);
+				if (c0 == '#') {
+					if (len == 4 && streq_dev(pn + 1, str_end, "address-cells"))
+						stack[depth].addr_cells = be32(val);
+					else if (len == 4 && streq_dev(pn + 1, str_end, "size-cells"))
+						stack[depth].size_cells = be32(val);
+				} else if (c0 == 'r') {
+					if (streq_dev(pn + 1, str_end, "eg")) {
+						cur.reg_ptr = val;
+						cur.reg_len = len;
+					} else if (streq_dev(pn + 1, str_end, "eg-names")) {
+						cur.reg_names_ptr = val;
+						cur.reg_names_len = len;
+					} else if (streq_dev(pn + 1, str_end, "anges")) {
+						stack[depth].has_ranges = 1;
+						stack[depth].ranges_ptr = val;
+						stack[depth].ranges_len = len;
+					} else if ((len == 4 || len == 8) &&
+						   streq_dev(pn + 1, str_end, "edistributor-stride")) {
+						cur.gicr_stride = (len == 8) ? read_cells(val, 2) : be32(val);
+						cur.has_gicr_stride = 1;
+					}
+				} else if (c0 == 'c') {
+					if (streq_dev(pn + 1, str_end, "ompatible")) {
+						cur.compat_ptr = val;
+						cur.compat_len = len;
+					}
+				} else if (c0 == 's') {
+					if (streq_dev(pn + 1, str_end, "tatus")) {
+						cur.status_ptr = val;
+						cur.status_len = len;
+					} else if (len == 4 && streq_dev(pn + 1, str_end, "tride")) {
+						cur.stride = be32(val);
+						cur.has_stride = 1;
+					} else if (len == 4 && streq_dev(pn + 1, str_end, "ys_reset")) {
+						cur.sys_reset_id = be32(val);
+						cur.has_sys_reset_id = 1;
+					}
+				} else if (c0 == 'p') {
+					if (len == 4 && streq_dev(pn + 1, str_end, "handle")) {
+						cur.phandle = be32(val);
+						cur.has_phandle = 1;
+					}
+				} else if (c0 == 'd') {
+					if (streq_dev(pn + 1, str_end, "evice_type")) {
+						cur.devtype_ptr = val;
+						cur.devtype_len = len;
+					}
+				} else if (c0 == 'l') {
+					if (streq_dev(pn + 1, str_end, "abel")) {
+						cur.label_ptr = val;
+						cur.label_len = len;
+					} else if (len == 4 && streq_dev(pn + 1, str_end, "inux,phandle")) {
+						cur.phandle = be32(val);
+						cur.has_phandle = 1;
+					} else if (len == 4 && streq_dev(pn + 1, str_end, "inux,code")) {
+						cur.linux_code = be32(val);
+						cur.has_linux_code = 1;
+					}
+				} else if (c0 == 'm') {
+					if (streq_dev(pn + 1, str_end, "odel")) {
+						cur.model_ptr = val;
+						cur.model_len = len;
+					} else if (streq_dev(pn + 1, str_end, "ethod")) {
+						cur.method_ptr = val;
+						cur.method_len = len;
+					}
+				} else if (c0 == 'q') {
+					if (len == 4 && streq_dev(pn + 1, str_end, "com,ee")) {
+						cur.qcom_ee = be32(val);
+						cur.has_qcom_ee = 1;
+					} else if (streq_dev(pn + 1, str_end, "com,system-reset")) {
+						cur.has_qcom_sys_reset = 1;
+					} else if (streq_dev(pn + 1, str_end, "com,store-hard-reset-reason")) {
+						cur.has_qcom_store_reason = 1;
+					}
+				} else if (c0 == 'f') {
+					if (streq_dev(pn + 1, str_end, "ormat")) {
+						cur.format_ptr = val;
+						cur.format_len = len;
+					}
+				} else if (c0 == 'g') {
+					if (streq_dev(pn + 1, str_end, "pios")) {
+						cur.gpios_ptr = val;
+						cur.gpios_len = len;
+					}
+				} else if (c0 == 'w') {
+					if (len == 4 && streq_dev(pn + 1, str_end, "idth")) {
+						cur.width = be32(val);
+						cur.has_width = 1;
+					}
+				} else if (c0 == 'h') {
+					if (len == 4 && streq_dev(pn + 1, str_end, "eight")) {
+						cur.height = be32(val);
+						cur.has_height = 1;
+					}
 				}
 			}
 			p = align4(val + len);

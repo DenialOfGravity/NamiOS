@@ -26,7 +26,9 @@
 #include "nami_panel.h"
 #include "nami_startup.h"
 
-/* GS201 DPP0_DMA register offsets. */
+/* GS201 DPP0_DMA register offsets (verified on Pixel 7 Pro hardware: +0x10/+0x18). */
+#define DPP_DMA_SRC_SIZE_GS201  0x10u
+#define DPP_DMA_IMG_SIZE_GS201  0x18u
 #define DPP_DMA_IMG_SIZE        0x20u
 #define DPP_DMA_SRC_SIZE        0x24u
 #define DPP_DMA_BASE_ADDR       0x40u
@@ -326,13 +328,23 @@ exynos_decon_init(void)
 	(void)nami_board_boot_video(&edisp.fb_pa, &edisp.fb_w, &edisp.fb_h, &edisp.fb_stride);
 	if (edisp.dpp_va != 0) {
 		uint32_t dma_pa = ed_r32(edisp.dpp_va + DPP_DMA_BASE_ADDR);
-		uint32_t img_sz = ed_r32(edisp.dpp_va + DPP_DMA_IMG_SIZE);
-		uint32_t src_sz = ed_r32(edisp.dpp_va + DPP_DMA_SRC_SIZE);
+		uint32_t src_sz = ed_r32(edisp.dpp_va + DPP_DMA_SRC_SIZE_GS201);
+		uint32_t img_sz = ed_r32(edisp.dpp_va + DPP_DMA_IMG_SIZE_GS201);
 		uint32_t w = src_sz & 0x3fffu;
 		uint32_t h = (src_sz >> 16) & 0x3fffu;
 		if (w < 320u || w > 4096u || h < 320u || h > 4096u) {
 			w = img_sz & 0x3fffu;
 			h = (img_sz >> 16) & 0x3fffu;
+		}
+		if (w < 320u || w > 4096u || h < 320u || h > 4096u) {
+			uint32_t leg_src = ed_r32(edisp.dpp_va + DPP_DMA_SRC_SIZE);
+			uint32_t leg_img = ed_r32(edisp.dpp_va + DPP_DMA_IMG_SIZE);
+			w = leg_src & 0x3fffu;
+			h = (leg_src >> 16) & 0x3fffu;
+			if (w < 320u || w > 4096u || h < 320u || h > 4096u) {
+				w = leg_img & 0x3fffu;
+				h = (leg_img >> 16) & 0x3fffu;
+			}
 		}
 		if (dma_pa >= 0x80000000u && (dma_pa & 0xfffu) == 0u) {
 			edisp.fb_pa = (uint64_t)dma_pa;

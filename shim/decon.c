@@ -11,6 +11,14 @@
 #include "log.h"
 #include "util.h"
 
+/*
+ * GS201 DPU_DMA (DPP0_DMA @ 0x1c0b0000) active geometry registers verified on
+ * Pixel 7 Pro hardware: SRC_SIZE at +0x10 and IMG_SIZE at +0x18 (0x0c3005a0 =
+ * 3120x1440), BASE_ADDR at +0x40 (0xfac00000). Legacy +0x20/+0x24 kept as
+ * fallback for other Exynos DPU revisions.
+ */
+#define DPP_DMA_SRC_SIZE_GS201	0x10U
+#define DPP_DMA_IMG_SIZE_GS201	0x18U
 #define DPP_DMA_IMG_SIZE	0x20U
 #define DPP_DMA_SRC_SIZE	0x24U
 #define DPP_DMA_BASE_ADDR	0x40U
@@ -36,29 +44,43 @@ int decon_probe(uintptr_t decon_base, uintptr_t dpp_base)
 		return -1;
 	}
 
-	uint32_t dma_pa = rd32(dpp_base + DPP_DMA_BASE_ADDR);
-	uint32_t img_sz = rd32(dpp_base + DPP_DMA_IMG_SIZE);
-	uint32_t src_sz = rd32(dpp_base + DPP_DMA_SRC_SIZE);
-	uint32_t w = src_sz & 0x3fffU;
-	uint32_t h = (src_sz >> 16) & 0x3fffU;
-	if (w < 320U || w > 4096U || h < 320U || h > 4096U) {
-		w = img_sz & 0x3fffU;
-		h = (img_sz >> 16) & 0x3fffU;
+	for (uint32_t ch = 0; ch < 6U; ch++) {
+		uintptr_t dpp = dpp_base + (uintptr_t)ch * 0x1000U;
+		uint32_t dma_pa = rd32(dpp + DPP_DMA_BASE_ADDR);
+		uint32_t src_sz = rd32(dpp + DPP_DMA_SRC_SIZE_GS201);
+		uint32_t img_sz = rd32(dpp + DPP_DMA_IMG_SIZE_GS201);
+		uint32_t w = src_sz & 0x3fffU;
+		uint32_t h = (src_sz >> 16) & 0x3fffU;
+		if (w < 320U || w > 4096U || h < 320U || h > 4096U) {
+			w = img_sz & 0x3fffU;
+			h = (img_sz >> 16) & 0x3fffU;
+		}
+		if (w < 320U || w > 4096U || h < 320U || h > 4096U) {
+			uint32_t leg_src = rd32(dpp + DPP_DMA_SRC_SIZE);
+			uint32_t leg_img = rd32(dpp + DPP_DMA_IMG_SIZE);
+			w = leg_src & 0x3fffU;
+			h = (leg_src >> 16) & 0x3fffU;
+			if (w < 320U || w > 4096U || h < 320U || h > 4096U) {
+				w = leg_img & 0x3fffU;
+				h = (leg_img >> 16) & 0x3fffU;
+			}
+		}
+		if (ch == 0U || (dma_pa >= 0x80000000U && (dma_pa & 0xfffU) == 0U))
+			log_printf("decon: dpp%u=%lx dma_pa=%x src=%x img=%x (%ux%u)\n",
+				   ch, (uint64_t)dpp, dma_pa, src_sz, img_sz, w, h);
+		if (dma_pa >= 0x80000000U && (dma_pa & 0xfffU) == 0U &&
+		    w >= 320U && w <= 4096U && h >= 320U && h <= 4096U) {
+			decon.dpp_base = dpp;
+			decon.fb_pa = (uintptr_t)dma_pa;
+			decon.fb_w = w;
+			decon.fb_h = h;
+			decon.fb_stride = w * 4U;
+			return 0;
+		}
 	}
-	log_printf("decon: base=%lx dpp=%lx dma_pa=%x img=%x src=%x (%ux%u)\n",
-		   (uint64_t)decon_base, (uint64_t)dpp_base, dma_pa, img_sz, src_sz, w, h);
 
-	if (dma_pa < 0x80000000U || (dma_pa & 0xfffU) != 0U ||
-	    w < 320U || w > 4096U || h < 320U || h > 4096U) {
-		log_printf("decon: DPP0 DMA inactive or out of range, skipped\n");
-		return -1;
-	}
-
-	decon.fb_pa = (uintptr_t)dma_pa;
-	decon.fb_w = w;
-	decon.fb_h = h;
-	decon.fb_stride = w * 4U;
-	return 0;
+	log_printf("decon: no active DPP0..5 DMA found, skipped\n");
+	return -1;
 }
 
 void decon_trigger(void)

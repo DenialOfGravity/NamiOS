@@ -40,6 +40,7 @@ static const char *const g_exynos_pcie_compats[] = {
 
 struct exynos_pcie_ctrl {
 	bool                  used;
+	bool                  powered;
 	struct exynos_pcie_hw hw;
 	vm_offset_t           dbi_va;
 	vm_offset_t           elbi_va;
@@ -161,6 +162,9 @@ exynos_pcie_rc_cfg_read(void *ctx, uint8_t bus, uint8_t devfn, uint16_t reg,
 	if (ctrl == NULL || !ctrl->used) {
 		return EINVAL;
 	}
+	if (!ctrl->powered) {
+		return ENODEV;
+	}
 	if (ctrl->lock != NULL) {
 		nami_kpi_spin_lock(ctrl->lock);
 	}
@@ -179,6 +183,9 @@ exynos_pcie_rc_cfg_write(void *ctx, uint8_t bus, uint8_t devfn, uint16_t reg,
 	if (ctrl == NULL || !ctrl->used) {
 		return EINVAL;
 	}
+	if (!ctrl->powered) {
+		return ENODEV;
+	}
 	if (ctrl->lock != NULL) {
 		nami_kpi_spin_lock(ctrl->lock);
 	}
@@ -193,7 +200,7 @@ static bool
 exynos_pcie_rc_link_up(void *ctx)
 {
 	struct exynos_pcie_ctrl *ctrl = (struct exynos_pcie_ctrl *)ctx;
-	if (ctrl == NULL || !ctrl->used) {
+	if (ctrl == NULL || !ctrl->used || !ctrl->powered) {
 		return false;
 	}
 	return exynos_pcie_link_up_hw(&ctrl->hw);
@@ -207,6 +214,9 @@ exynos_pcie_rc_reset(void *ctx, uint8_t bus, uint8_t devfn)
 	struct exynos_pcie_ctrl *ctrl = (struct exynos_pcie_ctrl *)ctx;
 	if (ctrl == NULL || !ctrl->used) {
 		return EINVAL;
+	}
+	if (!ctrl->powered) {
+		return ENODEV;
 	}
 
 	/* Assert/deassert PERST# via core/nami_bus.h GPIO broker if present in FDT */
@@ -396,11 +406,13 @@ exynos_pcie_init_one(nami_fdt_node_t node, const char *compat)
 	ctrl->lock = nami_kpi_spin_alloc("exynos_pcie_dwc");
 	ctrl->used = true;
 
-	bool link = exynos_pcie_link_up_hw(&ctrl->hw);
-	uint32_t ltssm = exynos_pcie_ltssm_state_hw(&ctrl->hw);
-	if (link) {
-		(void)exynos_pcie_setup_mem_windows(&ctrl->hw);
-	}
+	/*
+	 * Do not read ELBI/DBI during early pre-root boot: ABL leaves HSI1/HSI2
+	 * PCIe power domains and PHY clocks gated off at handoff, so touching
+	 * ELBI before the endpoint driver powers the RC stalls the AXI bus.
+	 */
+	bool link = false;
+	uint32_t ltssm = 0u;
 
 	int rc = nami_pcie_register_controller(&g_exynos_pcie_rc_ops, ctrl, &ctrl->hw.info.rc_cfg, NULL);
 	if (rc != 0) {

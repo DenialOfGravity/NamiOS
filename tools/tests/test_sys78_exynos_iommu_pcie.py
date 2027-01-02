@@ -964,7 +964,7 @@ class TestSys78ExynosIommuPcie(unittest.TestCase):
 
         _, cheetah_kexts = bdk.resolve_device_kexts("cheetah", repo_root=REPO_ROOT, registry=reg)
         cheetah_names = [k["name"] for k in cheetah_kexts]
-        self.assertEqual(len(cheetah_names), 13)
+        self.assertEqual(len(cheetah_names), 14)
         self.assertIn("ExynosSysMMU", cheetah_names)
         self.assertIn("ExynosPCIeDWC", cheetah_names)
 
@@ -997,7 +997,7 @@ class TestSys78ExynosIommuPcie(unittest.TestCase):
                 repo_root=REPO_ROOT,
                 jobs=1,
             )
-            self.assertEqual(len(summary["kexts"]), 13)
+            self.assertEqual(len(summary["kexts"]), 14)
             self.assertIsNotNone(summary["prelink_check"])
             self.assertEqual(summary["prelink_check"]["count"], 13)
 

@@ -16,9 +16,14 @@
 #include "log.h"
 #include "ufs.h"
 #include "util.h"
+#if defined(__aarch64__) && !defined(__linux__) && !defined(__APPLE__)
+#include "decon.h"
+#endif
 
 #define REG_CAP		0x00
 #define REG_VER		0x08
+#define REG_HCDDID	0x10
+#define REG_HCPMID	0x14
 #define REG_IS		0x20
 #define REG_HCS		0x30
 #define REG_HCE		0x34
@@ -27,17 +32,32 @@
 #define REG_UTRLDBR	0x58
 #define REG_UTRLCLR	0x5c
 #define REG_UTRLRSR	0x60
+#define REG_UICCMD	0x90
+#define REG_UICCMDARG1	0x94
+#define REG_UICCMDARG2	0x98
+#define REG_UICCMDARG3	0x9c
+
+/* Exynos / GS201 vendor-specific UFSHCI registers (offset from HCI base). */
+#define EXYNOS_VS_UTRL_NEXUS_TYPE	0x1140u
+#define EXYNOS_VS_CLKSTOP_CTRL		0x11b0u
+#define EXYNOS_VS_CLKSTOP_MASK		0x1fu
 
 #define CAP_64AS	(1u << 24)
 #define CAP_CRYPTO	(1u << 28)
 #define HCE_CGE		(1u << 1)
 #define HCS_DP		(1u << 0)
 #define HCS_UTRLRDY	(1u << 1)
+#define HCS_UCRDY	(1u << 3)
+#define IS_UHXS		(1u << 6)
+#define IS_UCCS		(1u << 10)
+#define UIC_DME_HIBER_EXIT	0x18u
+#define UFS_MID_SAMSUNG	0x01ceu
 
 #define BLOCK		4096u
 #define XFER_BLOCKS	64u		/* one PRDT entry of 256 KiB */
 
 static uintptr_t ufs_base;
+static int is_exynos;
 
 static inline void ufs_mb(void)
 {
@@ -54,7 +74,7 @@ static inline void ufs_wr(uint32_t off, uint32_t v) { *(volatile uint32_t *)(ufs
 struct ucd {
 	uint8_t cmd[512];
 	uint8_t resp[512];
-	struct ufs_prdt_entry prdt[1];
+	struct ufs_prdt_entry prdt[XFER_BLOCKS];
 };
 
 static struct ufs_utrd utrl[32] __attribute__((aligned(1024)));
@@ -128,6 +148,25 @@ static uint32_t scsi(const uint8_t *cdb, unsigned cdb_len, void *buf, uint32_t l
 	if (ufs_fill_utrd_prdt(&utrl[0], &ucd.prdt[0], (uint64_t)(uintptr_t)&ucd,
 			       (uint64_t)(uintptr_t)buf, len, dir) != 0)
 		return 2;
+	if (is_exynos && len > BLOCK) {
+		/* GS201 ABL sets VS_TXPRDT/RXPRDT_ENTRY_SIZE=0xc (4 KiB max per PRDT entry). */
+		uint32_t off = 0, n = 0;
+		uint64_t bpa = (uint64_t)(uintptr_t)buf;
+		while (off < len && n < XFER_BLOCKS) {
+			uint32_t chunk = len - off;
+			if (chunk > BLOCK)
+				chunk = BLOCK;
+			ucd.prdt[n].addr_lo = (uint32_t)(bpa + off);
+			ucd.prdt[n].addr_hi = (uint32_t)((bpa + off) >> 32);
+			ucd.prdt[n].rsvd = 0;
+			ucd.prdt[n].dbc = (chunk - 1u) & UFS_PRDT_DBC_MASK;
+			off += chunk;
+			n++;
+		}
+		if (off != len)
+			return 2;
+		utrl[0].prdt = (1024u / 4) << 16 | n;
+	}
 	ufs_mb();
 
 	ufs_wr(REG_UTRLDBR, 1);
@@ -135,7 +174,15 @@ static uint32_t scsi(const uint8_t *cdb, unsigned cdb_len, void *buf, uint32_t l
 	uint64_t timeout = ms_to_ticks(5000);
 	while (ufs_rd(REG_UTRLDBR) & 1) {
 		if (ticks_now() - start > timeout) {
-			ufs_wr(REG_UTRLCLR, ~1u);
+			/*
+			 * UFSHCI_QUIRK_BROKEN_REQ_LIST_CLR on Exynos/GS201:
+			 * REG_UTRLCLR is active-HIGH (1u << slot) rather than JEDEC active-LOW (~1u).
+			 */
+			ufs_wr(REG_UTRLCLR, is_exynos ? 1u : ~1u);
+			uint64_t cstart = ticks_now();
+			uint64_t cwait = ms_to_ticks(50);
+			while ((ufs_rd(REG_UTRLDBR) & 1) && ticks_now() - cstart < cwait)
+				;
 			return 1;
 		}
 	}
@@ -199,19 +246,59 @@ static int find_userdata(void)
 	return -5;
 }
 
+static int ufs_dme_hiber_exit(void)
+{
+	if (!(ufs_rd(REG_HCS) & HCS_UCRDY))
+		return -1;
+	ufs_wr(REG_IS, IS_UCCS | IS_UHXS);
+	ufs_wr(REG_UICCMDARG1, 0);
+	ufs_wr(REG_UICCMDARG2, 0);
+	ufs_wr(REG_UICCMDARG3, 0);
+	ufs_mb();
+	ufs_wr(REG_UICCMD, UIC_DME_HIBER_EXIT);
+	uint64_t start = ticks_now();
+	uint64_t timeout = ms_to_ticks(500);
+	while (!(ufs_rd(REG_IS) & IS_UCCS)) {
+		if (ticks_now() - start > timeout)
+			return -2;
+	}
+	uint32_t err = ufs_rd(REG_UICCMDARG2) & 0xffu;
+	ufs_wr(REG_IS, IS_UCCS | IS_UHXS);
+	return err ? -(int)err : 0;
+}
+
+static int ufs_detect_exynos(uint32_t ver, uint32_t cap, uint32_t hcpmid)
+{
+	if ((hcpmid & 0xffffu) == UFS_MID_SAMSUNG)
+		return 1;
+#if defined(__aarch64__) && !defined(__linux__) && !defined(__APPLE__)
+	if (decon.decon_base != 0)
+		return 1;
+#endif
+	/* GS201 UFSHCI 3.0 signature (verified live; disjoint from SM7250 UFSHCI 2.1). */
+	if (ver == 0x300u && cap == 0x1303ff1fu)
+		return 1;
+	return 0;
+}
+
 int ufs_init(uintptr_t base)
 {
 	ready = 0;
+	is_exynos = 0;
 	ufs_base = base;
 	if (!ufs_base) {
 		log_printf("ufs: absent in FDT, skipped\n");
 		return -1;
 	}
-	uint32_t cap = ufs_rd(REG_CAP), hcs = ufs_rd(REG_HCS), hce = ufs_rd(REG_HCE);
-	log_printf("ufs: base=%lx ver=%x cap=%x hce=%x hcs=%x is=%x rsr=%x dbr=%x utrlba=%x:%x crypto=%u/%u\n",
-		   (uint64_t)ufs_base, ufs_rd(REG_VER), cap, hce, hcs, ufs_rd(REG_IS), ufs_rd(REG_UTRLRSR),
+	uint32_t ver = ufs_rd(REG_VER), cap = ufs_rd(REG_CAP);
+	uint32_t hcs = ufs_rd(REG_HCS), hce = ufs_rd(REG_HCE);
+	uint32_t hcddid = ufs_rd(REG_HCDDID), hcpmid = ufs_rd(REG_HCPMID);
+	is_exynos = ufs_detect_exynos(ver, cap, hcpmid);
+	log_printf("ufs: base=%lx ver=%x cap=%x hce=%x hcs=%x is=%x rsr=%x dbr=%x utrlba=%x:%x crypto=%u/%u id=%x/%x exynos=%d\n",
+		   (uint64_t)ufs_base, ver, cap, hce, hcs, ufs_rd(REG_IS), ufs_rd(REG_UTRLRSR),
 		   ufs_rd(REG_UTRLDBR), ufs_rd(REG_UTRLBAU), ufs_rd(REG_UTRLBA),
-		   (cap & CAP_CRYPTO) ? 1u : 0u, (hce & HCE_CGE) ? 1u : 0u);
+		   (cap & CAP_CRYPTO) ? 1u : 0u, (hce & HCE_CGE) ? 1u : 0u,
+		   hcddid, hcpmid, is_exynos);
 	if (!(hce & 1) || !(hcs & HCS_DP) || !(hcs & HCS_UTRLRDY)) {
 		log_printf("ufs: host not enabled/ready\n");
 		return -1;
@@ -226,6 +313,20 @@ int ufs_init(uintptr_t base)
 		log_printf("ufs: requests outstanding\n");
 		return -1;
 	}
+	if (is_exynos) {
+		/*
+		 * GS201 cloudripper ABL handoff: unstop VS clocks, switch slot 0 from I_T
+		 * (0xfffffffe) to I_T_L_Q (0xffffffff), and wake UniPro out of Hibern8.
+		 */
+		uint32_t clkstop = ufs_rd(EXYNOS_VS_CLKSTOP_CTRL);
+		if (clkstop & EXYNOS_VS_CLKSTOP_MASK)
+			ufs_wr(EXYNOS_VS_CLKSTOP_CTRL, clkstop & ~EXYNOS_VS_CLKSTOP_MASK);
+		if (ufs_rd(EXYNOS_VS_UTRL_NEXUS_TYPE) != 0xffffffffu)
+			ufs_wr(EXYNOS_VS_UTRL_NEXUS_TYPE, 0xffffffffu);
+		int hrc = ufs_dme_hiber_exit();
+		log_printf("ufs: exynos dme_hiber_exit rc=%d hcs=%x nexus=%x\n",
+			   hrc, ufs_rd(REG_HCS), ufs_rd(EXYNOS_VS_UTRL_NEXUS_TYPE));
+	}
 	ufs_wr(REG_UTRLRSR, 0);
 	uintptr_t list = (uintptr_t)utrl;
 	ufs_wr(REG_UTRLBA, (uint32_t)list);
@@ -238,6 +339,19 @@ int ufs_init(uintptr_t base)
 		return -1;
 	}
 	static const uint8_t tur[6] = { 0 };
+	static const uint8_t ssu[6] = { 0x1b, 0, 0, 0, 0x10, 0 };
+	if (is_exynos) {
+		/* GS201 ABL leaves the UFS device in Sleep; wake W-LUN 0xd0 before LUN 0 TUR. */
+		for (int i = 0; i < 3; i++) {
+			cur_lun = 0xd0;
+			uint32_t src = scsi(ssu, sizeof(ssu), 0, 0, 0);
+			cur_lun = 0;
+			log_printf("ufs: exynos ssu active (wlun d0) rc=%x key %x asc %x\n", src,
+				   ucd.resp[36] & 0xf, ucd.resp[46]);
+			if (!src)
+				break;
+		}
+	}
 	uint32_t rc = 0;
 	for (int i = 0; i < 3; i++) {
 		rc = scsi(tur, sizeof(tur), 0, 0, 0);
@@ -255,7 +369,6 @@ int ufs_init(uintptr_t base)
 		 * ufshcd does: START STOP UNIT, power condition ACTIVE, to the
 		 * UFS Device W-LUN (0xd0), then retry LUN 0.
 		 */
-		static const uint8_t ssu[6] = { 0x1b, 0, 0, 0, 0x10, 0 };
 		for (int i = 0; i < 3; i++) {
 			cur_lun = 0xd0;
 			uint32_t src = scsi(ssu, sizeof(ssu), 0, 0, 0);

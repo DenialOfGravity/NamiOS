@@ -1285,7 +1285,16 @@ enum exynos_usb_net_mode {
 #define EXYNOS_USB_SUBNET_MASK            0xFFFFFF00u /* /24 */
 #define EXYNOS_USB_BCAST_IPV4             0xC0A807FFu /* 192.168.7.255 */
 #define EXYNOS_USB_NETLOG_PORT            6666u
+#define EXYNOS_USB_FLAME_CMD_PORT         5141u /* compatible with tools/flame-cmd.py reboot */
+#define EXYNOS_USB_CTRL_PORT              5143u
 #define EXYNOS_USB_NETLOG_MAX_PAYLOAD     1400u
+
+enum exynos_usb_remote_cmd {
+	EXYNOS_USB_CMD_NONE            = 0,
+	EXYNOS_USB_CMD_REBOOT_FASTBOOT = 1,
+	EXYNOS_USB_CMD_REBOOT_SYNC     = 2,
+	EXYNOS_USB_CMD_HALT            = 3,
+};
 
 static const uint8_t exynos_usb_phone_mac[6] = { 0x02u, 0x00u, 0x5Eu, 0x77u, 0xEEu, 0x02u };
 static const uint8_t exynos_usb_host_mac[6]  = { 0x02u, 0x00u, 0x5Eu, 0x77u, 0xEEu, 0x01u };
@@ -2111,6 +2120,73 @@ exynos_usb_build_netlog_frame(uint8_t *fr, uint32_t cap, const uint8_t host_mac[
 		fr[total++] = 0u;
 	}
 	return total;
+}
+
+/*
+ * Parse a host->phone Ethernet+IPv4+UDP control frame on port EXYNOS_USB_CTRL_PORT
+ * (192.168.7.1 -> 192.168.7.2:5143). Operates directly on raw Ethernet bytes so
+ * remote reboot works even if BSD networking or rootfs mount is wedged.
+ */
+static inline enum exynos_usb_remote_cmd
+exynos_usb_parse_remote_cmd(const uint8_t *fr, uint32_t len)
+{
+	if (fr == NULL || len < 14u + 20u + 8u) {
+		return EXYNOS_USB_CMD_NONE;
+	}
+	/* EtherType IPv4 (0x0800) */
+	if (fr[12] != 0x08u || fr[13] != 0x00u) {
+		return EXYNOS_USB_CMD_NONE;
+	}
+	const uint8_t *ip = fr + 14u;
+	if ((ip[0] >> 4) != 4u) {
+		return EXYNOS_USB_CMD_NONE;
+	}
+	uint32_t ihl = (uint32_t)(ip[0] & 0x0Fu) * 4u;
+	if (ihl < 20u || 14u + ihl + 8u > len) {
+		return EXYNOS_USB_CMD_NONE;
+	}
+	/* Protocol UDP (17), non-fragmented */
+	if (ip[9] != 17u) {
+		return EXYNOS_USB_CMD_NONE;
+	}
+	uint32_t src_ip = ((uint32_t)ip[12] << 24) | ((uint32_t)ip[13] << 16) |
+	                  ((uint32_t)ip[14] << 8)  | (uint32_t)ip[15];
+	uint32_t dst_ip = ((uint32_t)ip[16] << 24) | ((uint32_t)ip[17] << 16) |
+	                  ((uint32_t)ip[18] << 8)  | (uint32_t)ip[19];
+	if (src_ip != EXYNOS_USB_HOST_IPV4 ||
+	    (dst_ip != EXYNOS_USB_PHONE_IPV4 && dst_ip != EXYNOS_USB_BCAST_IPV4)) {
+		return EXYNOS_USB_CMD_NONE;
+	}
+	const uint8_t *udp = ip + ihl;
+	uint16_t dport = (uint16_t)(((uint16_t)udp[2] << 8) | (uint16_t)udp[3]);
+	uint16_t ulen  = (uint16_t)(((uint16_t)udp[4] << 8) | (uint16_t)udp[5]);
+	if (ulen < 8u || 14u + ihl + (uint32_t)ulen > len) {
+		return EXYNOS_USB_CMD_NONE;
+	}
+	const uint8_t *pay = udp + 8u;
+	uint32_t plen = (uint32_t)ulen - 8u;
+	while (plen > 0u && (pay[plen - 1u] == '\n' || pay[plen - 1u] == '\r' || pay[plen - 1u] == ' ')) {
+		plen--;
+	}
+	if (dport == EXYNOS_USB_FLAME_CMD_PORT) {
+		if (plen == 6u && memcmp(pay, "reboot", 6u) == 0) {
+			return EXYNOS_USB_CMD_REBOOT_FASTBOOT;
+		}
+		return EXYNOS_USB_CMD_NONE;
+	}
+	if (dport != EXYNOS_USB_CTRL_PORT) {
+		return EXYNOS_USB_CMD_NONE;
+	}
+	if (plen == 20u && memcmp(pay, "NAMI_REBOOT_FASTBOOT", 20u) == 0) {
+		return EXYNOS_USB_CMD_REBOOT_FASTBOOT;
+	}
+	if (plen == 16u && memcmp(pay, "NAMI_REBOOT_SYNC", 16u) == 0) {
+		return EXYNOS_USB_CMD_REBOOT_SYNC;
+	}
+	if (plen == 9u && memcmp(pay, "NAMI_HALT", 9u) == 0) {
+		return EXYNOS_USB_CMD_HALT;
+	}
+	return EXYNOS_USB_CMD_NONE;
 }
 
 #ifdef __cplusplus

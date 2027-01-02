@@ -12,7 +12,6 @@
 #include <stdint.h>
 #include <string.h>
 
-#include <kern/locks.h>
 #include <libkern/libkern.h>
 #include <pexpert/arm64/nami_board.h>
 #include <sys/errno.h>
@@ -55,12 +54,11 @@ static struct {
 	bool              use_i2c;
 	nami_i2c_bus_t   *i2c;
 	nami_gpio_ctrl_t *gpio;
-	lck_grp_t        *lck_grp;
-	lck_mtx_t        *lock;
+	nami_kpi_mtx_t    lock;
 	int               cap_lsb;
 	bool              have_prev_soc;
 	int32_t           prev_soc_h;
-	int32_t           last_temp_c10;
+	int32_t           last_temp_c10; /* centi-degC (e.g. 2500 = 25.00 C) */
 	bool              last_external;
 } m77;
 
@@ -196,6 +194,63 @@ m77_fg_read16_locked(uint8_t reg, uint16_t *out)
 	return true;
 }
 
+static uint64_t
+m77_resolve_gpio_pa_from_bus(nami_fdt_node_t bus)
+{
+	uint64_t gpio_pa = 0ULL;
+	uint32_t pctl_ph = 0u;
+	if (nami_fdt_get_u32_index(bus, "pinctrl-0", 0u, &pctl_ph) && pctl_ph != 0u) {
+		nami_fdt_node_t pn = nami_fdt_find_phandle(pctl_ph);
+		if (pn != NAMI_FDT_NODE_INVALID) {
+			if (!nami_fdt_get_reg(pn, 0u, &gpio_pa, NULL) || gpio_pa == 0ULL) {
+				nami_fdt_node_t gp = nami_fdt_parent(pn);
+				if (gp != NAMI_FDT_NODE_INVALID) {
+					(void)nami_fdt_get_reg(gp, 0u, &gpio_pa, NULL);
+				}
+			}
+		}
+	}
+	if (gpio_pa == 0ULL) {
+		nami_fdt_node_t gbank = NAMI_FDT_NODE_INVALID;
+		uint32_t gpin = 0u, gflags = 0u;
+		if (nami_fdt_get_gpio(bus, "gpio_scl", 0u, &gbank, &gpin, &gflags) &&
+		    gbank != NAMI_FDT_NODE_INVALID) {
+			if (!nami_fdt_get_reg(gbank, 0u, &gpio_pa, NULL) || gpio_pa == 0ULL) {
+				nami_fdt_node_t gp = nami_fdt_parent(gbank);
+				if (gp != NAMI_FDT_NODE_INVALID) {
+					(void)nami_fdt_get_reg(gp, 0u, &gpio_pa, NULL);
+				}
+			}
+		}
+	}
+	return gpio_pa;
+}
+
+static bool
+m77_probe_fg_regs_locked(uint16_t *devname_out, uint16_t *status_out, uint16_t *period_out)
+{
+	uint16_t devname = 0u, status = 0u, period = 0u;
+	bool ok = m77_fg_read16_locked(FG_REG_DEVNAME, &devname) &&
+	    m77_fg_read16_locked(FG_REG_STATUS, &status);
+	if (!ok) {
+		return false;
+	}
+	m77.cap_lsb = 1;
+	if (m77_fg_read16_locked(FG_REG_TASKPERIOD, &period) && period == 0x2d00u) {
+		m77.cap_lsb = 2; /* 351 ms task period doubles capacity LSB (max_m5_cap_lsb) */
+	}
+	if (devname_out != NULL) {
+		*devname_out = devname;
+	}
+	if (status_out != NULL) {
+		*status_out = status;
+	}
+	if (period_out != NULL) {
+		*period_out = period;
+	}
+	return true;
+}
+
 static int
 m77_probe(void)
 {
@@ -203,7 +258,8 @@ m77_probe(void)
 		return 0;
 	}
 
-	uint64_t i2c_pa = 0, gpio_pa = 0;
+	uint64_t i2c_pa = 0ULL, gpio_pa = 0ULL;
+	uint32_t bus_phandle = 0u;
 	if (nami_fdt_available()) {
 		nami_fdt_node_t fn = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "maxim,max77759");
 		if (fn == NAMI_FDT_NODE_INVALID) {
@@ -213,81 +269,89 @@ m77_probe(void)
 			nami_fdt_node_t bus = nami_fdt_parent(fn);
 			if (bus != NAMI_FDT_NODE_INVALID) {
 				(void)nami_fdt_get_reg(bus, 0u, &i2c_pa, NULL);
-				uint32_t pctl_ph = 0u;
-				if (nami_fdt_get_u32_index(bus, "pinctrl-0", 0u, &pctl_ph) && pctl_ph != 0u) {
-					nami_fdt_node_t pn = nami_fdt_find_phandle(pctl_ph);
-					if (pn != NAMI_FDT_NODE_INVALID) {
-						if (!nami_fdt_get_reg(pn, 0u, &gpio_pa, NULL) || gpio_pa == 0) {
-							nami_fdt_node_t gp = nami_fdt_parent(pn);
-							if (gp != NAMI_FDT_NODE_INVALID) {
-								(void)nami_fdt_get_reg(gp, 0u, &gpio_pa, NULL);
-							}
-						}
-					}
-				}
+				(void)nami_fdt_get_u32(bus, "phandle", &bus_phandle);
+				gpio_pa = m77_resolve_gpio_pa_from_bus(bus);
 			}
 		}
 	}
-	if (i2c_pa == 0) {
+	if (i2c_pa == 0ULL) {
 		(void)nami_board_prop_u64("chg_i2c", &i2c_pa);
 	}
-	if (gpio_pa == 0) {
+	if (gpio_pa == 0ULL) {
 		(void)nami_board_prop_u64("gpio_peric1", &gpio_pa);
 	}
 
-	if (i2c_pa != 0) {
+	if (m77.lock == NULL) {
+		m77.lock = nami_kpi_mtx_alloc("nami_max77759");
+	}
+
+	uint16_t devname = 0u, status = 0u, period = 0u;
+	bool ok = false;
+
+	/* 1. Prefer hardware I2C (phandle first, then FDT/board PA). */
+	if (bus_phandle != 0u) {
+		m77.i2c = nami_i2c_open_by_phandle(bus_phandle, 400u, 0u);
+	}
+	if (m77.i2c == NULL && i2c_pa != 0ULL) {
 		m77.i2c = nami_i2c_open_by_fdt_pa(i2c_pa, 400u, 0u);
-		if (m77.i2c != NULL) {
-			m77.use_i2c = true;
+	}
+	if (m77.i2c != NULL) {
+		m77.use_i2c = true;
+		if (m77.lock != NULL) {
+			nami_kpi_mtx_lock(m77.lock);
+		}
+		ok = m77_probe_fg_regs_locked(&devname, &status, &period);
+		if (m77.lock != NULL) {
+			nami_kpi_mtx_unlock(m77.lock);
+		}
+		if (!ok) {
+			printf("NAMI MAX77759: hw i2c %#llx (ph=%#x) fuel gauge 0x36 no answer, trying gpio-bb fallback\n",
+			    (unsigned long long)i2c_pa, bus_phandle);
+			nami_i2c_close(m77.i2c);
+			m77.i2c = NULL;
+			m77.use_i2c = false;
 		}
 	}
-	if (!m77.use_i2c && gpio_pa != 0) {
-		m77.gpio = nami_gpio_find_by_pa(gpio_pa);
-	}
-	if (!m77.use_i2c && m77.gpio == NULL) {
-		return ENODEV;
-	}
 
-	if (m77.lck_grp == NULL) {
-		m77.lck_grp = lck_grp_alloc_init("nami_max77759", LCK_GRP_ATTR_NULL);
-		if (m77.lck_grp != NULL) {
-			m77.lock = lck_mtx_alloc_init(m77.lck_grp, LCK_ATTR_NULL);
+	/* 2. Fall back to open-drain GPIO bit-bang on PERIC1 GPP25[0..1]. */
+	if (!ok) {
+		if (gpio_pa != 0ULL) {
+			m77.gpio = nami_gpio_find_by_pa(gpio_pa);
 		}
-	}
-
-	if (m77.lock != NULL) {
-		lck_mtx_lock(m77.lock);
-	}
-	if (!m77.use_i2c) {
+		if (m77.gpio == NULL) {
+			printf("NAMI MAX77759: no transport available (i2c_pa=%#llx ph=%#x gpio_pa=%#llx)\n",
+			    (unsigned long long)i2c_pa, bus_phandle, (unsigned long long)gpio_pa);
+			return ENODEV;
+		}
+		if (m77.lock != NULL) {
+			nami_kpi_mtx_lock(m77.lock);
+		}
 		bb_line(MAX77759_BB_SCL_PIN, true);
 		bb_line(MAX77759_BB_SDA_PIN, true);
 		nami_kpi_sleep_ms(1u);
-		if (!bb_in(MAX77759_BB_SCL_PIN) || !bb_in(MAX77759_BB_SDA_PIN)) {
+		bool scl = bb_in(MAX77759_BB_SCL_PIN);
+		bool sda = bb_in(MAX77759_BB_SDA_PIN);
+		if (!scl || !sda) {
 			if (m77.lock != NULL) {
-				lck_mtx_unlock(m77.lock);
+				nami_kpi_mtx_unlock(m77.lock);
 			}
-			printf("NAMI MAX77759: I2C lines not pulled up, skipping\n");
+			printf("NAMI MAX77759: gpio-bb (%#llx) lines not pulled up (SCL=%d SDA=%d), skipping\n",
+			    (unsigned long long)gpio_pa, scl ? 1 : 0, sda ? 1 : 0);
 			return ENXIO;
+		}
+		ok = m77_probe_fg_regs_locked(&devname, &status, &period);
+		if (m77.lock != NULL) {
+			nami_kpi_mtx_unlock(m77.lock);
 		}
 	}
 
-	uint16_t devname = 0, status = 0, period = 0;
-	bool ok = m77_fg_read16_locked(FG_REG_DEVNAME, &devname) &&
-	    m77_fg_read16_locked(FG_REG_STATUS, &status);
-	m77.cap_lsb = 1;
-	if (ok && m77_fg_read16_locked(FG_REG_TASKPERIOD, &period) && period == 0x2d00u) {
-		m77.cap_lsb = 2; /* 351 ms task period doubles capacity LSB (max_m5_cap_lsb) */
-	}
-	if (m77.lock != NULL) {
-		lck_mtx_unlock(m77.lock);
-	}
-
 	if (!ok) {
-		printf("NAMI MAX77759: fuel gauge 0x36 did not respond\n");
+		printf("NAMI MAX77759: fuel gauge 0x36 did not respond (i2c_pa=%#llx gpio_pa=%#llx)\n",
+		    (unsigned long long)i2c_pa, (unsigned long long)gpio_pa);
 		return ENODEV;
 	}
 	m77.probed = true;
-	m77.last_temp_c10 = 250;
+	m77.last_temp_c10 = 2500; /* 25.00 C in centi-degC */
 	printf("NAMI MAX77759: ready via %s (DevName=%#x Status=%#x TaskPeriod=%#x cap_x%d)\n",
 	    m77.use_i2c ? "i2c" : "gpio-bb", devname, status, period, m77.cap_lsb);
 	return 0;
@@ -304,7 +368,7 @@ m77_sample(__unused uint64_t interval_ms, struct nami_fuelgauge_sample *out)
 	}
 
 	if (m77.lock != NULL) {
-		lck_mtx_lock(m77.lock);
+		nami_kpi_mtx_lock(m77.lock);
 	}
 
 	uint16_t soc = 0, vcell = 0, avg_vcell = 0, curr = 0, avg_curr = 0, temp = 0;
@@ -340,7 +404,7 @@ m77_sample(__unused uint64_t interval_ms, struct nami_fuelgauge_sample *out)
 	}
 
 	if (m77.lock != NULL) {
-		lck_mtx_unlock(m77.lock);
+		nami_kpi_mtx_unlock(m77.lock);
 	}
 
 	if (!fg_ok) {
@@ -354,7 +418,8 @@ m77_sample(__unused uint64_t interval_ms, struct nami_fuelgauge_sample *out)
 	out->instant_ua        = (int32_t)((int64_t)(int16_t)curr * 156250 / MAX77759_RSENSE_10UOHM);
 	out->mean_ua           = (int32_t)((int64_t)(int16_t)avg_curr * 156250 / MAX77759_RSENSE_10UOHM);
 	out->has_mean_ua       = true;
-	m77.last_temp_c10      = (int32_t)((int16_t)temp) * 10 / 256;
+	/* ModelGauge m5 TEMP is signed 8.8 degC; NamiBattery expects centi-degC (100/degC). */
+	m77.last_temp_c10      = (int32_t)((int16_t)temp) * 100 / 256;
 	out->fallback_temp_c10 = m77.last_temp_c10;
 
 	if (chg_valid) {
@@ -382,12 +447,12 @@ m77_read_health(struct nami_fuelgauge_health *out)
 	}
 	uint16_t full = 0, soc = 0;
 	if (m77.lock != NULL) {
-		lck_mtx_lock(m77.lock);
+		nami_kpi_mtx_lock(m77.lock);
 	}
 	bool ok = m77_fg_read16_locked(FG_REG_FULLCAPREP, &full) &&
 	    m77_fg_read16_locked(FG_REG_REPSOC, &soc);
 	if (m77.lock != NULL) {
-		lck_mtx_unlock(m77.lock);
+		nami_kpi_mtx_unlock(m77.lock);
 	}
 	if (!ok) {
 		return EIO;
@@ -467,6 +532,7 @@ nami_max77759_register_early(void)
 	}
 	(void)nami_fuelgauge_register(&nami_max77759_fg_ops);
 	(void)nami_charger_register(&nami_max77759_chg_ops);
+	printf("NAMI MAX77759: registered fuelgauge & charger ops (needs sweetbattery=1 to activate)\n");
 }
 
 NAMI_STARTUP_ENTRY(NAMI_STARTUP_RANK_PROFILE, "pmic-max77759", nami_max77759_register_early);

@@ -17,6 +17,7 @@ depends = []
 provides = [
   "nami_blkdev_ops",
   "nami_gpio_ops",
+  "nami_i2c_ops",
   "nami_reboot_ops",
   "nami_spi_ops",
   "nami_vreg_ops",
@@ -26,12 +27,13 @@ platform = true
 platform_abi_version = 1
 include_dirs = ["include"]
 extra_cflags = ["-DNAMI_EXYNOS_SOC_PROVIDER=1"]
-description = "Samsung Exynos / Google Tensor G2 (GS201) SoC foundation (ACPM IPC, PMU reboot, S3C WDT, UFSHCI, USI/S3C SPI, multi-bank pinctrl GPIO & keys)"
-feature = "power, storage, SPI, GPIO, and regulators"
+description = "Samsung Exynos / Google Tensor G2 (GS201) SoC foundation (ACPM IPC, PMU reboot, S3C WDT, UFSHCI, USI/S3C SPI, USIv2 HSI2C, multi-bank pinctrl GPIO & keys)"
+feature = "power, storage, I2C, SPI, GPIO, and regulators"
 sources = [
   "src/exynos_acpm.c",
   "src/exynos_platform.c",
   "src/exynos_ufs.c",
   "src/exynos_gpio.c",
   "src/exynos_spi.c",
+  "src/exynos_hsi2c.c",
 ]

@@ -158,6 +158,8 @@ struct exynos_usb_dev {
 	int                          rxring;
 	int                          txbatch;
 	int                          netlog_mode;
+	int                          remote_reboot;
+	volatile int                 reboot_pending;
 
 	/* Counters & diagnostics */
 	uint64_t                     rx_frames;
@@ -601,9 +603,48 @@ exynos_usb_rx_arm(void)
 	    EXYNOS_DMA_RX_OFF, EXYNOS_DMA_FRAME_MAX, DWC3_TRBCTL_NORMAL);
 }
 
+/* Public IOKit.exports platform reboot/halt entry (<IOKit/IOPlatformExpert.h>). */
+extern int PEHaltRestart(unsigned int type);
+#define EXYNOS_PE_HALT_CPU    0u /* kPEHaltCPU */
+#define EXYNOS_PE_RESTART_CPU 1u /* kPERestartCPU */
+
+static void exynos_netlog_polled(void);
+
+static void
+exynos_usb_remote_reboot_thread(void *arg, wait_result_t wr __unused)
+{
+	enum exynos_usb_remote_cmd cmd = (enum exynos_usb_remote_cmd)(uintptr_t)arg;
+	if (cmd == EXYNOS_USB_CMD_REBOOT_SYNC) {
+		printf("NAMI EXYNOS-USB: remote reboot (vfs sync) -> fastboot\n");
+		nami_kpi_vfs_sync();
+	} else if (cmd == EXYNOS_USB_CMD_HALT) {
+		printf("NAMI EXYNOS-USB: remote halt requested via UDP %u\n", EXYNOS_USB_CTRL_PORT);
+	} else {
+		printf("NAMI EXYNOS-USB: remote reboot -> fastboot (UDP %u)\n", EXYNOS_USB_CTRL_PORT);
+	}
+	exynos_netlog_polled();
+	nami_kpi_delay_us(50000u);
+	(void)PEHaltRestart(cmd == EXYNOS_USB_CMD_HALT ? EXYNOS_PE_HALT_CPU : EXYNOS_PE_RESTART_CPU);
+}
+
 static void
 exynos_usb_rx_deliver_frame(const uint8_t *buf, uint32_t len)
 {
+	if (g_usb.remote_reboot != 0) {
+		enum exynos_usb_remote_cmd cmd = exynos_usb_parse_remote_cmd(buf, len);
+		if (cmd != EXYNOS_USB_CMD_NONE) {
+			if (__atomic_exchange_n(&g_usb.reboot_pending, 1, __ATOMIC_ACQ_REL) == 0) {
+				thread_t th = THREAD_NULL;
+				if (kernel_thread_start(exynos_usb_remote_reboot_thread,
+				    (void *)(uintptr_t)cmd, &th) == KERN_SUCCESS && th != THREAD_NULL) {
+					thread_deallocate(th);
+				} else {
+					exynos_usb_remote_reboot_thread((void *)(uintptr_t)cmd, 0);
+				}
+			}
+			return;
+		}
+	}
 	if (g_usb.ifp == NULL || len < ETHER_HDR_LEN || len > ETHER_MAX_LEN) {
 		return;
 	}
@@ -1659,6 +1700,9 @@ exynos_usb_register_sysctls(void)
 	(void)nami_kpi_sysctl_add_proc("usb", "netlog", NAMI_SYSCTL_RW, "I",
 	    &g_usb.netlog_mode, EXYNOS_RANGE(0, 1), sysctl_exynos_usb_bounded,
 	    "ExynosUSB: kernel UDP netlog to 192.168.7.1:6666 (1 on, 0 off)");
+	(void)nami_kpi_sysctl_add_proc("usb", "remote_reboot", NAMI_SYSCTL_RW, "I",
+	    &g_usb.remote_reboot, EXYNOS_RANGE(0, 1), sysctl_exynos_usb_bounded,
+	    "ExynosUSB: UDP 5143 debug remote-reboot listener (1 on, 0 off)");
 	(void)nami_kpi_sysctl_add_proc("usb", "netlog_stats", NAMI_SYSCTL_RD, "A",
 	    NULL, 0, sysctl_exynos_usb_netlog_stats,
 	    "ExynosUSB: UDP netlog counters");
@@ -1801,6 +1845,9 @@ exynos_usb_startup(void)
 	g_usb.rxring           = 1;
 	g_usb.txbatch          = 16;
 	g_usb.netlog_mode      = 1;
+	int dbg_arg = 0;
+	(void)PE_parse_boot_argn("debug", &dbg_arg, sizeof(dbg_arg));
+	g_usb.remote_reboot    = (dbg_arg != 0) ? 1 : 0;
 	g_usb.net_want         = EXYNOS_USB_NET_ECM;
 	g_usb.net_active       = EXYNOS_USB_NET_ECM;
 	g_usb.last_disc_reason = "none";

@@ -639,9 +639,9 @@ int main(void) {
 
     def test_manifest_cheetah_13_kexts_and_redfin_isolation(self):
         reg = bdk.load_kext_registry(REPO_ROOT)
-        self.assertEqual(len(reg), 47)
+        self.assertEqual(len(reg), 48)
         portable_count = sum(1 for kd in reg.values() if kd["class"] == "portable")
-        self.assertEqual(portable_count, 45)
+        self.assertEqual(portable_count, 46)
 
         self.assertIn("NamiHapticCS40L26", reg)
         kd = reg["NamiHapticCS40L26"]
@@ -655,7 +655,7 @@ int main(void) {
 
         _, cheetah_kexts = bdk.resolve_device_kexts("cheetah", repo_root=REPO_ROOT, registry=reg)
         cheetah_names = [k["name"] for k in cheetah_kexts]
-        self.assertEqual(len(cheetah_names), 13)
+        self.assertEqual(len(cheetah_names), 14)
         self.assertIn("NamiHapticCS40L26", cheetah_names)
         self.assertNotIn("NamiHapticDRV2624", cheetah_names)
 
@@ -693,7 +693,7 @@ int main(void) {
                 repo_root=REPO_ROOT,
                 jobs=1,
             )
-            self.assertEqual(len(summary["kexts"]), 13)
+            self.assertEqual(len(summary["kexts"]), 14)
             self.assertIsNotNone(summary["prelink_check"])
             self.assertEqual(summary["prelink_check"]["count"], 13)
 

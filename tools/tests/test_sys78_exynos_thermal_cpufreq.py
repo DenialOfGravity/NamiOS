@@ -843,7 +843,7 @@ int main(void) {
 
     def test_manifests_cheetah_12_kexts_and_redfin_isolation(self):
         reg = bdk.load_kext_registry(REPO_ROOT)
-        self.assertEqual(len(reg), 47)
+        self.assertEqual(len(reg), 48)
         portable_count = sum(1 for kd in reg.values() if kd["class"] == "portable")
         self.assertEqual(portable_count, len(reg) - 2)
 
@@ -863,7 +863,7 @@ int main(void) {
 
         _, cheetah_kexts = bdk.resolve_device_kexts("cheetah", repo_root=REPO_ROOT, registry=reg)
         cheetah_names = [k["name"] for k in cheetah_kexts]
-        self.assertEqual(len(cheetah_names), 13)
+        self.assertEqual(len(cheetah_names), 14)
         self.assertIn("ExynosThermalTMU", cheetah_names)
         self.assertIn("ExynosCPUFreq", cheetah_names)
         self.assertNotIn("QcomThermal", cheetah_names)
@@ -897,9 +897,9 @@ int main(void) {
                 repo_root=REPO_ROOT,
                 jobs=1,
             )
-            self.assertEqual(len(summary["kexts"]), 13)
+            self.assertEqual(len(summary["kexts"]), 14)
             self.assertIsNotNone(summary["prelink_check"])
-            self.assertEqual(summary["prelink_check"]["count"], 13)
+            self.assertEqual(summary["prelink_check"]["count"], 14)
 
             by_name = {k["name"]: k for k in summary["prelink_check"]["kexts"]}
             for name in ("ExynosThermalTMU", "ExynosCPUFreq"):

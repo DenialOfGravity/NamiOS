@@ -29,6 +29,7 @@ NAMI_KEXT_PLATFORM_PROVIDE("ExynosSoC", NAMI_EXYNOS_SOC_ABI_VERSION);
 
 /* Secure PMU SMC & register offsets (GS101/GS201). */
 #define TENSOR_SMC_PMU_SEC_REG  0x82000504ULL
+#define PSCI_SYSTEM_RESET2      0xc4000012ULL
 #define PMU_REBOOT_CMD_OFF      0x0810ULL
 #define PMU_PS_HOLD_CTL_OFF     0x3e9cULL
 #define PS_HOLD_OUTPUT_HIGH     (1ULL << 8)
@@ -95,7 +96,18 @@ exynos_reboot_prepare(uint32_t reason)
 	}
 	if (reason == NAMI_REBOOT_REASON_BOOTLOADER) {
 		exynos_pmu_sec_write(exynos_pmu_pa + PMU_REBOOT_CMD_OFF, REBOOT_COOKIE_FASTBOOT);
-		printf("NAMI EXYNOS REBOOT: programmed fastboot cookie (0xfc)\n");
+		uint64_t rb = exynos_pmu_sec_read(exynos_pmu_pa + PMU_REBOOT_CMD_OFF);
+		printf("NAMI EXYNOS REBOOT: programmed fastboot cookie (0xfc, readback=%#llx) -> PSCI_SYSTEM_RESET2\n",
+		    (unsigned long long)rb);
+		__asm__ volatile ("dsb sy" ::: "memory");
+		/*
+		 * GS101/GS201 ABL only honors PMU_REBOOT_CMD (0xfc -> fastboot) across
+		 * a warm reset (PSCI_SYSTEM_RESET2, 0xc4000012); PSCI_SYSTEM_RESET
+		 * (0x84000009) cold-resets straight back into Android.
+		 */
+		struct nami_smccc_res res = { 0 };
+		nami_kpi_smccc_call(PSCI_SYSTEM_RESET2, 0ULL, 0ULL, 0ULL,
+		    0ULL, 0ULL, 0ULL, 0ULL, NAMI_SMCCC_CONDUIT_SMC, &res);
 	} else if (reason == NAMI_REBOOT_REASON_SHUTDOWN) {
 		exynos_disable_pmic_auto_restart();
 		exynos_pmu_sec_write(exynos_pmu_pa + PMU_REBOOT_CMD_OFF, 0ULL);

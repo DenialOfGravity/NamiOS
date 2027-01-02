@@ -34,12 +34,20 @@
 #define DPP_DMA_SRC_SIZE        0x24u
 #define DPP_DMA_BASE_ADDR       0x40u
 
-/* GS201 DECON0 status and command-mode trigger registers. */
-#define DECON_FRAME_COUNT       0x04u
-#define DECON_SW_TRIG           0x30u
-#define DECON_HW_TRIG           0x50u
-#define DECON_HW_TRIG_EN        (1u << 31)
-#define DECON_HW_TRIG_MASK      (1u << 20)
+/*
+ * GS201 DECON0 status, HW/SW TE trigger control, and shadow update request.
+ * Verified on Pixel 7 Pro hardware:
+ *   +0x04 FRAME_COUNT
+ *   +0x30 HW_SW_TRIG_CONTROL: bit 0 = HW_TRIG_EN, bit 4 = HW_TRIG_MASK (0 = unmasked)
+ *   +0x50 SHADOW_REG_UPDATE_REQ (self-clearing): bit 31 = GLOBAL, bit 20 = CMP
+ */
+#define DECON_FRAME_COUNT           0x04u
+#define DECON_HW_SW_TRIG_CONTROL    0x30u
+#define DECON_HW_TRIG_EN            (1u << 0)
+#define DECON_HW_TRIG_MASK          (1u << 4)
+#define DECON_SHADOW_UPDATE_REQ     0x50u
+#define DECON_SHADOW_UPDATE_GLOBAL  (1u << 31)
+#define DECON_SHADOW_UPDATE_CMP     (1u << 20)
 
 /* GS201 DSIM0 (cal_9845) MIPI DSI command registers. */
 #define DSIM_LINK_STATUS        0x4cu
@@ -159,17 +167,30 @@ static const struct nami_dsi_host ed_dsi_host = {
 	.sleep_ms = ed_dsi_host_sleep_ms,
 };
 
+static bool
+ed_decon_hw_trig_active(void)
+{
+	if (edisp.decon_va == 0) {
+		return false;
+	}
+	uint32_t r30 = ed_r32(edisp.decon_va + DECON_HW_SW_TRIG_CONTROL);
+	return (r30 & (DECON_HW_TRIG_EN | DECON_HW_TRIG_MASK)) == DECON_HW_TRIG_EN;
+}
+
 static void
 ed_decon_trigger(void)
 {
 	if (edisp.decon_va == 0) {
 		return;
 	}
-	uint32_t r50 = ed_r32(edisp.decon_va + DECON_HW_TRIG);
-	ed_w32(edisp.decon_va + DECON_HW_TRIG, r50 | DECON_HW_TRIG_EN | DECON_HW_TRIG_MASK);
+	/* Shadow register update request (GLOBAL | CMP), then unmask & enable HW TE trigger. */
+	uint32_t r50 = ed_r32(edisp.decon_va + DECON_SHADOW_UPDATE_REQ);
+	ed_w32(edisp.decon_va + DECON_SHADOW_UPDATE_REQ,
+	    r50 | DECON_SHADOW_UPDATE_GLOBAL | DECON_SHADOW_UPDATE_CMP);
 	nami_kpi_sleep_ms(10u);
-	uint32_t r30 = ed_r32(edisp.decon_va + DECON_SW_TRIG);
-	ed_w32(edisp.decon_va + DECON_SW_TRIG, (r30 & ~(1u << 4)) | 1u);
+	uint32_t r30 = ed_r32(edisp.decon_va + DECON_HW_SW_TRIG_CONTROL);
+	ed_w32(edisp.decon_va + DECON_HW_SW_TRIG_CONTROL,
+	    (r30 & ~DECON_HW_TRIG_MASK) | DECON_HW_TRIG_EN);
 }
 
 static void
@@ -178,12 +199,13 @@ ed_decon_ensure_triggered(void)
 	if (edisp.decon_va == 0) {
 		return;
 	}
-	uint32_t r50 = ed_r32(edisp.decon_va + DECON_HW_TRIG);
-	if ((r50 & (DECON_HW_TRIG_EN | DECON_HW_TRIG_MASK)) !=
-	    (DECON_HW_TRIG_EN | DECON_HW_TRIG_MASK)) {
-		ed_w32(edisp.decon_va + DECON_HW_TRIG, r50 | DECON_HW_TRIG_EN | DECON_HW_TRIG_MASK);
-		uint32_t r30 = ed_r32(edisp.decon_va + DECON_SW_TRIG);
-		ed_w32(edisp.decon_va + DECON_SW_TRIG, (r30 & ~(1u << 4)) | 1u);
+	if (!ed_decon_hw_trig_active()) {
+		uint32_t r50 = ed_r32(edisp.decon_va + DECON_SHADOW_UPDATE_REQ);
+		ed_w32(edisp.decon_va + DECON_SHADOW_UPDATE_REQ,
+		    r50 | DECON_SHADOW_UPDATE_GLOBAL | DECON_SHADOW_UPDATE_CMP);
+		uint32_t r30 = ed_r32(edisp.decon_va + DECON_HW_SW_TRIG_CONTROL);
+		ed_w32(edisp.decon_va + DECON_HW_SW_TRIG_CONTROL,
+		    (r30 & ~DECON_HW_TRIG_MASK) | DECON_HW_TRIG_EN);
 	}
 }
 
@@ -425,7 +447,15 @@ ed_fb_hw_autorefresh_get(__unused void *ctx)
 	if (edisp.decon_va == 0) {
 		return 0u;
 	}
-	return ed_r32(edisp.decon_va + DECON_HW_TRIG);
+	/*
+	 * AppleCLCD checks bit 31 to know whether HW autorefresh / TE scanout is active
+	 * before calibrating refresh period against frame_count(). DECON0 +0x50
+	 * (SHADOW_REG_UPDATE_REQ) self-clears after latch, so report real TE trigger
+	 * state from +0x30 (HW_SW_TRIG_CONTROL: HW_TRIG_EN=1, HW_TRIG_MASK=0).
+	 */
+	uint32_t r30 = ed_r32(edisp.decon_va + DECON_HW_SW_TRIG_CONTROL);
+	bool active = (r30 & (DECON_HW_TRIG_EN | DECON_HW_TRIG_MASK)) == DECON_HW_TRIG_EN;
+	return (active ? (1u << 31) : 0u) | (r30 & 0x7fffffffu);
 }
 
 static void
@@ -435,17 +465,20 @@ ed_fb_hw_autorefresh_set(__unused void *ctx, bool pause, uint32_t *saved_val)
 		return;
 	}
 	if (pause) {
-		uint32_t r50 = ed_r32(edisp.decon_va + DECON_HW_TRIG);
+		uint32_t r30 = ed_r32(edisp.decon_va + DECON_HW_SW_TRIG_CONTROL);
 		if (saved_val != NULL) {
-			*saved_val = r50;
+			*saved_val = r30;
 		}
-		ed_w32(edisp.decon_va + DECON_HW_TRIG, r50 & ~DECON_HW_TRIG_EN);
+		ed_w32(edisp.decon_va + DECON_HW_SW_TRIG_CONTROL,
+		    (r30 | DECON_HW_TRIG_MASK) & ~DECON_HW_TRIG_EN);
 	} else {
-		uint32_t r50 = (saved_val != NULL && *saved_val != 0u)
-		    ? *saved_val : ed_r32(edisp.decon_va + DECON_HW_TRIG);
-		ed_w32(edisp.decon_va + DECON_HW_TRIG, r50 | DECON_HW_TRIG_EN | DECON_HW_TRIG_MASK);
-		uint32_t r30 = ed_r32(edisp.decon_va + DECON_SW_TRIG);
-		ed_w32(edisp.decon_va + DECON_SW_TRIG, (r30 & ~(1u << 4)) | 1u);
+		uint32_t r50 = ed_r32(edisp.decon_va + DECON_SHADOW_UPDATE_REQ);
+		ed_w32(edisp.decon_va + DECON_SHADOW_UPDATE_REQ,
+		    r50 | DECON_SHADOW_UPDATE_GLOBAL | DECON_SHADOW_UPDATE_CMP);
+		uint32_t r30 = (saved_val != NULL && *saved_val != 0u)
+		    ? *saved_val : ed_r32(edisp.decon_va + DECON_HW_SW_TRIG_CONTROL);
+		ed_w32(edisp.decon_va + DECON_HW_SW_TRIG_CONTROL,
+		    (r30 & ~DECON_HW_TRIG_MASK) | DECON_HW_TRIG_EN);
 	}
 }
 
@@ -457,19 +490,22 @@ ed_fb_hw_get_diag_state(__unused void *ctx, bool *active_out, bool *scan_out,
 		*active_out = (edisp.decon_va != 0 && edisp.powered);
 	}
 	if (scan_out != NULL) {
-		*scan_out = false;
+		*scan_out = ed_decon_hw_trig_active();
 	}
 	if (intf_fc_out != NULL) {
 		*intf_fc_out = ed_fb_hw_frame_count(NULL);
 	}
 	if (ctl0_flush_out != NULL) {
-		*ctl0_flush_out = ed_fb_hw_autorefresh_get(NULL);
+		*ctl0_flush_out = (edisp.decon_va != 0)
+		    ? ed_r32(edisp.decon_va + DECON_HW_SW_TRIG_CONTROL) : 0u;
 	}
 }
 
 static void
 ed_fb_hw_notify_frame(__unused void *ctx)
 {
+	/* Drain write-combining stores into the linear scanout FB before next TE scanout. */
+	__asm__ volatile ("dsb sy" ::: "memory");
 	ed_decon_ensure_triggered();
 }
 
@@ -622,9 +658,11 @@ exynos_decon_init(void)
 	}
 	(void)nami_dpu_register(&exynos_decon_dpu_ops, NULL);
 	(void)nami_fb_hw_register(&exynos_decon_fb_hw_ops, NULL);
-	printf("NAMI EXYNOS DECON: ready fb=%#llx %ux%u stride=%u panel=%s max_hz=%u\n",
+	printf("NAMI EXYNOS DECON: ready fb=%#llx %ux%u stride=%u panel=%s max_hz=%u trig=%#x fc=%u\n",
 	    (unsigned long long)edisp.fb_pa, edisp.fb_w, edisp.fb_h, edisp.fb_stride,
-	    panel ? panel->name : "(none)", edisp.refresh_hz);
+	    panel ? panel->name : "(none)", edisp.refresh_hz,
+	    ed_r32(edisp.decon_va + DECON_HW_SW_TRIG_CONTROL),
+	    ed_r32(edisp.decon_va + DECON_FRAME_COUNT));
 }
 
 /* Rank 2: runs during early boot right after rank-1 panel profiles register. */

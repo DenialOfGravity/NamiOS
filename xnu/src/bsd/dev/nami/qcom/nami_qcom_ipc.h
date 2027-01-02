@@ -23,9 +23,6 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#ifdef KERNEL
-#include <kern/locks.h>
-#endif
 
 #include "nami_kext.h"
 #include "nami_bb.h"
@@ -43,10 +40,10 @@ void     sweet_ipcc_drain(void);
 bool     sweet_ipcc_irq_live(void);
 void     sweet_ipcc_take_adsp(uint32_t *glink_cnt, uint32_t *smp2p_cnt);
 int      sweet_qmp_send(const char *msg);
-#ifdef KERNEL
-extern lck_mtx_t redwood_aop_mailbox_lock;
-extern lck_mtx_t redwood_smem_alloc_lock;
-#endif
+void     nami_qcom_ipc_aop_lock(void);
+void     nami_qcom_ipc_aop_unlock(void);
+void     nami_qcom_ipc_smem_lock(void);
+void     nami_qcom_ipc_smem_unlock(void);
 
 #ifdef __cplusplus
 }

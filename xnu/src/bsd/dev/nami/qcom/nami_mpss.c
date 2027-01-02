@@ -14,32 +14,56 @@
 #include <sys/fcntl.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
-#include "nami_sysctl.h"
 #include <sys/uio.h>
 #include <sys/vnode.h>
-#include <sys/vnode_internal.h>
 #include <sys/mount.h>
-#include <kern/locks.h>
-#include <kern/kalloc.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <mach/mach_types.h>
-#include <vm/pmap.h>
-#include <vm/vm_kern.h>
-#include <vm/vm_kern_xnu.h>
-#include <arm/caches_internal.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
 #include "nami_qcom_soc.h"
 #include "nami_qcom_ipc.h"
 #include "nami_ipa.h"
+#include "nami_kpi.h"
 
-extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
-static LCK_GRP_DECLARE(aop_grp, "redwood-aop");
-LCK_MTX_DECLARE(redwood_aop_mailbox_lock, &aop_grp);   /* the AOSS QMP mailbox (nami_adsp.c takes it too) */
+
+/* AOSS QMP mailbox lock shared with nami_adsp.c (QcomAudioADSP). */
+static nami_kpi_mtx_t g_aop_mailbox_lock;
+
+static nami_kpi_mtx_t
+aop_mailbox_lock_get(void)
+{
+	nami_kpi_mtx_t m = __atomic_load_n(&g_aop_mailbox_lock, __ATOMIC_ACQUIRE);
+	if (m != NULL) {
+		return m;
+	}
+	nami_kpi_mtx_t fresh = nami_kpi_mtx_alloc("redwood-aop");
+	if (fresh == NULL) {
+		return NULL;
+	}
+	nami_kpi_mtx_t expected = NULL;
+	if (!__atomic_compare_exchange_n(&g_aop_mailbox_lock, &expected, fresh, false,
+	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		nami_kpi_mtx_free(fresh);
+		return expected;
+	}
+	return fresh;
+}
+
+void
+nami_qcom_ipc_aop_lock(void)
+{
+	nami_kpi_mtx_lock(aop_mailbox_lock_get());
+}
+
+void
+nami_qcom_ipc_aop_unlock(void)
+{
+	nami_kpi_mtx_unlock(aop_mailbox_lock_get());
+}
 
 #define MPSS_SAY(fmt, ...)      printf("SWEET MPSS: " fmt, ##__VA_ARGS__)
 
@@ -51,7 +75,6 @@ LCK_MTX_DECLARE(redwood_aop_mailbox_lock, &aop_grp);   /* the AOSS QMP mailbox (
 
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
-#include "nami_kpi.h"
 #define PAS_MODEM_DEF           4u
 #define PAS_IPA_DEF             15u
 #define IPA_FW_SIZE_DEF         0x10000ULL
@@ -240,9 +263,6 @@ mpss_probe_fdt(void)
 
 /* ---- State & sysctls ---- */
 
-static LCK_GRP_DECLARE(mpss_grp, "sweet_mpss");
-static LCK_MTX_DECLARE(mpss_lock, &mpss_grp);
-
 static int mdm_boot_state;      /* 0 off/idle, 1 booting, 2 modem ready, 3 link+IPA ready, <0 failed */
 static uint32_t vote_cx, vote_mss;
 static uint64_t mpss_bytes, ipa_bytes, boot_ms;
@@ -259,8 +279,6 @@ sysctl_mdm_boot SYSCTL_HANDLER_ARGS
 	int v = mdm_boot_state;
 	return SYSCTL_OUT(req, &v, sizeof(v));
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, mdm_boot, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_mdm_boot, "I",
-    "redfin Phase 1: kernel modem boot state (0 idle, 1 booting, 2 modem ready, 3 IPCRTR+IPA done, <0 error)");
 
 static int
 sysctl_mpss_stats SYSCTL_HANDLER_ARGS
@@ -274,8 +292,17 @@ sysctl_mpss_stats SYSCTL_HANDLER_ARGS
 	    (unsigned long long)ipa_bytes, smp2p_last_mdm, smp2p_last_ipa_in);
 	return SYSCTL_OUT(req, buf, (size_t)n + 1);
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, mpss_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_mpss_stats, "A",
-    "redfin Phase 1: kernel MPSS + IPA PAS boot status and counters");
+
+void sweet_mpss_early_init(void);
+void
+sweet_mpss_early_init(void)
+{
+	(void)aop_mailbox_lock_get();
+	(void)nami_kpi_sysctl_add_proc("net", "mdm_boot", NAMI_SYSCTL_RD, "I", NULL, 0, sysctl_mdm_boot,
+	    "redfin Phase 1: kernel modem boot state (0 idle, 1 booting, 2 modem ready, 3 IPCRTR+IPA done, <0 error)");
+	(void)nami_kpi_sysctl_add_proc("net", "mpss_stats", NAMI_SYSCTL_RD, "A", NULL, 0, sysctl_mpss_stats,
+	    "redfin Phase 1: kernel MPSS + IPA PAS boot status and counters");
+}
 
 /* ---- Helpers ---- */
 
@@ -300,13 +327,7 @@ settle(void)
 static void
 sleep_ms(uint32_t ms)
 {
-	struct timespec ts = {
-		.tv_sec = ms / 1000u,
-		.tv_nsec = (long)(ms % 1000u) * 1000000L,
-	};
-	lck_mtx_lock(&mpss_lock);
-	(void)msleep(&mdm_boot_state, &mpss_lock, PZERO, "sweetmpss", &ts);
-	lck_mtx_unlock(&mpss_lock);
+	nami_kpi_sleep_ms(ms);
 }
 
 static int
@@ -325,10 +346,10 @@ rpmh_write_retry(const char *res, unsigned n, const uint32_t *offsets, const uin
 static bool
 vfs_exists(const char *path)
 {
-	if (rootvnode == NULLVP) {
+	if (!nami_kpi_rootfs_ready()) {
 		return false;
 	}
-	vfs_context_t ctx = vfs_context_kernel();
+	vfs_context_t ctx = nami_kpi_vfs_context_kernel();
 	vnode_t vp = NULLVP;
 	if (vnode_lookup(path, 0, &vp, ctx) != 0) {
 		return false;
@@ -340,10 +361,10 @@ vfs_exists(const char *path)
 static uint8_t *
 vfs_slurp(const char *path, size_t max_len, size_t *len_out)
 {
-	if (rootvnode == NULLVP) {
+	if (!nami_kpi_rootfs_ready()) {
 		return NULL;
 	}
-	vfs_context_t ctx = vfs_context_kernel();
+	vfs_context_t ctx = nami_kpi_vfs_context_kernel();
 	vnode_t vp = NULLVP;
 	struct vnode_attr va;
 	if (vnode_lookup(path, 0, &vp, ctx) != 0) {
@@ -356,7 +377,7 @@ vfs_slurp(const char *path, size_t max_len, size_t *len_out)
 		return NULL;
 	}
 	size_t sz = (size_t)va.va_data_size;
-	uint8_t *buf = kalloc_data(sz, Z_WAITOK);
+	uint8_t *buf = nami_kpi_alloc(sz);
 	if (buf == NULL) {
 		vnode_put(vp);
 		return NULL;
@@ -366,7 +387,7 @@ vfs_slurp(const char *path, size_t max_len, size_t *len_out)
 	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
 	vnode_put(vp);
 	if (err != 0 || resid != 0) {
-		kfree_data(buf, sz);
+		nami_kpi_free(buf, sz);
 		return NULL;
 	}
 	*len_out = sz;
@@ -533,7 +554,7 @@ qmp_wait_eq(uint32_t off, uint32_t want, unsigned ms)
 		if (rd32(qmp_va + off) == want) {
 			return 0;
 		}
-		delay(100);
+		nami_kpi_delay_us(100);
 	}
 	return rd32(qmp_va + off) == want ? 0 : -1;
 }
@@ -548,12 +569,12 @@ qmp_send(const char *msg)
 			MPSS_SAY("missing aoss_qmp board address, skipping\n");
 			return -1;
 		}
-		qmp_va = ml_io_map((vm_offset_t)qmp_pa, 0x1000);
+		qmp_va = nami_kpi_io_map(qmp_pa, 0x1000, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 		if (qmp_va == 0) {
 			return -1;
 		}
 	}
-	lck_mtx_lock(&redwood_aop_mailbox_lock);
+	nami_qcom_ipc_aop_lock();
 	if (rd32(qmp_va) != 0x4d41494cu || rd32(qmp_va + 4) != 1u) {
 		MPSS_SAY("qmp: bad magic %08x ver %u\n", rd32(qmp_va), rd32(qmp_va + 4));
 		goto out;
@@ -601,7 +622,7 @@ qmp_send(const char *msg)
 	rc = qmp_wait_eq(off, 0u, 1000);
 	MPSS_SAY("qmp: \"%s\" -> %s\n", msg, rc ? "TIMEOUT" : "acked");
 out:
-	lck_mtx_unlock(&redwood_aop_mailbox_lock);
+	nami_qcom_ipc_aop_unlock();
 	return rc;
 }
 
@@ -707,7 +728,7 @@ pas_load(uint32_t pas, const char *dir, const char *name, uint64_t rpa, uint64_t
 	if (mdt == NULL || mlen < 0x34u) {
 		MPSS_SAY("pas %u: missing/bad %s\n", pas, path);
 		if (mdt != NULL) {
-			kfree_data(mdt, mlen);
+			nami_kpi_free(mdt, mlen);
 		}
 		return -1;
 	}
@@ -718,7 +739,7 @@ pas_load(uint32_t pas, const char *dir, const char *name, uint64_t rpa, uint64_t
 	if (mdt[0] != 0x7f || mdt[1] != 'E' || mdt[2] != 'L' || mdt[3] != 'F' || mdt[4] != 1 ||
 	    phnum == 0 || phnum > 64u || (uint64_t)phoff + 32ULL * phnum > mlen) {
 		MPSS_SAY("pas %u: %s invalid 32-bit ELF\n", pas, path);
-		kfree_data(mdt, mlen);
+		nami_kpi_free(mdt, mlen);
 		return -1;
 	}
 	struct elf_phdr32 ph[64];
@@ -739,7 +760,7 @@ pas_load(uint32_t pas, const char *dir, const char *name, uint64_t rpa, uint64_t
 	}
 	if (hash < 0 || ph[hash].filesz == 0u || ph[hash].filesz > 1024u * 1024u) {
 		MPSS_SAY("pas %u: no valid hash segment\n", pas);
-		kfree_data(mdt, mlen);
+		nami_kpi_free(mdt, mlen);
 		return -1;
 	}
 	/* Validate every segment before calling TrustZone */
@@ -751,7 +772,7 @@ pas_load(uint32_t pas, const char *dir, const char *name, uint64_t rpa, uint64_t
 		if (pa < rpa || ph[i].filesz > ph[i].memsz || pa + ph[i].memsz > rpa + rsize || (pa & 3ULL)) {
 			MPSS_SAY("pas %u: segment %u at %#llx+%#x outside %#llx+%#llx\n", pas, i,
 			    (unsigned long long)pa, ph[i].memsz, (unsigned long long)rpa, (unsigned long long)rsize);
-			kfree_data(mdt, mlen);
+			nami_kpi_free(mdt, mlen);
 			return -1;
 		}
 	}
@@ -760,19 +781,18 @@ pas_load(uint32_t pas, const char *dir, const char *name, uint64_t rpa, uint64_t
 	size_t meta_len = ehsz + ph[hash].filesz;
 	vm_size_t meta_alloc = round_page(meta_len);
 	vm_offset_t meta_va = 0;
-	if (nami_kpi_kmem_alloc_contig(kernel_map, &meta_va, meta_alloc, PAGE_MASK, 0, 0,
-	    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+	if (nami_kpi_alloc_contig(&meta_va, meta_alloc, PAGE_MASK, 0,
+	    NAMI_CONTIG_DATA | NAMI_CONTIG_ZERO) != KERN_SUCCESS) {
 		MPSS_SAY("pas %u: meta contig alloc (%zu) failed\n", pas, meta_len);
-		kfree_data(mdt, mlen);
+		nami_kpi_free(mdt, mlen);
 		return -1;
 	}
-	ppnum_t meta_pn = pmap_find_phys(kernel_pmap, (addr64_t)meta_va);
-	if (meta_pn == 0) {
-		kmem_free_external(kernel_map, meta_va, meta_alloc);
-		kfree_data(mdt, mlen);
+	uint64_t meta_pa = nami_kpi_kvtophys(meta_va);
+	if (meta_pa == 0) {
+		nami_kpi_kmem_free(meta_va, meta_alloc);
+		nami_kpi_free(mdt, mlen);
 		return -1;
 	}
-	uint64_t meta_pa = ptoa_64(meta_pn);
 	memcpy((void *)meta_va, mdt, ehsz);
 	if ((uint64_t)ph[hash].offset + ph[hash].filesz <= mlen) {
 		memcpy((uint8_t *)meta_va + ehsz, mdt + ph[hash].offset, ph[hash].filesz);
@@ -783,24 +803,24 @@ pas_load(uint32_t pas, const char *dir, const char *name, uint64_t rpa, uint64_t
 		if (hb == NULL || hl < ph[hash].filesz) {
 			MPSS_SAY("pas %u: missing/short hash %s\n", pas, path);
 			if (hb != NULL) {
-				kfree_data(hb, hl);
+				nami_kpi_free(hb, hl);
 			}
-			kmem_free_external(kernel_map, meta_va, meta_alloc);
-			kfree_data(mdt, mlen);
+			nami_kpi_kmem_free(meta_va, meta_alloc);
+			nami_kpi_free(mdt, mlen);
 			return -1;
 		}
 		memcpy((uint8_t *)meta_va + ehsz, hb, ph[hash].filesz);
-		kfree_data(hb, hl);
+		nami_kpi_free(hb, hl);
 	}
-	kfree_data(mdt, mlen);
-	flush_dcache64((addr64_t)meta_pa, (unsigned)meta_alloc, TRUE);
+	nami_kpi_free(mdt, mlen);
+	nami_kpi_dcache_op(meta_pa, meta_alloc, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
 
 	uint64_t r1 = 0;
 	int64_t rc = pas_scm(1u, 2ULL | (2ULL << 6), pas, meta_pa, 0, &r1);
 	MPSS_SAY("pas %u: init image (%zu B meta at %#llx) -> %lld/%#llx\n", pas, meta_len,
 	    (unsigned long long)meta_pa, (long long)rc, (unsigned long long)r1);
 	if (rc != 0 || r1 != 0) {
-		kmem_free_external(kernel_map, meta_va, meta_alloc);
+		nami_kpi_kmem_free(meta_va, meta_alloc);
 		return -1;
 	}
 	if (reloc || is_modem) {
@@ -808,20 +828,20 @@ pas_load(uint32_t pas, const char *dir, const char *name, uint64_t rpa, uint64_t
 		MPSS_SAY("pas %u: mem setup %#llx+%#llx -> %lld/%#llx\n", pas,
 		    (unsigned long long)rpa, (unsigned long long)rsize, (long long)rc, (unsigned long long)r1);
 		if (rc != 0 || r1 != 0) {
-			kmem_free_external(kernel_map, meta_va, meta_alloc);
+			nami_kpi_kmem_free(meta_va, meta_alloc);
 			return -1;
 		}
 	}
 
-	uint8_t *bounce = kalloc_data(SEG_BOUNCE_SIZE, Z_WAITOK);
+	uint8_t *bounce = nami_kpi_alloc(SEG_BOUNCE_SIZE);
 	if (bounce == NULL) {
 		MPSS_SAY("pas %u: bounce alloc failed\n", pas);
-		kmem_free_external(kernel_map, meta_va, meta_alloc);
+		nami_kpi_kmem_free(meta_va, meta_alloc);
 		return -1;
 	}
 	struct co_win cm = { 0, 0 };
 	uint64_t tot = 0;
-	vfs_context_t ctx = vfs_context_kernel();
+	vfs_context_t ctx = nami_kpi_vfs_context_kernel();
 	for (uint32_t i = 0; i < phnum; i++) {
 		if (ph[i].type != 1u || (int)i == hash || ph[i].memsz == 0u) {
 			continue;
@@ -881,7 +901,7 @@ pas_load(uint32_t pas, const char *dir, const char *name, uint64_t rpa, uint64_t
 		}
 	}
 	co_close(&cm);
-	kfree_data(bounce, SEG_BOUNCE_SIZE);
+	nami_kpi_free(bounce, SEG_BOUNCE_SIZE);
 	MPSS_SAY("pas %u: %llu bytes loaded\n", pas, (unsigned long long)tot);
 	if (bytes_out != NULL) {
 		*bytes_out = tot;
@@ -899,14 +919,14 @@ pas_load(uint32_t pas, const char *dir, const char *name, uint64_t rpa, uint64_t
 	}
 	MPSS_SAY("pas %u: calling PAS_AUTH_AND_RESET\n", pas);
 	rc = pas_scm(5u, 1ULL, pas, 0, 0, &r1);
-	kmem_free_external(kernel_map, meta_va, meta_alloc);
+	nami_kpi_kmem_free(meta_va, meta_alloc);
 	MPSS_SAY("pas %u: auth and reset -> %lld/%#llx\n", pas, (long long)rc, (unsigned long long)r1);
 	return (rc != 0 || r1 != 0) ? -1 : 0;
 
 seg_fail:
 	co_close(&cm);
-	kfree_data(bounce, SEG_BOUNCE_SIZE);
-	kmem_free_external(kernel_map, meta_va, meta_alloc);
+	nami_kpi_free(bounce, SEG_BOUNCE_SIZE);
+	nami_kpi_kmem_free(meta_va, meta_alloc);
 	return -1;
 }
 
@@ -985,7 +1005,7 @@ smmu_stream_identity(vm_offset_t gr0, uint32_t sid, uint32_t smask, const char *
 	settle();
 	wr32(gr0 + 0x70, 0u);
 	for (unsigned i = 0; i < 1000u && (rd32(gr0 + 0x74) & 1u); i++) {
-		delay(1000);
+		nami_kpi_delay_us(1000);
 	}
 	uint32_t smr = rd32(gr0 + 0x800u + 4u * (uint32_t)slot);
 	uint32_t s2cr = rd32(gr0 + 0xc00u + 4u * (uint32_t)slot);

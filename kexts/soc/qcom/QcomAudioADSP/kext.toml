@@ -2,9 +2,9 @@
 
 [kext]
 name = "QcomAudioADSP"
-version = "2.0.3"
+version = "2.0.4"
 kpi_abi_version = 2
-class = "build-bound"
+class = "portable"
 category = "soc/qcom"
 status = "verified"
 verified_on = ["redfin"]

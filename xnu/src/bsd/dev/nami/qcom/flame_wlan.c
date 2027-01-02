@@ -18,11 +18,12 @@
 #include <sys/uio.h>
 #include <sys/vnode.h>
 #include <miscfs/devfs/devfs.h>
-#include <kern/locks.h>
+#include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
-#include <sys/flame_wlan.h>
+#include "nami_flame_wlan.h"
 #include "nami_wlan.h"
+#include "nami_kpi.h"
 
 void flame_wlan_init(void);
 extern bool sweet_wlan_on(void);
@@ -58,8 +59,7 @@ void (*flame_wlan_ready_hook)(void);
 void (*flame_wlan_rx_hook)(const uint8_t *frame, size_t length);
 void (*flame_wlan_link_hook)(bool up);
 
-static LCK_GRP_DECLARE(fw_grp, "flame-wlan");
-static LCK_MTX_DECLARE(fw_lock, &fw_grp);
+static nami_kpi_mtx_t fw_lock;
 
 #define FW_QLEN         64
 #define FW_PENDING      INT32_MIN
@@ -102,24 +102,25 @@ fw_queue_locked(uint16_t type, const void *data, size_t len)
 static int
 fw_request(uint16_t type, const void *data, size_t len, int32_t *status, int secs)
 {
-	lck_mtx_lock(&fw_lock);
+	nami_kpi_mtx_lock(fw_lock);
 	if (!fw_opened) {
-		lck_mtx_unlock(&fw_lock);
+		nami_kpi_mtx_unlock(fw_lock);
 		return ENXIO;
 	}
 	*status = FW_PENDING;
 	if (!fw_queue_locked(type, data, len)) {
-		lck_mtx_unlock(&fw_lock);
+		nami_kpi_mtx_unlock(fw_lock);
 		return ENOBUFS;
 	}
-	struct timespec ts = { secs, 0 };
+	uint64_t dl = 0;
+	clock_interval_to_deadline((uint32_t)secs, NSEC_PER_SEC, &dl);
 	while (*status == FW_PENDING && fw_opened) {
-		if (msleep(status, &fw_lock, PZERO, "flamewlan", &ts) == EWOULDBLOCK) {
+		if (nami_kpi_mtx_sleep_deadline(fw_lock, status, THREAD_UNINT, dl) == THREAD_TIMED_OUT) {
 			break;
 		}
 	}
 	int rc = *status != FW_PENDING ? *status : fw_opened ? ETIMEDOUT : ENXIO;
-	lck_mtx_unlock(&fw_lock);
+	nami_kpi_mtx_unlock(fw_lock);
 	return rc;
 }
 
@@ -147,15 +148,16 @@ fw_kern_wait(int32_t *status, int secs, int rc_kick)
 	if (rc_kick != 0) {
 		return rc_kick;
 	}
-	lck_mtx_lock(&fw_lock);
-	struct timespec ts = { secs, 0 };
+	nami_kpi_mtx_lock(fw_lock);
+	uint64_t dl = 0;
+	clock_interval_to_deadline((uint32_t)secs, NSEC_PER_SEC, &dl);
 	while (*status == FW_PENDING) {
-		if (msleep(status, &fw_lock, PZERO, "flamewlank", &ts) == EWOULDBLOCK) {
+		if (nami_kpi_mtx_sleep_deadline(fw_lock, status, THREAD_UNINT, dl) == THREAD_TIMED_OUT) {
 			break;
 		}
 	}
 	int rc = (*status != FW_PENDING) ? *status : ETIMEDOUT;
-	lck_mtx_unlock(&fw_lock);
+	nami_kpi_mtx_unlock(fw_lock);
 	return rc;
 }
 
@@ -163,9 +165,9 @@ int
 flame_wlan_scan(void)
 {
 	if (sweet_wlan_on()) {
-		lck_mtx_lock(&fw_lock);
+		nami_kpi_mtx_lock(fw_lock);
 		fw_scan_status = FW_PENDING;
-		lck_mtx_unlock(&fw_lock);
+		nami_kpi_mtx_unlock(fw_lock);
 		return fw_kern_wait(&fw_scan_status, 20, sweet_wlan_scan_req());
 	}
 	return fw_request(FW_SCAN, NULL, 0, &fw_scan_status, 20);
@@ -174,12 +176,12 @@ flame_wlan_scan(void)
 bool
 flame_wlan_heard(unsigned index, struct flame_wlan_bss *bss)
 {
-	lck_mtx_lock(&fw_lock);
+	nami_kpi_mtx_lock(fw_lock);
 	bool have = index < fw_nbss;
 	if (have) {
 		memcpy(bss, &fw_bss[index], sizeof(*bss));
 	}
-	lck_mtx_unlock(&fw_lock);
+	nami_kpi_mtx_unlock(fw_lock);
 	return have;
 }
 
@@ -210,9 +212,9 @@ fw_join(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid, uint8_t ki
 		memcpy(j.key, key, key_len);
 	}
 	if (sweet_wlan_on()) {
-		lck_mtx_lock(&fw_lock);
+		nami_kpi_mtx_lock(fw_lock);
 		fw_join_status = FW_PENDING;
-		lck_mtx_unlock(&fw_lock);
+		nami_kpi_mtx_unlock(fw_lock);
 		return fw_kern_wait(&fw_join_status, 40, sweet_wlan_join_req(ssid, ssid_len, bssid, kind, key, key_len));
 	}
 	return fw_request(FW_JOIN, &j, sizeof(j), &fw_join_status, 40);
@@ -235,9 +237,9 @@ int
 flame_wlan_leave(void)
 {
 	if (sweet_wlan_on()) {
-		lck_mtx_lock(&fw_lock);
+		nami_kpi_mtx_lock(fw_lock);
 		fw_left_status = FW_PENDING;
-		lck_mtx_unlock(&fw_lock);
+		nami_kpi_mtx_unlock(fw_lock);
 		return fw_kern_wait(&fw_left_status, 10, sweet_wlan_leave_req());
 	}
 	return fw_request(FW_LEAVE, NULL, 0, &fw_left_status, 10);
@@ -254,7 +256,7 @@ bool flame_wlan_link_bss(struct flame_wlan_bss *bss);
 bool
 flame_wlan_link_bss(struct flame_wlan_bss *bss)
 {
-	lck_mtx_lock(&fw_lock);
+	nami_kpi_mtx_lock(fw_lock);
 	bool have = fw_link_up && fw_link.ssid_len > 0;
 	if (have) {
 		bzero(bss, sizeof(*bss));
@@ -266,7 +268,7 @@ flame_wlan_link_bss(struct flame_wlan_bss *bss)
 			bss->ssid_length = fw_link.ssid_len > 32 ? 32 : fw_link.ssid_len;
 		}
 	}
-	lck_mtx_unlock(&fw_lock);
+	nami_kpi_mtx_unlock(fw_lock);
 	return have;
 }
 
@@ -274,23 +276,23 @@ bool
 flame_wlan_transmit(const uint8_t *frame, size_t length)
 {
 	if (sweet_wlan_on()) {
-		lck_mtx_lock(&fw_lock);
+		nami_kpi_mtx_lock(fw_lock);
 		bool up = fw_link_up;
-		lck_mtx_unlock(&fw_lock);
+		nami_kpi_mtx_unlock(fw_lock);
 		bool ok = up && sweet_wlan_tx_ether(frame, length);
 		if (!ok) {
-			lck_mtx_lock(&fw_lock);
+			nami_kpi_mtx_lock(fw_lock);
 			fw_tx_dropped++;
-			lck_mtx_unlock(&fw_lock);
+			nami_kpi_mtx_unlock(fw_lock);
 		}
 		return ok;
 	}
-	lck_mtx_lock(&fw_lock);
+	nami_kpi_mtx_lock(fw_lock);
 	bool ok = fw_opened && fw_link_up && fw_queue_locked(FW_TX, frame, length);
 	if (!ok) {
 		fw_tx_dropped++;
 	}
-	lck_mtx_unlock(&fw_lock);
+	nami_kpi_mtx_unlock(fw_lock);
 	return ok;
 }
 
@@ -299,20 +301,20 @@ flame_wlan_transmit(const uint8_t *frame, size_t length)
 static int
 fw_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
 {
-	lck_mtx_lock(&fw_lock);
+	nami_kpi_mtx_lock(fw_lock);
 	int rc = fw_opened ? EBUSY : 0;
 	if (rc == 0) {
 		fw_opened = true;
 		fw_q_head = fw_q_count = 0;
 	}
-	lck_mtx_unlock(&fw_lock);
+	nami_kpi_mtx_unlock(fw_lock);
 	return rc;
 }
 
 static int
 fw_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
 {
-	lck_mtx_lock(&fw_lock);
+	nami_kpi_mtx_lock(fw_lock);
 	bool was_up = fw_link_up;
 	fw_opened = false;
 	fw_link_up = false;
@@ -321,7 +323,7 @@ fw_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused 
 	wakeup(&fw_join_status);
 	wakeup(&fw_left_status);
 	wakeup(&fw_q_count);
-	lck_mtx_unlock(&fw_lock);
+	nami_kpi_mtx_unlock(fw_lock);
 	printf("flame wlan: the radio's side closed /dev/wlan (%llu frames dropped)\n", fw_tx_dropped);
 	if (was_up && flame_wlan_link_hook != NULL) {
 		flame_wlan_link_hook(false);
@@ -333,28 +335,28 @@ static int
 fw_read(__unused dev_t dev, struct uio *uio, int ioflag)
 {
 	static uint8_t buf[FW_MSG_MAX];         /* one reader: wland */
-	lck_mtx_lock(&fw_lock);
+	nami_kpi_mtx_lock(fw_lock);
 	while (fw_q_count == 0) {
 		if (ioflag & IO_NDELAY) {
-			lck_mtx_unlock(&fw_lock);
+			nami_kpi_mtx_unlock(fw_lock);
 			return EWOULDBLOCK;
 		}
-		int e = msleep(&fw_q_count, &fw_lock, PZERO | PCATCH, "fwread", NULL);
-		if (e) {
-			lck_mtx_unlock(&fw_lock);
-			return e;
+		wait_result_t wr = nami_kpi_mtx_sleep(fw_lock, &fw_q_count, THREAD_ABORTSAFE);
+		if (wr != THREAD_AWAKENED) {
+			nami_kpi_mtx_unlock(fw_lock);
+			return EINTR;
 		}
 	}
 	struct fw_hdr h = { fw_q[fw_q_head].type, fw_q[fw_q_head].len };
 	if (uio_resid(uio) < (user_ssize_t)(sizeof(h) + h.len)) {
-		lck_mtx_unlock(&fw_lock);
+		nami_kpi_mtx_unlock(fw_lock);
 		return EMSGSIZE;
 	}
 	memcpy(buf, &h, sizeof(h));
 	memcpy(buf + sizeof(h), fw_q[fw_q_head].data, h.len);
 	fw_q_head = (fw_q_head + 1) % FW_QLEN;
 	fw_q_count--;
-	lck_mtx_unlock(&fw_lock);
+	nami_kpi_mtx_unlock(fw_lock);
 	return uiomove((caddr_t)buf, (int)(sizeof(h) + h.len), uio);
 }
 
@@ -365,10 +367,10 @@ fw_wake_status(int32_t *status, const uint8_t *p, size_t len)
 	if (len >= sizeof(v)) {
 		memcpy(&v, p, sizeof(v));
 	}
-	lck_mtx_lock(&fw_lock);
+	nami_kpi_mtx_lock(fw_lock);
 	*status = v;
 	wakeup(status);
-	lck_mtx_unlock(&fw_lock);
+	nami_kpi_mtx_unlock(fw_lock);
 }
 
 static int
@@ -405,16 +407,16 @@ fw_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		break;
 	}
 	case FW_BSS_BEGIN:
-		lck_mtx_lock(&fw_lock);
+		nami_kpi_mtx_lock(fw_lock);
 		fw_nbss = 0;
-		lck_mtx_unlock(&fw_lock);
+		nami_kpi_mtx_unlock(fw_lock);
 		break;
 	case FW_BSS: {
 		const struct fw_bss *b = (const struct fw_bss *)p;
 		if (h.len < sizeof(*b)) {
 			return EINVAL;
 		}
-		lck_mtx_lock(&fw_lock);
+		nami_kpi_mtx_lock(fw_lock);
 		if (fw_nbss < FW_BSS_MAX) {
 			struct flame_wlan_bss *t = &fw_bss[fw_nbss++];
 			memcpy(t->bssid, b->bssid, 6);
@@ -432,7 +434,7 @@ fw_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 				fw_link_bss_heard = true;
 			}
 		}
-		lck_mtx_unlock(&fw_lock);
+		nami_kpi_mtx_unlock(fw_lock);
 		break;
 	}
 	case FW_SCAN_DONE:
@@ -446,7 +448,7 @@ fw_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		break;
 	case FW_LINK: {
 		bool up = h.len >= 1 && p[0] != 0;
-		lck_mtx_lock(&fw_lock);
+		nami_kpi_mtx_lock(fw_lock);
 		bool changed = up != fw_link_up;
 		fw_link_up = up;
 		if (up && h.len >= sizeof(fw_link)) {
@@ -460,7 +462,7 @@ fw_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 				}
 			}
 		}
-		lck_mtx_unlock(&fw_lock);
+		nami_kpi_mtx_unlock(fw_lock);
 		if (changed && flame_wlan_link_hook != NULL) {
 			flame_wlan_link_hook(up);
 		}
@@ -474,9 +476,9 @@ fw_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			return EINVAL;
 		}
 		memcpy(&q, p, sizeof(q));
-		lck_mtx_lock(&fw_lock);
+		nami_kpi_mtx_lock(fw_lock);
 		ours = fw_link_up && memcmp(q.bssid, fw_link.bssid, 6) == 0;
-		lck_mtx_unlock(&fw_lock);
+		nami_kpi_mtx_unlock(fw_lock);
 		if (ours) {
 			(void)nami_wlan_80211_ctl(NAMI_WLAN_80211_SIGNAL, q.rssi, (int)(q.tx_rate != 0 ? q.tx_rate : 54), NULL, 0);
 		}
@@ -509,15 +511,15 @@ flame_wlan_kern_hello(const uint8_t addr[6])
 void
 flame_wlan_kern_bss_begin(void)
 {
-	lck_mtx_lock(&fw_lock);
+	nami_kpi_mtx_lock(fw_lock);
 	fw_nbss = 0;
-	lck_mtx_unlock(&fw_lock);
+	nami_kpi_mtx_unlock(fw_lock);
 }
 
 void
 flame_wlan_kern_bss(const struct fw_bss *b)
 {
-	lck_mtx_lock(&fw_lock);
+	nami_kpi_mtx_lock(fw_lock);
 	if (fw_nbss < FW_BSS_MAX) {
 		struct flame_wlan_bss *t = &fw_bss[fw_nbss++];
 		memcpy(t->bssid, b->bssid, 6);
@@ -535,40 +537,40 @@ flame_wlan_kern_bss(const struct fw_bss *b)
 			fw_link_bss_heard = true;
 		}
 	}
-	lck_mtx_unlock(&fw_lock);
+	nami_kpi_mtx_unlock(fw_lock);
 }
 
 void
 flame_wlan_kern_scan_done(int32_t status)
 {
-	lck_mtx_lock(&fw_lock);
+	nami_kpi_mtx_lock(fw_lock);
 	fw_scan_status = status;
 	wakeup(&fw_scan_status);
-	lck_mtx_unlock(&fw_lock);
+	nami_kpi_mtx_unlock(fw_lock);
 }
 
 void
 flame_wlan_kern_join_done(int32_t status)
 {
-	lck_mtx_lock(&fw_lock);
+	nami_kpi_mtx_lock(fw_lock);
 	fw_join_status = status;
 	wakeup(&fw_join_status);
-	lck_mtx_unlock(&fw_lock);
+	nami_kpi_mtx_unlock(fw_lock);
 }
 
 void
 flame_wlan_kern_left(int32_t status)
 {
-	lck_mtx_lock(&fw_lock);
+	nami_kpi_mtx_lock(fw_lock);
 	fw_left_status = status;
 	wakeup(&fw_left_status);
-	lck_mtx_unlock(&fw_lock);
+	nami_kpi_mtx_unlock(fw_lock);
 }
 
 void
 flame_wlan_kern_link(bool up, const struct fw_link *info)
 {
-	lck_mtx_lock(&fw_lock);
+	nami_kpi_mtx_lock(fw_lock);
 	bool changed = up != fw_link_up;
 	fw_link_up = up;
 	if (up && info != NULL) {
@@ -582,7 +584,7 @@ flame_wlan_kern_link(bool up, const struct fw_link *info)
 			}
 		}
 	}
-	lck_mtx_unlock(&fw_lock);
+	nami_kpi_mtx_unlock(fw_lock);
 	if (changed && flame_wlan_link_hook != NULL) {
 		flame_wlan_link_hook(up);
 	}
@@ -591,9 +593,9 @@ flame_wlan_kern_link(bool up, const struct fw_link *info)
 void
 flame_wlan_kern_rssi(int16_t rssi, uint16_t tx_rate, const uint8_t bssid[6])
 {
-	lck_mtx_lock(&fw_lock);
+	nami_kpi_mtx_lock(fw_lock);
 	bool ours = fw_link_up && memcmp(bssid, fw_link.bssid, 6) == 0;
-	lck_mtx_unlock(&fw_lock);
+	nami_kpi_mtx_unlock(fw_lock);
 	if (ours) {
 		(void)nami_wlan_80211_ctl(NAMI_WLAN_80211_SIGNAL, rssi, (int)(tx_rate != 0 ? tx_rate : 54), NULL, 0);
 	}
@@ -628,6 +630,9 @@ static const struct cdevsw fw_cdevsw = {
 void
 flame_wlan_init(void)
 {
+	if (fw_lock == NULL) {
+		fw_lock = nami_kpi_mtx_alloc("flame-wlan");
+	}
 	uint32_t on = 1;
 	PE_parse_boot_argn("sweetwifid", &on, sizeof(on));
 	if (!on) {

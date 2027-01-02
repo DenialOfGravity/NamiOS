@@ -30,9 +30,13 @@ extern "C" {
 
 struct processor;
 struct PE_Video;
+struct cdevsw;
+struct selinfo;
 struct sysctl_oid;
 struct sysctl_req;
+struct uio;
 struct vfs_context;
+struct vnode;
 #ifdef BSD_KERNEL_PRIVATE
 struct ifnet;
 typedef struct ifnet *nami_ifnet_ptr_t;
@@ -133,13 +137,35 @@ void            nami_kpi_spin_lock(nami_kpi_spin_t spin);
 bool            nami_kpi_spin_trylock(nami_kpi_spin_t spin);
 void            nami_kpi_spin_unlock(nami_kpi_spin_t spin);
 
-/* Kernel VFS context and rootfs readiness (vfs_context_kernel/rootvnode are private; SYS-69, SYS-82). */
+/* Kernel VFS context, directory read, and rootfs readiness (vfs_context_kernel/vnode_readdir64/rootvnode are private; SYS-69, SYS-82, SYS-83). */
 struct vfs_context *nami_kpi_vfs_context_kernel(void);
 bool                nami_kpi_rootfs_ready(void);
+int                 nami_kpi_vnode_readdir64(struct vnode *vp, struct uio *uio, int flags,
+                        int *eofflag, int *numdirent, struct vfs_context *ctx);
 
 /* Kernel panic state and bounded substring search (panic_active/strnstr are in Private.exports; SYS-82). */
 bool  nami_kpi_panic_active(void);
 char *nami_kpi_strnstr(const char *s, const char *find, size_t slen);
+
+/* Character device kqueue support (cdevsw_setkqueueok is in Private.exports; SYS-83). */
+int nami_kpi_cdevsw_setkqueueok(int maj, const struct cdevsw *csw, int extra_flags);
+
+/*
+ * Portable opaque struct selinfo allocator (SYS-83).
+ * selrecord(), selwakeup(), and selthreadclear() are in BSDKernel.exports,
+ * but struct selinfo layout is KERNEL_PRIVATE (embeds internal waitq/klist).
+ */
+struct selinfo *nami_kpi_selinfo_alloc(void);
+void            nami_kpi_selinfo_free(struct selinfo *si);
+
+/*
+ * Portable AES-128-CBC / single-block ECB decryption (SYS-83).
+ * aes_decrypt_key128() and aes_decrypt_cbc() are in Unsupported.exports;
+ * portable Wi-Fi drivers (RFC 3394 WPA2 key unwrap) call this wrapper instead.
+ * Passing iv == NULL uses an all-zero IV (1-block ECB when blocks == 1).
+ */
+int nami_kpi_aes128_cbc_decrypt(const uint8_t key[16], const uint8_t iv[16],
+        const uint8_t *in, uint8_t *out, size_t blocks);
 
 /*
  * Consolidated multi-SoC MMIO & carveout mapping (SYS-43).
@@ -418,10 +444,6 @@ extern void          kmem_free_external(vm_map_t map, vm_offset_t addr, vm_size_
 kern_return_t nami_kpi_kmem_alloc_contig(vm_map_t map, vm_offset_t *addrp, vm_size_t size,
                   vm_offset_t mask, ppnum_t max_pnum, ppnum_t pnum_mask,
                   uint32_t flags, vm_tag_t tag);
-
-/* Private VFS directory read helper (vnode_open/vn_rdwr/vnode_getattr/vnode_setattr are exported). */
-errno_t nami_kpi_vnode_readdir64(vnode_t vp, struct uio *uio, int flags,
-            int *eofflag, int *numdirent, vfs_context_t ctx);
 
 /* AMFI/Quarantine MACF policy hooks & private proc/task/cs_blob accessors (not in config/*.exports). */
 struct cs_blob;

@@ -37,32 +37,61 @@
 #include <sys/select.h>
 #include <sys/ioccom.h>
 #include <sys/sysctl.h>
-#include "nami_sysctl.h"
 #include <sys/vnode.h>
 #include <miscfs/devfs/devfs.h>
-#include <kern/locks.h>
-#include <kern/kalloc.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
-#include <os/atomic_private.h>
 #include "nami_qcom_ipc.h"
 #include "nami_ipa.h"                  /* 1076 */
 #include "nami_stall.h"
 #include "nami_startup.h"
+#include "nami_kpi.h"
 
 #ifdef NAMI_KEXT_BUILD
 NAMI_KEXT_PLATFORM_PROVIDE("QcomIPC", NAMI_QCOM_IPC_ABI_VERSION);
 #endif
 
-extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
-static LCK_GRP_DECLARE(smem_grp, "redwood-smem");
-LCK_MTX_DECLARE(redwood_smem_alloc_lock, &smem_grp);   /* our side's SMEM allocations, under the TCSR mutex too (nami_adsp.c) */
+
+/* SMEM allocation lock shared with nami_adsp.c (QcomAudioADSP). */
+static nami_kpi_mtx_t g_smem_alloc_lock;
+
+static nami_kpi_mtx_t
+smem_alloc_lock_get(void)
+{
+	nami_kpi_mtx_t m = __atomic_load_n(&g_smem_alloc_lock, __ATOMIC_ACQUIRE);
+	if (m != NULL) {
+		return m;
+	}
+	nami_kpi_mtx_t fresh = nami_kpi_mtx_alloc("redwood-smem");
+	if (fresh == NULL) {
+		return NULL;
+	}
+	nami_kpi_mtx_t expected = NULL;
+	if (!__atomic_compare_exchange_n(&g_smem_alloc_lock, &expected, fresh, false,
+	    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		nami_kpi_mtx_free(fresh);
+		return expected;
+	}
+	return fresh;
+}
+
+void
+nami_qcom_ipc_smem_lock(void)
+{
+	nami_kpi_mtx_lock(smem_alloc_lock_get());
+}
+
+void
+nami_qcom_ipc_smem_unlock(void)
+{
+	nami_kpi_mtx_unlock(smem_alloc_lock_get());
+}
 
 void sweet_bb_init(void);
 
@@ -70,12 +99,11 @@ void sweet_bb_init(void);
 
 uint32_t sweet_bb;
 
-static LCK_GRP_DECLARE(sbb_grp, "sweet-bb");
-static LCK_MTX_DECLARE(ml_lock, &sbb_grp);      /* the GLINK FIFOs, intents, channel state */
-static LCK_MTX_DECLARE(q_lock, &sbb_grp);       /* the packet queues (taken inside ml_lock, never the other way) */
+static nami_kpi_mtx_t ml_lock;      /* the GLINK FIFOs, intents, channel state */
+static nami_kpi_mtx_t q_lock;       /* the packet queues (taken inside ml_lock, never the other way) */
 
 static const struct sbb_modem_ops sbb_no_modem;
-static const struct sbb_modem_ops *_Atomic sbb_modem_cur;
+static const struct sbb_modem_ops *sbb_modem_cur;
 
 int
 sbb_register_modem_ops(const struct sbb_modem_ops *ops)
@@ -84,7 +112,7 @@ sbb_register_modem_ops(const struct sbb_modem_ops *ops)
 	if (ops == NULL) {
 		return EINVAL;
 	}
-	os_atomic_store(&sbb_modem_cur, ops, release);
+	__atomic_store_n(&sbb_modem_cur, ops, __ATOMIC_RELEASE);
 	nami_startup_notify_provider("sbb_modem_ops");
 	return 0;
 }
@@ -92,7 +120,7 @@ sbb_register_modem_ops(const struct sbb_modem_ops *ops)
 const struct sbb_modem_ops *
 sbb_modem(void)
 {
-	const struct sbb_modem_ops *ops = os_atomic_load(&sbb_modem_cur, acquire);
+	const struct sbb_modem_ops *ops = __atomic_load_n(&sbb_modem_cur, __ATOMIC_ACQUIRE);
 	return ops != NULL ? ops : &sbb_no_modem;
 }
 
@@ -157,22 +185,22 @@ sbb_qmux_server_gone(uint32_t node, uint32_t port)
 	}
 }
 
-static void (*_Atomic sbb_wlan_qrtr_enqueue_cb)(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n);
-static void (*_Atomic sbb_wlan_wake_cb)(void);
+static void (*sbb_wlan_qrtr_enqueue_cb)(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n);
+static void (*sbb_wlan_wake_cb)(void);
 
 void
 sbb_register_wlan_qrtr(void (*enqueue_fn)(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n),
     void (*wake_fn)(void))
 {
-	os_atomic_store(&sbb_wlan_qrtr_enqueue_cb, enqueue_fn, release);
-	os_atomic_store(&sbb_wlan_wake_cb, wake_fn, release);
+	__atomic_store_n(&sbb_wlan_qrtr_enqueue_cb, enqueue_fn, __ATOMIC_RELEASE);
+	__atomic_store_n(&sbb_wlan_wake_cb, wake_fn, __ATOMIC_RELEASE);
 }
 
 static inline void
 sbb_wlan_qrtr_dispatch(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n)
 {
 	void (*fn)(const struct sbb_qrtr_hdr *, const uint8_t *, uint32_t) =
-	    os_atomic_load(&sbb_wlan_qrtr_enqueue_cb, acquire);
+	    __atomic_load_n(&sbb_wlan_qrtr_enqueue_cb, __ATOMIC_ACQUIRE);
 	if (fn != NULL) {
 		fn(h, d, n);
 	}
@@ -181,7 +209,7 @@ sbb_wlan_qrtr_dispatch(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t 
 static inline void
 sbb_wlan_wake_dispatch(void)
 {
-	void (*fn)(void) = os_atomic_load(&sbb_wlan_wake_cb, acquire);
+	void (*fn)(void) = __atomic_load_n(&sbb_wlan_wake_cb, __ATOMIC_ACQUIRE);
 	if (fn != NULL) {
 		fn();
 	}
@@ -200,13 +228,16 @@ sbb_ms(void)
 static void
 sleep_us(uint32_t us)
 {
-	delay_for_interval(us, NSEC_PER_USEC);
+	if (us >= 1000u) {
+		nami_kpi_sleep_ms(us / 1000u);
+	} else if (us > 0u) {
+		nami_kpi_delay_us(us);
+	}
 }
 
 /* ---- registers: SMEM (carve-out, device mapping: 32-bit accesses only), TCSR mutex, IPCC ---- */
 
 #include <pexpert/arm64/nami_board.h>
-#include "nami_kpi.h"
 static uint64_t sbb_smem_pa, sbb_smem_size, sbb_tcsr_pa, sbb_ipcc_pa;
 #define SMEM_HOST_APPS          0u
 #define SMEM_HOST_MODEM         1u
@@ -238,7 +269,7 @@ void sweet_ipcc_take_adsp(uint32_t *glink_cnt, uint32_t *smp2p_cnt);
 #define GLINK_TX_FIFO_SIZE      16384u
 
 static vm_offset_t smem_va, tcsr_va, ipcc_va;
-static LCK_SPIN_DECLARE(ipcc_lock, &sbb_grp);
+static nami_kpi_spin_t ipcc_lock;
 static volatile uint32_t ipcc_init_once, sbb_woken;
 static int sbb_wait_chan;
 static bool ipcc_irq_on;
@@ -250,7 +281,6 @@ bool sweet_ipcc_irq_live(void);
 static void (* volatile ipcc_adsp_wake)(void);
 static uint32_t ipcc_adsp_glink, ipcc_adsp_smp2p, ipcc_mpss_glink;
 static uint64_t ipcc_irqs, ipcc_tot_adsp_glink, ipcc_tot_adsp_smp2p, ipcc_tot_mpss_glink;
-SYSCTL_QUAD(_nami_net, OID_AUTO, ipcc_irqs, CTLFLAG_RD | CTLFLAG_LOCKED, &ipcc_irqs, "");
 static int
 sysctl_sweet_ipcc_stats SYSCTL_HANDLER_ARGS
 {
@@ -260,8 +290,6 @@ sysctl_sweet_ipcc_stats SYSCTL_HANDLER_ARGS
 	    ipcc_irqs, ipcc_tot_mpss_glink, ipcc_tot_adsp_glink, ipcc_tot_adsp_smp2p);
 	return SYSCTL_OUT(req, s, strlen(s) + 1);
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, ipcc_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-    NULL, 0, sysctl_sweet_ipcc_stats, "A", "IPCC interrupt and client signal counts");
 
 static inline uint32_t
 rd32(vm_offset_t va)
@@ -335,13 +363,13 @@ regs_map(void)
 		}
 	}
 	if (smem_va == 0) {
-		smem_va = ml_io_map((vm_offset_t)sbb_smem_pa, (vm_size_t)sbb_smem_size);
+		smem_va = nami_kpi_io_map(sbb_smem_pa, (vm_size_t)sbb_smem_size, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 	}
 	if (tcsr_va == 0) {
-		tcsr_va = ml_io_map((vm_offset_t)sbb_tcsr_pa, 0x1000);
+		tcsr_va = nami_kpi_io_map(sbb_tcsr_pa, 0x1000, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 	}
 	if (ipcc_va == 0) {
-		ipcc_va = ml_io_map((vm_offset_t)sbb_ipcc_pa, 0x1000);
+		ipcc_va = nami_kpi_io_map(sbb_ipcc_pa, 0x1000, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 	}
 	return smem_va && tcsr_va && ipcc_va;
 }
@@ -357,7 +385,7 @@ sweet_ipcc_irq(__unused void *arg)
 {
 	nami_kpi_irq_set_mask(ipcc_intid, true);
 	ipcc_irq_armed = false;
-	os_atomic_inc(&ipcc_irqs, relaxed);
+	__atomic_add_fetch(&ipcc_irqs, 1ULL, __ATOMIC_RELAXED);
 	uint32_t who = ipcc_va ? ipcc_rd(IPCC_RECEIVED) : IPCC_NOBODY;
 	uint32_t cli = who >> 16;
 	void (*fn)(void) = ipcc_adsp_wake;
@@ -389,9 +417,10 @@ sweet_ipcc_init(void)
 		return;
 	}
 	if (ipcc_va == 0) {
-		ipcc_va = ml_io_map((vm_offset_t)sbb_ipcc_pa, 0x1000);
+		ipcc_va = nami_kpi_io_map(sbb_ipcc_pa, 0x1000, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 	}
-	if (ipcc_va && os_atomic_cmpxchg(&ipcc_init_once, 0u, 1u, acq_rel)) {
+	uint32_t ipcc_exp = 0u;
+	if (ipcc_va && __atomic_compare_exchange_n(&ipcc_init_once, &ipcc_exp, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 		if (!nami_soc_irq(NAMI_IRQ_IPCC, &ipcc_intid)) {
 			SAY("missing ipcc board IRQ, polling only\n");
 		} else {
@@ -416,7 +445,7 @@ sweet_ipcc_drain(void)
 	if (!ipcc_va) {
 		return;
 	}
-	lck_spin_lock(&ipcc_lock);
+	nami_kpi_spin_lock(ipcc_lock);
 	bool unknown = false, saw_lpass = false, saw_mpss = false;
 	for (unsigned i = 0; i < 32; i++) {
 		uint32_t who = ipcc_rd(IPCC_RECEIVED);
@@ -451,7 +480,7 @@ sweet_ipcc_drain(void)
 		ipcc_irq_armed = true;
 		nami_kpi_irq_set_mask(ipcc_intid, false);
 	}
-	lck_spin_unlock(&ipcc_lock);
+	nami_kpi_spin_unlock(ipcc_lock);
 	if (saw_mpss) {
 		sbb_wake();
 	}
@@ -542,7 +571,7 @@ sweet_ipcc_syssleep_post_wake(void)
 {
 	uint32_t no = 0;
 	if (ipcc_intid != 0 && nami_syssleep_last_wake(&no) == ipcc_intid) {
-		os_atomic_store(&mw_arm, no + 1, relaxed);
+		__atomic_store_n(&mw_arm, no + 1, __ATOMIC_RELAXED);
 	}
 	sweet_ipcc_drain();
 	void (*fn)(void) = ipcc_adsp_wake;
@@ -571,12 +600,12 @@ sweet_ipcc_pending_nosleep(void)
 void
 sweet_ipcc_take_adsp(uint32_t *glink_cnt, uint32_t *smp2p_cnt)
 {
-	lck_spin_lock(&ipcc_lock);
+	nami_kpi_spin_lock(ipcc_lock);
 	*glink_cnt = ipcc_adsp_glink;
 	ipcc_adsp_glink = 0;
 	*smp2p_cnt = ipcc_adsp_smp2p;
 	ipcc_adsp_smp2p = 0;
-	lck_spin_unlock(&ipcc_lock);
+	nami_kpi_spin_unlock(ipcc_lock);
 }
 
 /* ---- SMEM (port of wland smem.c: partitions the apps CPU is part of, or the global one, only) ---- */
@@ -688,7 +717,7 @@ smem_alloc(unsigned item, uint32_t size, vm_offset_t *va)
 	if (smem_part(SMEM_HOST_MODEM, &p) != 0) {
 		return -1;
 	}
-	lck_mtx_lock(&redwood_smem_alloc_lock);
+	nami_qcom_ipc_smem_lock();
 	bool locked = false;
 	for (int i = 0; i < 100000 && !locked; i++) {
 		tcsr_wr(APPS_PROC_ID);
@@ -714,7 +743,7 @@ smem_alloc(unsigned item, uint32_t size, vm_offset_t *va)
 		}
 		tcsr_wr(0);
 	}
-	lck_mtx_unlock(&redwood_smem_alloc_lock);
+	nami_qcom_ipc_smem_unlock();
 	return r;
 }
 
@@ -874,7 +903,7 @@ struct sbb_chan {
 	bool open;
 	bool drop_when_closed;
 	pid_t pid;
-	struct selinfo sel;
+	struct selinfo *sel;
 	uint64_t writes, write_bytes, reads;
 	uint32_t refused;
 	const char *name;
@@ -956,16 +985,16 @@ qr_slot_owns_locked(unsigned s, uint32_t port)
 static int
 qr_owner_port(uint32_t port)
 {
-	lck_mtx_lock(&q_lock);
+	nami_kpi_mtx_lock(q_lock);
 	int s = qr_owner_locked(port);
-	lck_mtx_unlock(&q_lock);
+	nami_kpi_mtx_unlock(q_lock);
 	return s;
 }
 
 static void
 pkt_free(struct sbb_pkt *p)
 {
-	kfree_data(p, sizeof(*p) + p->n);
+	nami_kpi_free(p, sizeof(*p) + p->n);
 }
 
 /* q_lock held */
@@ -976,7 +1005,7 @@ q_put_locked(struct sbb_q *q, const struct sbb_qrtr_hdr *h, const uint8_t *d, ui
 		q->dropped++;
 		return false;
 	}
-	struct sbb_pkt *p = kalloc_data(sizeof(*p) + n, Z_WAITOK);
+	struct sbb_pkt *p = nami_kpi_alloc(sizeof(*p) + n);
 	if (p == NULL) {
 		q->dropped++;
 		return false;
@@ -1002,7 +1031,7 @@ q_put_locked(struct sbb_q *q, const struct sbb_qrtr_hdr *h, const uint8_t *d, ui
 static struct sbb_pkt *
 q_pop(struct sbb_q *q)
 {
-	lck_mtx_lock(&q_lock);
+	nami_kpi_mtx_lock(q_lock);
 	struct sbb_pkt *p = q->first;
 	if (p) {
 		q->first = p->next;
@@ -1012,7 +1041,7 @@ q_pop(struct sbb_q *q)
 		q->count--;
 		q->bytes -= p->n;
 	}
-	lck_mtx_unlock(&q_lock);
+	nami_kpi_mtx_unlock(q_lock);
 	return p;
 }
 
@@ -1036,7 +1065,9 @@ chan_deliver_locked(struct sbb_chan *c, const struct sbb_qrtr_hdr *h, const uint
 	}
 	if (ok) {
 		wakeup(&c->q);
-		selwakeup(&c->sel);
+		if (c->sel != NULL) {
+			selwakeup(c->sel);
+		}
 	}
 	*was_open_out = was_open;
 	*cnt_out = c->q.count;
@@ -1051,9 +1082,9 @@ chan_deliver(struct sbb_chan *c, const struct sbb_qrtr_hdr *h, const uint8_t *d,
 	bool was_open = false;
 	uint32_t cnt = 0, bytes = 0;
 	uint64_t drop = 0;
-	lck_mtx_lock(&q_lock);
+	nami_kpi_mtx_lock(q_lock);
 	bool ok = chan_deliver_locked(c, h, d, n, &was_open, &cnt, &bytes, &drop);
-	lck_mtx_unlock(&q_lock);
+	nami_kpi_mtx_unlock(q_lock);
 	if (!ok && was_open && (drop < 10 || drop % 1000 == 0)) {
 		SAY("%s queue full (%u packets, %u bytes): packet type %u to port %#x dropped (%llu dropped)\n",
 		    c->name ? c->name : "chan", cnt, bytes, h->type, h->dst_port, drop);
@@ -1099,9 +1130,9 @@ sbb_dev_data(unsigned which, uint32_t src_port, uint32_t dst_port, const void *d
 	bool was_open = false;
 	uint32_t cnt = 0, bytes = 0;
 	uint64_t drop = 0;
-	lck_mtx_lock(&q_lock);
+	nami_kpi_mtx_lock(q_lock);
 	bool ok = chan_deliver_locked(c, &h, (const uint8_t *)data, len, &was_open, &cnt, &bytes, &drop);
-	lck_mtx_unlock(&q_lock);
+	nami_kpi_mtx_unlock(q_lock);
 	if (!was_open) {
 		return -1;
 	}
@@ -1119,18 +1150,18 @@ sbb_dev_open(unsigned which)
 	if (c == NULL) {
 		return false;
 	}
-	lck_mtx_lock(&q_lock);
+	nami_kpi_mtx_lock(q_lock);
 	bool open = c->open;
-	lck_mtx_unlock(&q_lock);
+	nami_kpi_mtx_unlock(q_lock);
 	return open;
 }
 
 static void
 to_router(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n)
 {
-	lck_mtx_lock(&q_lock);
+	nami_kpi_mtx_lock(q_lock);
 	bool ok = q_put_locked(&q_router, h, d, n);
-	lck_mtx_unlock(&q_lock);
+	nami_kpi_mtx_unlock(q_lock);
 	if (!ok && (q_router.dropped < 10 || q_router.dropped % 1000 == 0)) {
 		SAY("router's queue full: packet type %u to port %#x dropped (%llu dropped)\n", h->type, h->dst_port, q_router.dropped);
 	}
@@ -1211,9 +1242,9 @@ chan_broadcast_ctrl(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n, 
 		if ((int)s == skip_slot) {
 			continue;
 		}
-		lck_mtx_lock(&q_lock);
+		nami_kpi_mtx_lock(q_lock);
 		bool is_open = qr_slots[s].chan.open;
-		lck_mtx_unlock(&q_lock);
+		nami_kpi_mtx_unlock(q_lock);
 		if (is_open) {
 			chan_deliver(&qr_slots[s].chan, h, d, n);
 		}
@@ -1261,7 +1292,7 @@ mw_note(uint16_t cmd, const struct sbb_qrtr_hdr *h, const uint8_t *p, uint32_t p
 			}
 		}
 	}
-	uint32_t arm = mw_arm ? os_atomic_xchg(&mw_arm, 0u, relaxed) : 0;
+	uint32_t arm = mw_arm ? __atomic_exchange_n(&mw_arm, 0u, __ATOMIC_RELAXED) : 0;
 	bool first = arm != 0;
 	if (first) {
 		uint32_t k = mw_next++ % MW_WAKES;
@@ -1304,12 +1335,12 @@ sysctl_modem_msgs SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1)
 	size_t cap = 8192;
-	char *s = kalloc_data(cap, Z_WAITOK | Z_ZERO);
+	char *s = nami_kpi_alloc(cap);
 	if (s == NULL) {
 		return ENOMEM;
 	}
 	int o = 0;
-	lck_mtx_lock(&ml_lock);
+	nami_kpi_mtx_lock(ml_lock);
 	if (arg2 == 0) {
 		o = scnprintf(s, cap, "%u types, %u lost | svc msg kind(0 req 2 resp 4 ind) count wakes\n", mw_ntype, mw_lost);
 		for (uint32_t i = 0; i < mw_ntype; i++) {
@@ -1332,15 +1363,11 @@ sysctl_modem_msgs SYSCTL_HANDLER_ARGS
 			o += scnprintf(s + o, cap - (size_t)o, "\n");
 		}
 	}
-	lck_mtx_unlock(&ml_lock);
+	nami_kpi_mtx_unlock(ml_lock);
 	int e = SYSCTL_OUT(req, s, (size_t)o + 1);
-	kfree_data(s, cap);
+	nami_kpi_free(s, cap);
 	return e;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, modem_msgs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_modem_msgs, "A",
-    "PWR-22: QMI messages from the modem by service, message and kind, and how many of them ended AP sleep");
-SYSCTL_PROC(_nami_net, OID_AUTO, modem_wakes, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 1, sysctl_modem_msgs, "A",
-    "PWR-22: the last modem wakes (number as in kern.sweet_syssleep_log) and the first things the modem had sent");
 
 static void
 qrtr_in(const uint8_t *d, uint32_t n)
@@ -1687,7 +1714,7 @@ link_reinit(uint32_t timeout_ms, const char *why)
 		SAY("link: cannot map SMEM/TCSR/IPCC\n");
 		return ENXIO;
 	}
-	lck_mtx_lock(&ml_lock);
+	nami_kpi_mtx_lock(ml_lock);
 	gl.reinits++;
 	gl.state = 0;
 	gl.open_tx = gl.open_acked = gl.opened_by_remote = gl.version_done = gl.intent_req_acked = gl.hello_due = false;
@@ -1696,13 +1723,13 @@ link_reinit(uint32_t timeout_ms, const char *why)
 	gl.next_iid = 100;
 	gl.desc = 0;
 	if (gl.rxbuf == NULL) {
-		gl.rxbuf = kalloc_data(RXBUF_SIZE, Z_WAITOK | Z_ZERO);
+		gl.rxbuf = nami_kpi_alloc(RXBUF_SIZE);
 	}
 	if (gl.rxbuf == NULL || smem_alloc(ITEM_GLINK_DESC, 32, &gl.desc) != 0 ||
 	    smem_alloc(ITEM_GLINK_TX, GLINK_TX_FIFO_SIZE, &gl.tx) != 0 || smem_get(ITEM_GLINK_TX, &gl.tx, &txlen) != 0 ||
 	    smem_get(ITEM_GLINK_RX, &rx, &rxlen) != 0 || txlen < 64 || rxlen < 64) {
 		gl.desc = 0;
-		lck_mtx_unlock(&ml_lock);
+		nami_kpi_mtx_unlock(ml_lock);
 		SAY("link (%s): SMEM items 478/479/480 not there (the modem not booted?)\n", why);
 		return ENXIO;
 	}
@@ -1713,35 +1740,35 @@ link_reinit(uint32_t timeout_ms, const char *why)
 	wr32(gl.desc + DESC_TX_HEAD, 0);
 	settle();
 	glink_cmd(GLINK_CMD_VERSION, 1, FEAT_INTENT_REUSE, NULL, 0);
-	lck_mtx_unlock(&ml_lock);
+	nami_kpi_mtx_unlock(ml_lock);
 	/* the router forgets the modem's servers and its clients there (as a BYE) */
 	struct sbb_qrtr_hdr bye = { 1, SBB_QRTR_BYE, SBB_NODE_MODEM, SBB_PORT_CTRL, 0, 20, SBB_NODE_APPS, SBB_PORT_CTRL };
 	uint32_t byew[5] = { SBB_QRTR_BYE, 0, 0, 0, 0 };
-	lck_mtx_lock(&ml_lock);
+	nami_kpi_mtx_lock(ml_lock);
 	for (int i = 0; i < NSRV; i++) {
 		if (srv[i].node != SBB_NODE_APPS) {
 			srv[i].up = false;
 		}
 	}
-	lck_mtx_unlock(&ml_lock);
+	nami_kpi_mtx_unlock(ml_lock);
 	if (sweet_bb & SBB_QMUX) {
-		lck_mtx_lock(&q_lock);
+		nami_kpi_mtx_lock(q_lock);
 		q_put_locked(&q_router, &bye, (const uint8_t *)byew, sizeof(byew));
-		lck_mtx_unlock(&q_lock);
+		nami_kpi_mtx_unlock(q_lock);
 	}
 	SAY("link (%s): desc %#lx tx fifo %u, rx fifo %u: VERSION sent, waiting for IPCRTR\n", why, (unsigned long)(gl.desc - smem_va +
 	    (unsigned long)sbb_smem_pa), gl.tx_len, gl.rx_len);
 	sbb_wake();
 	uint64_t end = sbb_ms() + (timeout_ms ? timeout_ms : 5000);
 	while (sbb_ms() < end) {
-		lck_mtx_lock(&ml_lock);
+		nami_kpi_mtx_lock(ml_lock);
 		pump_locked();
 		bool up = gl.open_acked && gl.opened_by_remote;
 		if (up) {
 			gl.state = 2;
 			gl.ups++;
 		}
-		lck_mtx_unlock(&ml_lock);
+		nami_kpi_mtx_unlock(ml_lock);
 		if (up) {
 			SAY("link: IPCRTR open (rcid %u, up #%u)\n", gl.rcid, gl.ups);
 			sbb_wake();
@@ -1783,9 +1810,9 @@ link_send(const uint8_t *data, uint32_t len)
 	uint64_t end = sbb_ms() + 3000;
 	int asked = 0, i, e;
 	uint32_t iid;
-	lck_mtx_lock(&ml_lock);
+	nami_kpi_mtx_lock(ml_lock);
 	if (gl.state != 2) {
-		lck_mtx_unlock(&ml_lock);
+		nami_kpi_mtx_unlock(ml_lock);
 		return ENOTCONN;
 	}
 	while ((i = find_intent(len)) < 0) {
@@ -1824,12 +1851,12 @@ link_send(const uint8_t *data, uint32_t len)
 	gl.tx_pkts++;
 	gl.tx_bytes += len;
 	gl.last_traffic = sbb_ms();
-	lck_mtx_unlock(&ml_lock);
+	nami_kpi_mtx_unlock(ml_lock);
 	return 0;
 fail:
 	gl.tx_fail++;
 	e = gl.state != 2 ? ENOTCONN : (sbb_ms() > end ? ETIMEDOUT : EIO);
-	lck_mtx_unlock(&ml_lock);
+	nami_kpi_mtx_unlock(ml_lock);
 	if (gl.tx_fail <= 20 || gl.tx_fail % 100 == 0) {
 		SAY("link: cannot send %u bytes (intents %d, failure #%u, error %d)\n", len, gl.nri, gl.tx_fail, e);
 	}
@@ -1847,7 +1874,7 @@ qrtr_send_hdr(const struct sbb_qrtr_hdr *in, const void *payload, uint32_t len)
 	h.version = 1;
 	h.src_node = SBB_NODE_APPS;
 	h.size = len;
-	uint8_t *b = kalloc_data(sizeof(h) + padded, Z_WAITOK | Z_ZERO);
+	uint8_t *b = nami_kpi_alloc(sizeof(h) + padded);
 	if (b == NULL) {
 		return ENOMEM;
 	}
@@ -1856,7 +1883,7 @@ qrtr_send_hdr(const struct sbb_qrtr_hdr *in, const void *payload, uint32_t len)
 		memcpy(b + sizeof(h), payload, len);
 	}
 	int e = link_send(b, (uint32_t)sizeof(h) + padded);
-	kfree_data(b, sizeof(h) + padded);
+	nami_kpi_free(b, sizeof(h) + padded);
 	return e;
 }
 
@@ -1893,7 +1920,7 @@ bool
 sbb_server_svc(uint32_t svc, uint32_t *node, uint32_t *port, uint32_t *verinst)
 {
 	bool found = false;
-	lck_mtx_lock(&ml_lock);
+	nami_kpi_mtx_lock(ml_lock);
 	for (int i = 0; i < NSRV && !found; i++) {
 		if (srv[i].up && srv[i].svc == svc) {
 			*node = srv[i].node;
@@ -1902,7 +1929,7 @@ sbb_server_svc(uint32_t svc, uint32_t *node, uint32_t *port, uint32_t *verinst)
 			found = true;
 		}
 	}
-	lck_mtx_unlock(&ml_lock);
+	nami_kpi_mtx_unlock(ml_lock);
 	return found;
 }
 
@@ -1910,7 +1937,7 @@ bool
 sbb_server(uint32_t svc, uint32_t inst, uint32_t *node, uint32_t *port, uint32_t *version)
 {
 	bool found = false;
-	lck_mtx_lock(&ml_lock);
+	nami_kpi_mtx_lock(ml_lock);
 	for (int i = 0; i < NSRV && !found; i++) {
 		if (srv[i].up && srv[i].svc == svc && (srv[i].inst >> 8) == inst) {
 			*node = srv[i].node;
@@ -1919,7 +1946,7 @@ sbb_server(uint32_t svc, uint32_t inst, uint32_t *node, uint32_t *port, uint32_t
 			found = true;
 		}
 	}
-	lck_mtx_unlock(&ml_lock);
+	nami_kpi_mtx_unlock(ml_lock);
 	return found;
 }
 
@@ -1931,7 +1958,7 @@ static uint64_t rounds;
 void
 sbb_wake(void)
 {
-	os_atomic_store(&sbb_woken, 1u, release);
+	__atomic_store_n(&sbb_woken, 1u, __ATOMIC_RELEASE);
 	thread_wakeup(&sbb_wait_chan);
 }
 
@@ -1946,7 +1973,7 @@ sbb_thread(__unused void *param, __unused wait_result_t wr)
 	for (;;) {
 		rounds++;
 		sweet_ipcc_drain();
-		lck_mtx_lock(&ml_lock);
+		nami_kpi_mtx_lock(ml_lock);
 		if (gl.desc != 0) {
 			pump_locked();
 		}
@@ -1954,7 +1981,7 @@ sbb_thread(__unused void *param, __unused wait_result_t wr)
 		if (hello) {
 			gl.hello_due = false;
 		}
-		lck_mtx_unlock(&ml_lock);
+		nami_kpi_mtx_unlock(ml_lock);
 		if (hello) {
 			uint32_t pkt[5] = { SBB_QRTR_HELLO, 0, 0, 0, 0 };
 			int e = sbb_qrtr_send(SBB_QRTR_HELLO, SBB_PORT_CTRL, SBB_NODE_MODEM, SBB_PORT_CTRL, pkt, sizeof(pkt));
@@ -2016,12 +2043,12 @@ sbb_thread(__unused void *param, __unused wait_result_t wr)
 		} else {
 			us = idle_ms < 2000 ? 1000 : (idle_us < 1000 ? 1000 : idle_us);
 		}
-		if (!os_atomic_load(&sbb_woken, acquire)) {
+		if (!__atomic_load_n(&sbb_woken, __ATOMIC_ACQUIRE)) {
 			uint64_t dl;
 			clock_interval_to_deadline(us, NSEC_PER_USEC, &dl);
 			if (assert_wait_deadline(&sbb_wait_chan, THREAD_UNINT, dl) == THREAD_WAITING) {
 				sweet_ipcc_drain();
-				if (os_atomic_load(&sbb_woken, acquire) || (us >= 250000 && !sweet_ipcc_irq_live())) {
+				if (__atomic_load_n(&sbb_woken, __ATOMIC_ACQUIRE) || (us >= 250000 && !sweet_ipcc_irq_live())) {
 					/* 1310: the drain left the IRQ masked (a client nobody takes): not a long wait, loop again */
 					nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 				} else {
@@ -2029,7 +2056,7 @@ sbb_thread(__unused void *param, __unused wait_result_t wr)
 				}
 			}
 		}
-		os_atomic_store(&sbb_woken, 0u, relaxed);
+		__atomic_store_n(&sbb_woken, 0u, __ATOMIC_RELAXED);
 	}
 }
 
@@ -2055,7 +2082,9 @@ static void
 chan_close_locked(struct sbb_chan *c)
 {
 	c->open = false;
-	selthreadclear(&c->sel);
+	if (c->sel != NULL) {
+		selthreadclear(c->sel);
+	}
 	wakeup(&c->q);
 }
 
@@ -2064,20 +2093,21 @@ chan_read(struct sbb_chan *c, struct uio *uio, int ioflag, const char *wmesg)
 {
 	struct sbb_pkt *p;
 	int e = 0;
-	lck_mtx_lock(&q_lock);
+	nami_kpi_mtx_lock(q_lock);
 	while ((p = c->q.first) == NULL) {
 		if (ioflag & IO_NDELAY) {
-			lck_mtx_unlock(&q_lock);
+			nami_kpi_mtx_unlock(q_lock);
 			return EWOULDBLOCK;
 		}
-		e = msleep(&c->q, &q_lock, PCATCH | PZERO, wmesg, NULL);
-		if (e) {
-			lck_mtx_unlock(&q_lock);
-			return e;
+		(void)wmesg;
+		wait_result_t wr = nami_kpi_mtx_sleep(q_lock, &c->q, THREAD_ABORTSAFE);
+		if (wr != THREAD_AWAKENED) {
+			nami_kpi_mtx_unlock(q_lock);
+			return EINTR;
 		}
 	}
 	if (uio_resid(uio) < (user_ssize_t)(sizeof(p->h) + p->n)) {
-		lck_mtx_unlock(&q_lock);
+		nami_kpi_mtx_unlock(q_lock);
 		return EMSGSIZE;
 	}
 	c->q.first = p->next;
@@ -2086,7 +2116,7 @@ chan_read(struct sbb_chan *c, struct uio *uio, int ioflag, const char *wmesg)
 	}
 	c->q.count--;
 	c->q.bytes -= p->n;
-	lck_mtx_unlock(&q_lock);
+	nami_kpi_mtx_unlock(q_lock);
 	p->h.size = p->n;
 	e = uiomove((caddr_t)&p->h, sizeof(p->h), uio);
 	if (e == 0 && p->n) {
@@ -2102,12 +2132,14 @@ chan_select(struct sbb_chan *c, int which, void *wql, proc_t p)
 {
 	int ready = 0;
 	if (which == FREAD) {
-		lck_mtx_lock(&q_lock);
+		nami_kpi_mtx_lock(q_lock);
 		ready = c->q.first != NULL;
 		if (!ready) {
-			selrecord(p, &c->sel, wql);
+			if (c->sel != NULL) {
+				selrecord(p, c->sel, wql);
+			}
 		}
-		lck_mtx_unlock(&q_lock);
+		nami_kpi_mtx_unlock(q_lock);
 	} else if (which == FWRITE) {
 		ready = 1;
 	}
@@ -2121,18 +2153,18 @@ chan_select(struct sbb_chan *c, int which, void *wql, proc_t p)
 static int
 mq_open(__unused dev_t d, __unused int flags, __unused int devtype, proc_t p)
 {
-	lck_mtx_lock(&ml_lock);
-	lck_mtx_lock(&q_lock);
+	nami_kpi_mtx_lock(ml_lock);
+	nami_kpi_mtx_lock(q_lock);
 	if (chan_wland.open) {
-		lck_mtx_unlock(&q_lock);
-		lck_mtx_unlock(&ml_lock);
+		nami_kpi_mtx_unlock(q_lock);
+		nami_kpi_mtx_unlock(ml_lock);
 		return EBUSY;
 	}
 	chan_wland.open = true;
 	chan_wland.pid = proc_pid(p);
 	unsigned n = chan_replay_servers_locked(&chan_wland);
-	lck_mtx_unlock(&q_lock);
-	lck_mtx_unlock(&ml_lock);
+	nami_kpi_mtx_unlock(q_lock);
+	nami_kpi_mtx_unlock(ml_lock);
 	SAY("/dev/sweet-mqrtr opened by pid %d (link state %d, %u servers given again)\n", chan_wland.pid, gl.state, n);
 	return 0;
 }
@@ -2140,9 +2172,9 @@ mq_open(__unused dev_t d, __unused int flags, __unused int devtype, proc_t p)
 static int
 mq_close(__unused dev_t d, __unused int flags, __unused int devtype, __unused proc_t p)
 {
-	lck_mtx_lock(&q_lock);
+	nami_kpi_mtx_lock(q_lock);
 	chan_close_locked(&chan_wland);
-	lck_mtx_unlock(&q_lock);
+	nami_kpi_mtx_unlock(q_lock);
 	q_clear(&chan_wland.q);
 	SAY("/dev/sweet-mqrtr closed (pid %d): %llu packets read, %llu written (%llu bytes), %u refused, %llu dropped\n",
 	    chan_wland.pid, chan_wland.reads, chan_wland.writes, chan_wland.write_bytes, chan_wland.refused, chan_wland.q.dropped);
@@ -2184,7 +2216,7 @@ mq_write(__unused dev_t d, struct uio *uio, __unused int ioflag)
 	}
 	uint8_t *b = NULL;
 	if (rest) {
-		b = kalloc_data(rest, Z_WAITOK);
+		b = nami_kpi_alloc(rest);
 		if (b == NULL) {
 			return ENOMEM;
 		}
@@ -2210,7 +2242,7 @@ mq_write(__unused dev_t d, struct uio *uio, __unused int ioflag)
 		e = qrtr_send_hdr(&h, b, len);
 	}
 	if (b) {
-		kfree_data(b, rest);
+		nami_kpi_free(b, rest);
 	}
 	if (e == 0) {
 		chan_wland.writes++;
@@ -2246,19 +2278,19 @@ ax_open(__unused dev_t d, __unused int flags, __unused int devtype, proc_t p)
 	if (!(mqrtr_aux & 1)) {
 		return ENXIO;
 	}
-	lck_mtx_lock(&ml_lock);
-	lck_mtx_lock(&q_lock);
+	nami_kpi_mtx_lock(ml_lock);
+	nami_kpi_mtx_lock(q_lock);
 	if (chan_aux.open) {
-		lck_mtx_unlock(&q_lock);
-		lck_mtx_unlock(&ml_lock);
+		nami_kpi_mtx_unlock(q_lock);
+		nami_kpi_mtx_unlock(ml_lock);
 		return EBUSY;
 	}
 	chan_aux.open = true;
 	chan_aux.pid = proc_pid(p);
 	aux_used = 0;
 	unsigned n = chan_replay_servers_locked(&chan_aux);
-	lck_mtx_unlock(&q_lock);
-	lck_mtx_unlock(&ml_lock);
+	nami_kpi_mtx_unlock(q_lock);
+	nami_kpi_mtx_unlock(ml_lock);
 	SAY("/dev/sweet-mqrtr-aux opened by pid %d (link state %d, %u servers given again)\n", chan_aux.pid, gl.state, n);
 	return 0;
 }
@@ -2266,11 +2298,11 @@ ax_open(__unused dev_t d, __unused int flags, __unused int devtype, proc_t p)
 static int
 ax_close(__unused dev_t d, __unused int flags, __unused int devtype, __unused proc_t p)
 {
-	lck_mtx_lock(&q_lock);
+	nami_kpi_mtx_lock(q_lock);
 	chan_close_locked(&chan_aux);
 	uint32_t used = aux_used;
 	aux_used = 0;
-	lck_mtx_unlock(&q_lock);
+	nami_kpi_mtx_unlock(q_lock);
 	q_clear(&chan_aux.q);
 	unsigned sent = 0;
 	if (!(mqrtr_aux & 2) && gl.state == 2) {
@@ -2318,7 +2350,7 @@ ax_write(__unused dev_t d, struct uio *uio, __unused int ioflag)
 	}
 	uint8_t *b = NULL;
 	if (rest) {
-		b = kalloc_data(rest, Z_WAITOK);
+		b = nami_kpi_alloc(rest);
 		if (b == NULL) {
 			return ENOMEM;
 		}
@@ -2329,13 +2361,13 @@ ax_write(__unused dev_t d, struct uio *uio, __unused int ioflag)
 	} else if (e == 0) {
 		e = qrtr_send_hdr(&h, b, len);
 		if (e == 0 && h.type == SBB_QRTR_DATA) {
-			lck_mtx_lock(&q_lock);
+			nami_kpi_mtx_lock(q_lock);
 			aux_used |= 1u << (h.src_port - SBB_AUX_PORT0);
-			lck_mtx_unlock(&q_lock);
+			nami_kpi_mtx_unlock(q_lock);
 		}
 	}
 	if (b) {
-		kfree_data(b, rest);
+		nami_kpi_free(b, rest);
 	}
 	if (e == 0) {
 		chan_aux.writes++;
@@ -2364,10 +2396,10 @@ qr_clone(__unused dev_t dev, int action)
 	if (action != DEVFS_CLONE_ALLOC) {
 		return 0;
 	}
-	uint32_t start = (os_atomic_inc(&qr_next, relaxed) - 1u) % SBB_QR_NPORTS;
+	uint32_t start = (__atomic_add_fetch(&qr_next, 1u, __ATOMIC_RELAXED) - 1u) % SBB_QR_NPORTS;
 	for (unsigned i = 0; i < SBB_QR_NPORTS; i++) {
 		unsigned s = (start + i) % SBB_QR_NPORTS;
-		if (!os_atomic_load(&qr_slots[s].in_use, acquire)) {
+		if (!__atomic_load_n(&qr_slots[s].in_use, __ATOMIC_ACQUIRE)) {
 			return (int)s;
 		}
 	}
@@ -2379,9 +2411,9 @@ static unsigned
 qr_teardown_port(uint32_t port, const struct sbb_qr_srv *srvs, unsigned nsrvs, int skip_slot)
 {
 	for (unsigned i = 0; i < nsrvs; i++) {
-		lck_mtx_lock(&ml_lock);
+		nami_kpi_mtx_lock(ml_lock);
 		srv_del(srvs[i].svc, srvs[i].inst, SBB_NODE_APPS, port);
-		lck_mtx_unlock(&ml_lock);
+		nami_kpi_mtx_unlock(ml_lock);
 		struct sbb_qrtr_hdr dh = { 1, SBB_QRTR_DEL_SERVER, SBB_NODE_APPS, SBB_PORT_CTRL, 0, 20, SBB_NODE_BCAST, SBB_PORT_CTRL };
 		uint32_t dw[5] = { SBB_QRTR_DEL_SERVER, srvs[i].svc, srvs[i].inst, SBB_NODE_APPS, port };
 		chan_broadcast_ctrl(&dh, (const uint8_t *)dw, sizeof(dw), skip_slot);
@@ -2406,15 +2438,16 @@ qr_open(dev_t d, __unused int flags, __unused int devtype, proc_t p)
 		return ENXIO;
 	}
 	struct sbb_qr_slot *sl = &qr_slots[s];
-	if (!os_atomic_cmpxchg(&sl->in_use, 0u, 1u, acq_rel)) {
+	uint32_t use_exp = 0u;
+	if (!__atomic_compare_exchange_n(&sl->in_use, &use_exp, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 		return EBUSY;
 	}
-	lck_mtx_lock(&ml_lock);
-	lck_mtx_lock(&q_lock);
+	nami_kpi_mtx_lock(ml_lock);
+	nami_kpi_mtx_lock(q_lock);
 	if (sl->chan.open) {
-		lck_mtx_unlock(&q_lock);
-		lck_mtx_unlock(&ml_lock);
-		os_atomic_store(&sl->in_use, 0u, release);
+		nami_kpi_mtx_unlock(q_lock);
+		nami_kpi_mtx_unlock(ml_lock);
+		__atomic_store_n(&sl->in_use, 0u, __ATOMIC_RELEASE);
 		return EBUSY;
 	}
 	sl->chan.q.max_count = 1024;
@@ -2432,8 +2465,8 @@ qr_open(dev_t d, __unused int flags, __unused int devtype, proc_t p)
 	memset(sl->binds, 0, sizeof(sl->binds));
 	memset(sl->srvs, 0, sizeof(sl->srvs));
 	unsigned n = chan_replay_servers_locked(&sl->chan);
-	lck_mtx_unlock(&q_lock);
-	lck_mtx_unlock(&ml_lock);
+	nami_kpi_mtx_unlock(q_lock);
+	nami_kpi_mtx_unlock(ml_lock);
 	SAY("/dev/qrtr[%u] opened by pid %d (port %#x, link state %d, %u servers given)\n", s, sl->chan.pid, sl->def_port, gl.state, n);
 	return 0;
 }
@@ -2450,7 +2483,7 @@ qr_close(dev_t d, __unused int flags, __unused int devtype, __unused proc_t p)
 	uint32_t ports[1 + SBB_QR_MAX_BINDS];
 	unsigned nports = 0, nsrvs = 0;
 
-	lck_mtx_lock(&q_lock);
+	nami_kpi_mtx_lock(q_lock);
 	chan_close_locked(&sl->chan);
 	bool def_has_srv = false;
 	for (unsigned i = 0; i < SBB_QR_MAX_BINDS; i++) {
@@ -2470,7 +2503,7 @@ qr_close(dev_t d, __unused int flags, __unused int devtype, __unused proc_t p)
 	sl->def_used = false;
 	sl->nbinds = 0;
 	memset(sl->srvs, 0, sizeof(sl->srvs));
-	lck_mtx_unlock(&q_lock);
+	nami_kpi_mtx_unlock(q_lock);
 
 	q_clear(&sl->chan.q);
 	unsigned sent = 0;
@@ -2488,7 +2521,7 @@ qr_close(dev_t d, __unused int flags, __unused int devtype, __unused proc_t p)
 	SAY("/dev/qrtr[%u] closed (pid %d, port %#x): %llu read, %llu written (%llu B), %u refused, %llu dropped, DEL_CLIENT %u\n",
 	    s, sl->chan.pid, sl->def_port, sl->chan.reads, sl->chan.writes, sl->chan.write_bytes, sl->chan.refused,
 	    sl->chan.q.dropped, sent);
-	os_atomic_store(&sl->in_use, 0u, release);
+	__atomic_store_n(&sl->in_use, 0u, __ATOMIC_RELEASE);
 	return 0;
 }
 
@@ -2523,13 +2556,13 @@ qr_write(dev_t d, struct uio *uio, __unused int ioflag)
 	uint32_t len = h.size < rest ? h.size : rest;
 	uint8_t *b = NULL;
 	if (rest) {
-		b = kalloc_data(rest, Z_WAITOK);
+		b = nami_kpi_alloc(rest);
 		if (b == NULL) {
 			return ENOMEM;
 		}
 		e = uiomove((caddr_t)b, (int)rest, uio);
 		if (e) {
-			kfree_data(b, rest);
+			nami_kpi_free(b, rest);
 			return e;
 		}
 	}
@@ -2548,11 +2581,11 @@ qr_write(dev_t d, struct uio *uio, __unused int ioflag)
 			goto out;
 		}
 		w[3] = SBB_NODE_APPS;
-		lck_mtx_lock(&q_lock);
+		nami_kpi_mtx_lock(q_lock);
 		bool owned = qr_slot_owns_locked(s, w[4]);
 		if (!owned) {
 			sl->chan.refused++;
-			lck_mtx_unlock(&q_lock);
+			nami_kpi_mtx_unlock(q_lock);
 			e = EPERM;
 			goto out;
 		}
@@ -2569,7 +2602,7 @@ qr_write(dev_t d, struct uio *uio, __unused int ioflag)
 			}
 			if (!dup) {
 				if (fr < 0) {
-					lck_mtx_unlock(&q_lock);
+					nami_kpi_mtx_unlock(q_lock);
 					e = ENOSPC;
 					goto out;
 				}
@@ -2578,20 +2611,20 @@ qr_write(dev_t d, struct uio *uio, __unused int ioflag)
 				sl->srvs[fr].port = w[4];
 				sl->srvs[fr].used = true;
 			}
-			lck_mtx_unlock(&q_lock);
-			lck_mtx_lock(&ml_lock);
+			nami_kpi_mtx_unlock(q_lock);
+			nami_kpi_mtx_lock(ml_lock);
 			srv_add(w[1], w[2], SBB_NODE_APPS, w[4]);
-			lck_mtx_unlock(&ml_lock);
+			nami_kpi_mtx_unlock(ml_lock);
 		} else {
 			for (unsigned i = 0; i < SBB_QR_MAX_BINDS; i++) {
 				if (sl->srvs[i].used && sl->srvs[i].svc == w[1] && sl->srvs[i].inst == w[2] && sl->srvs[i].port == w[4]) {
 					sl->srvs[i].used = false;
 				}
 			}
-			lck_mtx_unlock(&q_lock);
-			lck_mtx_lock(&ml_lock);
+			nami_kpi_mtx_unlock(q_lock);
+			nami_kpi_mtx_lock(ml_lock);
 			srv_del(w[1], w[2], SBB_NODE_APPS, w[4]);
-			lck_mtx_unlock(&ml_lock);
+			nami_kpi_mtx_unlock(ml_lock);
 		}
 		struct sbb_qrtr_hdr ch = { 1, h.type, SBB_NODE_APPS, SBB_PORT_CTRL, 0, 20, SBB_NODE_BCAST, SBB_PORT_CTRL };
 		chan_broadcast_ctrl(&ch, (const uint8_t *)w, 20, (int)s);
@@ -2606,9 +2639,9 @@ qr_write(dev_t d, struct uio *uio, __unused int ioflag)
 		e = EPERM;
 		goto out;
 	}
-	lck_mtx_lock(&q_lock);
+	nami_kpi_mtx_lock(q_lock);
 	bool src_ok = qr_slot_owns_locked(s, h.src_port);
-	lck_mtx_unlock(&q_lock);
+	nami_kpi_mtx_unlock(q_lock);
 	if (!src_ok) {
 		sl->chan.refused++;
 		e = EPERM;
@@ -2625,9 +2658,9 @@ qr_write(dev_t d, struct uio *uio, __unused int ioflag)
 	} else if (h.dst_node == SBB_NODE_APPS) {
 		struct sbb_qrtr_hdr lh = { 1, h.type, SBB_NODE_APPS, h.src_port, h.confirm_rx, len, SBB_NODE_APPS, h.dst_port };
 		if (aux_port(h.dst_port)) {
-			lck_mtx_lock(&q_lock);
+			nami_kpi_mtx_lock(q_lock);
 			bool aux_ok = chan_aux.open;
-			lck_mtx_unlock(&q_lock);
+			nami_kpi_mtx_unlock(q_lock);
 			if (aux_ok) {
 				chan_deliver(&chan_aux, &lh, b, len);
 			} else {
@@ -2648,9 +2681,9 @@ qr_write(dev_t d, struct uio *uio, __unused int ioflag)
 					sweet_efs_enqueue(&lh, b, len);
 				}
 			} else if (!port_kernel_reserved(h.dst_port)) {
-				lck_mtx_lock(&q_lock);
+				nami_kpi_mtx_lock(q_lock);
 				bool w_ok = chan_wland.open;
-				lck_mtx_unlock(&q_lock);
+				nami_kpi_mtx_unlock(q_lock);
 				if (w_ok) {
 					chan_deliver(&chan_wland, &lh, b, len);
 				} else {
@@ -2663,15 +2696,15 @@ qr_write(dev_t d, struct uio *uio, __unused int ioflag)
 	} else {
 		e = qrtr_send_hdr(&h, b, len);
 		if (e == 0 && h.type == SBB_QRTR_DATA && h.src_port == sl->def_port) {
-			lck_mtx_lock(&q_lock);
+			nami_kpi_mtx_lock(q_lock);
 			sl->def_used = true;
-			lck_mtx_unlock(&q_lock);
+			nami_kpi_mtx_unlock(q_lock);
 		}
 	}
 
 out:
 	if (b) {
-		kfree_data(b, rest);
+		nami_kpi_free(b, rest);
 	}
 	if (e == 0) {
 		sl->chan.writes++;
@@ -2694,31 +2727,31 @@ qr_ioctl(dev_t d, u_long cmd, caddr_t data, __unused int flag, __unused proc_t p
 	}
 	if (cmd == MQRTR_IOC_BIND) {
 		uint32_t port = *(uint32_t *)(void *)data;
-		lck_mtx_lock(&q_lock);
+		nami_kpi_mtx_lock(q_lock);
 		if (port == sl->def_port) {
-			lck_mtx_unlock(&q_lock);
+			nami_kpi_mtx_unlock(q_lock);
 			return 0;
 		}
 		if (port == 0 || port == SBB_PORT_CTRL || port_kernel_reserved(port)) {
 			sl->chan.refused++;
-			lck_mtx_unlock(&q_lock);
+			nami_kpi_mtx_unlock(q_lock);
 			return EPERM;
 		}
 		int owner = qr_owner_locked(port);
 		if (owner == (int)s) {
-			lck_mtx_unlock(&q_lock);
+			nami_kpi_mtx_unlock(q_lock);
 			return 0;
 		}
 		if (owner >= 0) {
-			lck_mtx_unlock(&q_lock);
+			nami_kpi_mtx_unlock(q_lock);
 			return EADDRINUSE;
 		}
 		if (sl->nbinds >= SBB_QR_MAX_BINDS) {
-			lck_mtx_unlock(&q_lock);
+			nami_kpi_mtx_unlock(q_lock);
 			return ENOSPC;
 		}
 		sl->binds[sl->nbinds++] = port;
-		lck_mtx_unlock(&q_lock);
+		nami_kpi_mtx_unlock(q_lock);
 		return 0;
 	}
 	if (cmd == MQRTR_IOC_UNBIND) {
@@ -2729,7 +2762,7 @@ qr_ioctl(dev_t d, u_long cmd, caddr_t data, __unused int flag, __unused proc_t p
 		struct sbb_qr_srv psrvs[SBB_QR_MAX_BINDS];
 		unsigned nps = 0;
 		int idx = -1;
-		lck_mtx_lock(&q_lock);
+		nami_kpi_mtx_lock(q_lock);
 		for (uint32_t i = 0; i < sl->nbinds; i++) {
 			if (sl->binds[i] == port) {
 				idx = (int)i;
@@ -2737,7 +2770,7 @@ qr_ioctl(dev_t d, u_long cmd, caddr_t data, __unused int flag, __unused proc_t p
 			}
 		}
 		if (idx < 0) {
-			lck_mtx_unlock(&q_lock);
+			nami_kpi_mtx_unlock(q_lock);
 			return ENOENT;
 		}
 		sl->binds[idx] = sl->binds[--sl->nbinds];
@@ -2747,14 +2780,14 @@ qr_ioctl(dev_t d, u_long cmd, caddr_t data, __unused int flag, __unused proc_t p
 				sl->srvs[i].used = false;
 			}
 		}
-		lck_mtx_unlock(&q_lock);
+		nami_kpi_mtx_unlock(q_lock);
 		sl->delcl += qr_teardown_port(port, psrvs, nps, (int)s);
 		return 0;
 	}
 	if (cmd == MQRTR_IOC_LOOKUP) {
 		struct sbb_qrtr_lookup *lk = (struct sbb_qrtr_lookup *)(void *)data;
 		int best = -1;
-		lck_mtx_lock(&ml_lock);
+		nami_kpi_mtx_lock(ml_lock);
 		for (int i = 0; i < NSRV; i++) {
 			if (srv[i].up && srv[i].svc == lk->svc && srv[i].inst == lk->inst) {
 				best = i;
@@ -2774,12 +2807,12 @@ qr_ioctl(dev_t d, u_long cmd, caddr_t data, __unused int flag, __unused proc_t p
 			lk->inst = srv[best].inst;
 			lk->node = srv[best].node;
 			lk->port = srv[best].port;
-			lck_mtx_unlock(&ml_lock);
+			nami_kpi_mtx_unlock(ml_lock);
 			return 0;
 		}
 		lk->node = 0;
 		lk->port = 0;
-		lck_mtx_unlock(&ml_lock);
+		nami_kpi_mtx_unlock(ml_lock);
 		return ENOENT;
 	}
 	return ENOTTY;
@@ -2848,13 +2881,6 @@ static const struct cdevsw qr_cdevsw = {
 
 /* ---- sysctls ---- */
 
-SYSCTL_UINT(_nami_net, OID_AUTO, bb, CTLFLAG_RD | CTLFLAG_LOCKED, &sweet_bb, 0,
-    "redfin 1067: boot-arg sweetbb (0x01 kernel modem link + /dev/sweet-mqrtr, 0x02 kernel QMI router; 0 = wland does both)");
-SYSCTL_INT(_nami_net, OID_AUTO, mqrtr_aux, CTLFLAG_RW | CTLFLAG_LOCKED, &mqrtr_aux, 0,
-    "redfin 1124: /dev/sweet-mqrtr-aux for sweetlocd (0 off = open fails, default; bit 0 allowed, bit 1 no DEL_CLIENT at close)");
-SYSCTL_UINT(_nami_net, OID_AUTO, mlink_idle_us, CTLFLAG_RW | CTLFLAG_LOCKED, &idle_us, 0,
-    "redfin 1067: the modem link's poll period after 2 s without traffic (us, >= 1000; 1 ms while there is traffic)");
-
 static int
 sysctl_mdm_up SYSCTL_HANDLER_ARGS
 {
@@ -2874,8 +2900,6 @@ sysctl_mdm_up SYSCTL_HANDLER_ARGS
 	}
 	return e;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, mdm_up, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_mdm_up, "I",
-    "redfin 1067: modem link state (0 down, 1 GLINK version done, 2 IPCRTR open); write 1 = make the link again (after a modem start)");
 
 /* 1071: the same value for the AppleBasebandPCI stand-in's real-boot emulation (SweetABP.cpp, sweetbb & 0x40) */
 int
@@ -2889,18 +2913,18 @@ sysctl_bb_state SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	size_t cap = 4096;
-	char *s = kalloc_data(cap, Z_WAITOK | Z_ZERO);
+	char *s = nami_kpi_alloc(cap);
 	if (s == NULL) {
 		return ENOMEM;
 	}
 	unsigned qr_open_cnt = 0;
-	lck_mtx_lock(&q_lock);
+	nami_kpi_mtx_lock(q_lock);
 	for (unsigned i = 0; i < SBB_QR_NPORTS; i++) {
 		if (qr_slots[i].chan.open) {
 			qr_open_cnt++;
 		}
 	}
-	lck_mtx_unlock(&q_lock);
+	nami_kpi_mtx_unlock(q_lock);
 	int o = snprintf(s, cap, "sweetbb 0x%x | link state %d (ups %u, reinits %u) rcid %u intents %d | rx %llu pkts %llu B, tx %llu pkts %llu B, "
 	    "intent reqs %u, tx fail %u, unknown %u, other ch %u, too big %u | wland dev %s pid %d: queued %u (%u B) in %llu dropped %llu, "
 	    "read %llu written %llu refused %u | aux dev %s pid %d: queued %u dropped %llu read %llu written %llu refused %u delclient %llu "
@@ -2916,37 +2940,33 @@ sysctl_bb_state SYSCTL_HANDLER_ARGS
 		}
 	}
 	int e = SYSCTL_OUT(req, s, strlen(s) + 1);
-	kfree_data(s, cap);
+	nami_kpi_free(s, cap);
 	return e;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, bb_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_bb_state, "A",
-    "redfin 1067: kernel modem link, wland device and the modem's QRTR servers (svc:inst@node:port, hex)");
 
 static int
 sysctl_bb_stats SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	size_t cap = 8192;
-	char *s = kalloc_data(cap, Z_WAITOK | Z_ZERO);
+	char *s = nami_kpi_alloc(cap);
 	if (s == NULL) {
 		return ENOMEM;
 	}
 	int o = (sbb_modem()->qmux_stats != NULL ? sbb_modem()->qmux_stats(s, cap) : 0);
 	int e = SYSCTL_OUT(req, s, (size_t)o + 1);
-	kfree_data(s, cap);
+	nami_kpi_free(s, cap);
 	return e;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, bb_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_bb_stats, "A",
-    "redfin 1068: kernel QMI router counters, per service fwd/local/denied, live clients");
 
 /* ---- Phase 3 helpers for sweet_efs.c ---- */
 
 uint32_t
 sbb_link_ups(void)
 {
-	lck_mtx_lock(&ml_lock);
+	nami_kpi_mtx_lock(ml_lock);
 	uint32_t u = gl.ups;
-	lck_mtx_unlock(&ml_lock);
+	nami_kpi_mtx_unlock(ml_lock);
 	return u;
 }
 
@@ -2954,7 +2974,7 @@ bool
 sbb_srv_lookup(uint32_t svc, uint32_t *node_out, uint32_t *port_out)
 {
 	bool found = false;
-	lck_mtx_lock(&ml_lock);
+	nami_kpi_mtx_lock(ml_lock);
 	for (int i = 0; i < NSRV; i++) {
 		if (srv[i].up && srv[i].svc == svc) {
 			if (node_out) *node_out = srv[i].node;
@@ -2963,17 +2983,17 @@ sbb_srv_lookup(uint32_t svc, uint32_t *node_out, uint32_t *port_out)
 			break;
 		}
 	}
-	lck_mtx_unlock(&ml_lock);
+	nami_kpi_mtx_unlock(ml_lock);
 	return found;
 }
 
 void
 sbb_srv_register_local(uint32_t svc, uint32_t inst, uint32_t port)
 {
-	lck_mtx_lock(&ml_lock);
+	nami_kpi_mtx_lock(ml_lock);
 	srv_add(svc, inst, SBB_NODE_APPS, port);
 	bool up = (gl.state == 2);
-	lck_mtx_unlock(&ml_lock);
+	nami_kpi_mtx_unlock(ml_lock);
 	uint32_t w[5] = { SBB_QRTR_NEW_SERVER, svc, inst, SBB_NODE_APPS, port };
 	struct sbb_qrtr_hdr ch = { 1, SBB_QRTR_NEW_SERVER, SBB_NODE_APPS, SBB_PORT_CTRL, 0, sizeof(w), SBB_NODE_BCAST, SBB_PORT_CTRL };
 	chan_broadcast_ctrl(&ch, (const uint8_t *)w, sizeof(w), -1);
@@ -2985,10 +3005,10 @@ sbb_srv_register_local(uint32_t svc, uint32_t inst, uint32_t port)
 void
 sbb_srv_unregister_local(uint32_t svc, uint32_t inst, uint32_t port)
 {
-	lck_mtx_lock(&ml_lock);
+	nami_kpi_mtx_lock(ml_lock);
 	srv_del(svc, inst, SBB_NODE_APPS, port);
 	bool up = (gl.state == 2);
-	lck_mtx_unlock(&ml_lock);
+	nami_kpi_mtx_unlock(ml_lock);
 	uint32_t w[5] = { SBB_QRTR_DEL_SERVER, svc, inst, SBB_NODE_APPS, port };
 	struct sbb_qrtr_hdr ch = { 1, SBB_QRTR_DEL_SERVER, SBB_NODE_APPS, SBB_PORT_CTRL, 0, sizeof(w), SBB_NODE_BCAST, SBB_PORT_CTRL };
 	chan_broadcast_ctrl(&ch, (const uint8_t *)w, sizeof(w), -1);
@@ -3011,9 +3031,9 @@ sbb_deliver_local(uint32_t type, uint32_t src_port, uint32_t dst_port, const voi
 		return 0;
 	}
 	if (!port_kernel_reserved(dst_port)) {
-		lck_mtx_lock(&q_lock);
+		nami_kpi_mtx_lock(q_lock);
 		bool w_ok = chan_wland.open;
-		lck_mtx_unlock(&q_lock);
+		nami_kpi_mtx_unlock(q_lock);
 		if (w_ok) {
 			chan_deliver(&chan_wland, &lh, (const uint8_t *)data, len);
 			return 0;
@@ -3034,9 +3054,9 @@ sbb_efs_reply(uint32_t src_port, uint32_t dst_node, uint32_t dst_port, const voi
 int
 sbb_smem_alloc(unsigned item, uint32_t size, vm_offset_t *va)
 {
-	lck_mtx_lock(&ml_lock);
+	nami_kpi_mtx_lock(ml_lock);
 	bool mapped = regs_map();
-	lck_mtx_unlock(&ml_lock);
+	nami_kpi_mtx_unlock(ml_lock);
 	if (!mapped) {
 		return -1;
 	}
@@ -3046,9 +3066,9 @@ sbb_smem_alloc(unsigned item, uint32_t size, vm_offset_t *va)
 int
 sbb_smem_get_va(unsigned item, vm_offset_t *va, uint32_t *size)
 {
-	lck_mtx_lock(&ml_lock);
+	nami_kpi_mtx_lock(ml_lock);
 	bool mapped = regs_map();
-	lck_mtx_unlock(&ml_lock);
+	nami_kpi_mtx_unlock(ml_lock);
 	if (!mapped) {
 		return -1;
 	}
@@ -3058,9 +3078,9 @@ sbb_smem_get_va(unsigned item, vm_offset_t *va, uint32_t *size)
 void
 sbb_ipcc_send(uint32_t id)
 {
-	lck_mtx_lock(&ml_lock);
+	nami_kpi_mtx_lock(ml_lock);
 	bool mapped = regs_map();
-	lck_mtx_unlock(&ml_lock);
+	nami_kpi_mtx_unlock(ml_lock);
 	if (mapped) {
 		ipcc_wr(IPCC_SEND_ID, id);
 	}
@@ -3126,7 +3146,7 @@ sweet_bb_init(void)
 	SAY("/dev/sweet-mqrtr-aux %s (major %d, kern.sweet_mqrtr_aux %d)\n", anode ? "made" : "FAILED", amajor, mqrtr_aux);
 	int qmajor = cdevsw_add(-1, &qr_cdevsw);
 	if (qmajor >= 0) {
-		cdevsw_setkqueueok(qmajor, &qr_cdevsw, 0);
+		nami_kpi_cdevsw_setkqueueok(qmajor, &qr_cdevsw, 0);
 	}
 	void *qnode = qmajor < 0 ? NULL : devfs_make_node_clone(makedev(qmajor, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600,
 	    qr_clone, "qrtr");
@@ -3218,5 +3238,58 @@ sweet_bb_startup(void)
 	sweet_bb_init();
 	return 0;
 }
+extern void sweet_mpss_early_init(void);
+extern void sweet_efs_early_init(void);
+extern void sweet_ssr_early_init(void);
+
+static void
+qcom_ipc_early_init(void)
+{
+	if (ml_lock == NULL) {
+		ml_lock = nami_kpi_mtx_alloc("sweet-bb-ml");
+	}
+	if (q_lock == NULL) {
+		q_lock = nami_kpi_mtx_alloc("sweet-bb-q");
+	}
+	if (ipcc_lock == NULL) {
+		ipcc_lock = nami_kpi_spin_alloc("sweet-bb-ipcc");
+	}
+	if (chan_wland.sel == NULL) {
+		chan_wland.sel = nami_kpi_selinfo_alloc();
+	}
+	if (chan_aux.sel == NULL) {
+		chan_aux.sel = nami_kpi_selinfo_alloc();
+	}
+	for (unsigned i = 0; i < SBB_QR_NPORTS; i++) {
+		if (qr_slots[i].chan.sel == NULL) {
+			qr_slots[i].chan.sel = nami_kpi_selinfo_alloc();
+		}
+	}
+	(void)smem_alloc_lock_get();
+	(void)nami_kpi_sysctl_add_quad("net", "ipcc_irqs", NAMI_SYSCTL_RD, (int64_t *)&ipcc_irqs, "");
+	(void)nami_kpi_sysctl_add_proc("net", "ipcc_stats", NAMI_SYSCTL_RD, "A", NULL, 0, sysctl_sweet_ipcc_stats,
+	    "IPCC interrupt and client signal counts");
+	(void)nami_kpi_sysctl_add_proc("net", "modem_msgs", NAMI_SYSCTL_RD, "A", NULL, 0, sysctl_modem_msgs,
+	    "PWR-22: QMI messages from the modem by service, message and kind, and how many of them ended AP sleep");
+	(void)nami_kpi_sysctl_add_proc("net", "modem_wakes", NAMI_SYSCTL_RD, "A", NULL, 1, sysctl_modem_msgs,
+	    "PWR-22: the last modem wakes (number as in kern.sweet_syssleep_log) and the first things the modem had sent");
+	(void)nami_kpi_sysctl_add_uint("net", "bb", NAMI_SYSCTL_RD, &sweet_bb,
+	    "redfin 1067: boot-arg sweetbb (0x01 kernel modem link + /dev/sweet-mqrtr, 0x02 kernel QMI router; 0 = wland does both)");
+	(void)nami_kpi_sysctl_add_int("net", "mqrtr_aux", NAMI_SYSCTL_RW, &mqrtr_aux,
+	    "redfin 1124: /dev/sweet-mqrtr-aux for sweetlocd (0 off = open fails, default; bit 0 allowed, bit 1 no DEL_CLIENT at close)");
+	(void)nami_kpi_sysctl_add_uint("net", "mlink_idle_us", NAMI_SYSCTL_RW, &idle_us,
+	    "redfin 1067: the modem link's poll period after 2 s without traffic (us, >= 1000; 1 ms while there is traffic)");
+	(void)nami_kpi_sysctl_add_proc("net", "mdm_up", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_mdm_up,
+	    "redfin 1067: modem link state (0 down, 1 GLINK version done, 2 IPCRTR open); write 1 = make the link again (after a modem start)");
+	(void)nami_kpi_sysctl_add_proc("net", "bb_state", NAMI_SYSCTL_RD, "A", NULL, 0, sysctl_bb_state,
+	    "redfin 1067: kernel modem link, wland device and the modem's QRTR servers (svc:inst@node:port, hex)");
+	(void)nami_kpi_sysctl_add_proc("net", "bb_stats", NAMI_SYSCTL_RD, "A", NULL, 0, sysctl_bb_stats,
+	    "redfin 1068: kernel QMI router counters, per service fwd/local/denied, live clients");
+	sweet_mpss_early_init();
+	sweet_efs_early_init();
+	sweet_ssr_early_init();
+}
+NAMI_STARTUP_ENTRY(NAMI_PHASE_PLATFORM, "qcom-ipc-init", qcom_ipc_early_init);
+
 NAMI_STARTUP_PROBABLE_ENTRY(NAMI_PHASE_COMMS, "bb", sweet_bb_startup);
 #endif /* ARM64_BOARD_CONFIG_NAMI */

@@ -8,8 +8,8 @@
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
-#include <sys/redwood_net.h>
-#include <sys/redwood_sta.h>
+#include "nami_redwood_net.h"
+#include "nami_redwood_sta.h"
 #include "nami_runtime.h"
 #include <sys/systm.h>
 #include "nami_wlan.h"

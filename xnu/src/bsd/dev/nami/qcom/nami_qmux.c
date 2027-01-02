@@ -66,12 +66,8 @@
 #include <sys/errno.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
-#include "nami_sysctl.h"
 #include <sys/vnode.h>
-#include <sys/vnode_internal.h>         /* rootvnode */
 #include <sys/kauth.h>
-#include <kern/locks.h>
-#include <kern/kalloc.h>
 #include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
@@ -444,7 +440,7 @@ split_words(const char *line, char (*w)[256], int max)
 static const char *
 find_str(const char *s, const char *what)
 {
-	return strnstr(s, what, strlen(s) + 1);
+	return nami_kpi_strnstr(s, what, strlen(s) + 1);
 }
 
 /* ---- policy ---- */
@@ -1208,8 +1204,7 @@ policy_parse(const char *text, size_t len, const char *src)
 enum { SRC_DEFAULT, SRC_FILE, SRC_PUSHED };
 static int pol_src = -1;
 static int64_t file_mtime = -1, file_size = -1;
-static LCK_GRP_DECLARE(qmux_grp, "sweet-qmux");
-static LCK_MTX_DECLARE(push_lock, &qmux_grp);
+static nami_kpi_mtx_t push_lock;
 static char *push_text;                 /* pending text written to kern.sweet_qmi_policy (NULL none) */
 static size_t push_len;
 static bool push_pending, push_clear;
@@ -1219,11 +1214,11 @@ static bool have_pushed;
 static int
 policy_file_check(bool force)
 {
-	vfs_context_t ctx = vfs_context_kernel();
+	vfs_context_t ctx = nami_kpi_vfs_context_kernel();
 	vnode_t vp = NULLVP;
 	struct vnode_attr va;
 	int left = 0;
-	if (rootvnode == NULLVP || vnode_lookup(POLICY_PATH, 0, &vp, ctx) != 0) {
+	if (!nami_kpi_rootfs_ready() || vnode_lookup(POLICY_PATH, 0, &vp, ctx) != 0) {
 		return -1;
 	}
 	VATTR_INIT(&va);
@@ -1239,7 +1234,7 @@ policy_file_check(bool force)
 		return 0;
 	}
 	size_t n = (size_t)sz;
-	char *buf = kalloc_data(n + 1, Z_WAITOK | Z_ZERO);
+	char *buf = nami_kpi_alloc(n + 1);
 	if (buf == NULL) {
 		vnode_put(vp);
 		return -1;
@@ -1248,7 +1243,7 @@ policy_file_check(bool force)
 	    vfs_context_proc(ctx)) : 0;
 	vnode_put(vp);
 	if (e != 0 || left != 0) {
-		kfree_data(buf, n + 1);
+		nami_kpi_free(buf, n + 1);
 		LOG("policy %s: read error %d\n", POLICY_PATH, e);
 		return -1;
 	}
@@ -1256,14 +1251,14 @@ policy_file_check(bool force)
 	file_size = sz;
 	pol_src = SRC_FILE;
 	policy_parse(buf, n, "/var/local/abp-policy.conf");
-	kfree_data(buf, n + 1);
+	nami_kpi_free(buf, n + 1);
 	return 1;
 }
 
 static void
 policy_poll(bool force)
 {
-	lck_mtx_lock(&push_lock);
+	nami_kpi_mtx_lock(push_lock);
 	char *t = push_pending ? push_text : NULL;
 	size_t tl = push_len;
 	bool clear = push_clear;
@@ -1273,12 +1268,12 @@ policy_poll(bool force)
 		push_pending = false;
 		push_clear = false;
 	}
-	lck_mtx_unlock(&push_lock);
+	nami_kpi_mtx_unlock(push_lock);
 	if (t) {
 		pol_src = SRC_PUSHED;
 		have_pushed = true;
 		policy_parse(t, tl, "kern.sweet_qmi_policy");
-		kfree_data(t, tl + 1);
+		nami_kpi_free(t, tl + 1);
 		return;
 	}
 	if (clear) {
@@ -1289,7 +1284,7 @@ policy_poll(bool force)
 	if (have_pushed) {
 		return;
 	}
-	int r = policy_file && rootvnode != NULLVP ? policy_file_check(force) : -1;
+	int r = policy_file && nami_kpi_rootfs_ready() ? policy_file_check(force) : -1;
 	if (r < 0 && (pol_src != SRC_DEFAULT || force)) {
 		pol_src = SRC_DEFAULT;
 		file_mtime = file_size = -1;
@@ -3770,7 +3765,7 @@ static uint32_t wda_node, wda_port;
 static uint64_t wda_next;
 static unsigned wda_res = 0xffff, wda_err = 0xffff;
 static void wda_own_answer(const uint8_t *tl, uint32_t tn, unsigned res, unsigned er);
-static LCK_MTX_DECLARE(bak_lock, &qmux_grp);
+static nami_kpi_mtx_t bak_lock;
 
 static bool
 data_active(void)
@@ -4049,7 +4044,7 @@ static void
 bak_add(const char *fmt, ...)
 {
 	va_list ap;
-	lck_mtx_lock(&bak_lock);
+	nami_kpi_mtx_lock(bak_lock);
 	if (D->bakn < D_BAK_MAX - 1) {
 		va_start(ap, fmt);
 		int k = vsnprintf(D->bak + D->bakn, D_BAK_MAX - D->bakn, fmt, ap);
@@ -4058,20 +4053,20 @@ bak_add(const char *fmt, ...)
 			D->bakn = D->bakn + (uint32_t)k < D_BAK_MAX - 1 ? D->bakn + (uint32_t)k : D_BAK_MAX - 1;
 		}
 	}
-	lck_mtx_unlock(&bak_lock);
+	nami_kpi_mtx_unlock(bak_lock);
 }
 
 static void
 bak_hex(const uint8_t *p, uint32_t n)
 {
-	lck_mtx_lock(&bak_lock);
+	nami_kpi_mtx_lock(bak_lock);
 	for (uint32_t i = 0; i < n && D->bakn + 3 < D_BAK_MAX; i++) {
 		static const char hx[] = "0123456789abcdef";
 		D->bak[D->bakn++] = hx[p[i] >> 4];
 		D->bak[D->bakn++] = hx[p[i] & 15];
 	}
 	D->bak[D->bakn] = 0;
-	lck_mtx_unlock(&bak_lock);
+	nami_kpi_mtx_unlock(bak_lock);
 }
 
 static void
@@ -4082,10 +4077,10 @@ pb_start(const char *why)
 		return;
 	}
 	pb_tries++;
-	lck_mtx_lock(&bak_lock);
+	nami_kpi_mtx_lock(bak_lock);
 	D->bakn = 0;
 	D->bak[0] = 0;
-	lck_mtx_unlock(&bak_lock);
+	nami_kpi_mtx_unlock(bak_lock);
 	D->nprof = D->pnext = 0;
 	if (d_own_send(DO_PLIST, -1, D_PROF_PORT, 0x01, 0x002a, t, sizeof(t), 0, 0)) {
 		LOG("profile backup: cannot send Get Profile List (try %d)\n", pb_tries);
@@ -4866,10 +4861,10 @@ data_poll(uint64_t now)
 		pb_ack = 0;
 		if (pb_state == 3) {
 			pb_state = 4;
-			lck_mtx_lock(&bak_lock);
+			nami_kpi_mtx_lock(bak_lock);
 			D->bakn = 0;
 			D->bak[0] = 0;
-			lck_mtx_unlock(&bak_lock);
+			nami_kpi_mtx_unlock(bak_lock);
 			printf("SWEET QMUX: profile backup acknowledged by userland (%d profiles saved): WDS profile writes pass, each logged\n",
 			    pb_n);
 		}
@@ -5116,7 +5111,7 @@ pdsr_send_to(unsigned which, uint32_t port, uint8_t op, unsigned cid, unsigned f
 	if (port == 0 || len > 8192) {
 		return -1;
 	}
-	uint8_t *b = kalloc_data(sizeof(struct pdsr) + len, Z_WAITOK);
+	uint8_t *b = nami_kpi_alloc(sizeof(struct pdsr) + len);
 	if (b == NULL) {
 		return -1;
 	}
@@ -5126,7 +5121,7 @@ pdsr_send_to(unsigned which, uint32_t port, uint8_t op, unsigned cid, unsigned f
 		memcpy(b + sizeof(h), data, len);
 	}
 	int e = sbb_dev_data(which, SBB_PDSR_PORT, port, b, (uint32_t)sizeof(h) + len);
-	kfree_data(b, sizeof(struct pdsr) + len);
+	nami_kpi_free(b, sizeof(struct pdsr) + len);
 	return e;
 }
 
@@ -5147,7 +5142,7 @@ static void
 pdsr_free(int i)
 {
 	if (prp[i].f) {
-		kfree_data(prp[i].f, prp[i].n);
+		nami_kpi_free(prp[i].f, prp[i].n);
 	}
 	bzero(&prp[i], sizeof(prp[i]));
 }
@@ -5173,14 +5168,13 @@ pdsr_local(int i, const char *why)
 		handle(pipe, sess, 0, f, n);
 		pdsr_bypass = 0;
 	}
-	kfree_data(f, n);
+	nami_kpi_free(f, n);
 }
 
 /* ---- 1307: Kernel GNSS PDS indication ring (thread-safe sweet_loc -> sbb_thread -> send_ind) ---- */
 #define KPDS_MAX        32u
 #define KPDS_TLV_MAX    256u
-static LCK_GRP_DECLARE(kpds_grp, "sweet-kpds");
-static LCK_MTX_DECLARE(kpds_lock, &kpds_grp);
+static nami_kpi_mtx_t kpds_lock;
 static struct {
 	uint32_t pipe, sess, cid;
 	uint16_t msg, len;
@@ -5194,7 +5188,7 @@ sweet_qmux_pds_ind(uint32_t pipe, uint32_t sess, uint32_t cid, uint16_t msg, con
 	if (!on || tn > KPDS_TLV_MAX) {
 		return;
 	}
-	lck_mtx_lock(&kpds_lock);
+	nami_kpi_mtx_lock(kpds_lock);
 	if (kpds_cnt < KPDS_MAX) {
 		kpds_q[kpds_tail].pipe = pipe;
 		kpds_q[kpds_tail].sess = sess;
@@ -5207,7 +5201,7 @@ sweet_qmux_pds_ind(uint32_t pipe, uint32_t sess, uint32_t cid, uint16_t msg, con
 		kpds_tail = (kpds_tail + 1u) % KPDS_MAX;
 		kpds_cnt++;
 	}
-	lck_mtx_unlock(&kpds_lock);
+	nami_kpi_mtx_unlock(kpds_lock);
 	sbb_wake();
 }
 
@@ -5218,9 +5212,9 @@ kpds_flush(void)
 		uint32_t pipe, sess, cid;
 		uint16_t msg, len;
 		uint8_t data[KPDS_TLV_MAX];
-		lck_mtx_lock(&kpds_lock);
+		nami_kpi_mtx_lock(kpds_lock);
 		if (!kpds_cnt) {
-			lck_mtx_unlock(&kpds_lock);
+			nami_kpi_mtx_unlock(kpds_lock);
 			break;
 		}
 		pipe = kpds_q[kpds_head].pipe;
@@ -5233,7 +5227,7 @@ kpds_flush(void)
 		}
 		kpds_head = (kpds_head + 1u) % KPDS_MAX;
 		kpds_cnt--;
-		lck_mtx_unlock(&kpds_lock);
+		nami_kpi_mtx_unlock(kpds_lock);
 		if (sess_live(pipe, sess) && cid_live(pipe, sess, 0x06, cid)) {
 			send_ind(pipe, sess, 0x06, cid, msg, data, len);
 		}
@@ -5255,14 +5249,14 @@ pdsr_relay(unsigned pipe, uint32_t sess, unsigned cid, unsigned msg, const uint8
 			k = i;
 		}
 	}
-	uint8_t *f = k < 0 ? NULL : kalloc_data(n, Z_WAITOK);
+	uint8_t *f = k < 0 ? NULL : nami_kpi_alloc(n);
 	if (f == NULL) {
 		return 0;
 	}
 	memcpy(f, d, n);
 	uint32_t tag = ++pr_tag ? pr_tag : ++pr_tag;
 	if (pdsr_send(0x81, cid, 0, pipe, sess, tag, 0, s, sn) != 0) {
-		kfree_data(f, n);
+		nami_kpi_free(f, n);
 		return 0;
 	}
 	prp[k].used = 1;
@@ -6395,7 +6389,7 @@ struct c2w {
 	uint32_t pipe, sess, type, len;
 	uint8_t d[];
 };
-static LCK_MTX_DECLARE(c2w_lock, &qmux_grp);
+static nami_kpi_mtx_t c2w_lock;
 static struct c2w *c2w_first, *c2w_last;
 static uint32_t c2w_bytes, c2w_count;
 static unsigned c2w_dropped;
@@ -6406,7 +6400,7 @@ sweet_qmux_c2w(unsigned pipe, uint32_t sess, unsigned type, const void *data, ui
 	if (!on || len > ABP_MAXFRAME) {
 		return;
 	}
-	struct c2w *r = kalloc_data(sizeof(*r) + len, Z_WAITOK);
+	struct c2w *r = nami_kpi_alloc(sizeof(*r) + len);
 	if (r == NULL) {
 		c2w_dropped++;
 		return;
@@ -6419,10 +6413,10 @@ sweet_qmux_c2w(unsigned pipe, uint32_t sess, unsigned type, const void *data, ui
 	if (len) {
 		memcpy(r->d, data, len);
 	}
-	lck_mtx_lock(&c2w_lock);
+	nami_kpi_mtx_lock(c2w_lock);
 	if (c2w_bytes + len > (4u << 20) || c2w_count >= 4096) {
-		lck_mtx_unlock(&c2w_lock);
-		kfree_data(r, sizeof(*r) + len);
+		nami_kpi_mtx_unlock(c2w_lock);
+		nami_kpi_free(r, sizeof(*r) + len);
 		if (c2w_dropped++ < 20) {
 			printf("SWEET QMUX: CommCenter's queue full: a %u-byte record of pipe %u dropped\n", len, pipe);
 		}
@@ -6436,7 +6430,7 @@ sweet_qmux_c2w(unsigned pipe, uint32_t sess, unsigned type, const void *data, ui
 	c2w_last = r;
 	c2w_bytes += len;
 	c2w_count++;
-	lck_mtx_unlock(&c2w_lock);
+	nami_kpi_mtx_unlock(c2w_lock);
 	sbb_wake();
 }
 
@@ -6991,7 +6985,7 @@ sweet_qmux_poll(void)
 	}
 	/* CommCenter's records first, in order */
 	for (unsigned k = 0; k < 256; k++) {
-		lck_mtx_lock(&c2w_lock);
+		nami_kpi_mtx_lock(c2w_lock);
 		struct c2w *r = c2w_first;
 		if (r) {
 			c2w_first = r->next;
@@ -7001,7 +6995,7 @@ sweet_qmux_poll(void)
 			c2w_bytes -= r->len;
 			c2w_count--;
 		}
-		lck_mtx_unlock(&c2w_lock);
+		nami_kpi_mtx_unlock(c2w_lock);
 		if (!r) {
 			break;
 		}
@@ -7010,7 +7004,7 @@ sweet_qmux_poll(void)
 		} else {
 			handle(r->pipe, r->sess, r->type, r->d, r->len);
 		}
-		kfree_data(r, sizeof(*r) + r->len);
+		nami_kpi_free(r, sizeof(*r) + r->len);
 	}
 	now = sbb_ms();                 /* 1089: the records above stamped pending/held/own entries later than the old now */
 	if (now >= next_check) {
@@ -7079,7 +7073,7 @@ sweet_qmux_on(void)
 void
 sweet_qmux_start(void)
 {
-	B = kalloc_data(sizeof(*B), Z_WAITOK | Z_ZERO);
+	B = nami_kpi_alloc(sizeof(*B));
 	if (B == NULL) {
 		printf("SWEET QMUX: no memory for the router (%lu bytes): off\n", (unsigned long)sizeof(*B));
 		return;
@@ -7096,7 +7090,7 @@ sweet_qmux_start(void)
 	}
 	vauto_tc = thread_call_allocate_with_options(vauto_call, NULL, THREAD_CALL_PRIORITY_KERNEL, 0);  /* 1074 */
 	if (sweet_bb & SBB_DATA) {      /* 1080: the data section's state (active only with kern.sweet_qmi_rules 1) */
-		D = kalloc_data(sizeof(*D), Z_WAITOK | Z_ZERO);
+		D = nami_kpi_alloc(sizeof(*D));
 		printf("SWEET QMUX: data section %s (%lu bytes): CommCenter owns data when kern.sweet_qmi_rules = 1 and "
 		    "kern.sweet_data_fwd = 1 (1108: default 0)\n", D ? "ready" : "NO MEMORY: off", (unsigned long)sizeof(*D));
 	}
@@ -7151,17 +7145,15 @@ static int
 sysctl_qmi_psave_stats SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	char *s = kalloc_data(4096, Z_WAITOK | Z_ZERO);
+	char *s = nami_kpi_alloc(4096);
 	if (s == NULL) {
 		return ENOMEM;
 	}
 	int n = B ? ps_stats(s, 4096) : 0;
 	int e = SYSCTL_OUT(req, s, (size_t)n + 1);
-	kfree_data(s, 4096);
+	nami_kpi_free(s, 4096);
 	return e;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, qmi_psave_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
-    sysctl_qmi_psave_stats, "A", "PWR-22: QMI power save: counts and the indications CommCenter allows in sleep, per service");
 
 static int
 sysctl_qint SYSCTL_HANDLER_ARGS
@@ -7182,25 +7174,6 @@ sysctl_qint SYSCTL_HANDLER_ARGS
 	}
 	return e;
 }
-#define QINT(name, var, desc) \
-	SYSCTL_PROC(_nami_net, OID_AUTO, name, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &var, 0, sysctl_qint, "I", desc)
-QINT(qmi_filter, qmi_filter, "redfin 1068: 0 pass (hard floor + policy text only), 1 protect (default), 2 protect + frame log");
-QINT(qmi_rules, qmi_rules, "redfin 1068: built-in list 0 = P2 (abpbridge.c, default), 1 = option-1 (P4-design s.5.3 + user decisions)");
-QINT(qmux_err, err_code, "redfin 1068: QMI error of the built-in err entries (abperr, default 0x5e)");
-QINT(qmux_cidfail, cidfail, "redfin 1068: 1 = GetClientId fails for a service the modem lacks (abpcidfail)");
-QINT(qmux_reuse, reuse, "redfin 1068: 1 = released router clients pooled per service (abpreuse, default 1)");
-QINT(voice_dtmflog, dtmflog, "redfin 1086: 1 = log VOICE DTMF requests/answers/indications, Apple AUDIO request ids, unanswered requests (default 1)");
-QINT(qmi_vocoder, qmi_vocoder, "redfin 1093: Apple AUDIO (0xe1): 0 blank ok (default), 1 real GetVocoderType answer + VocoderTypeInfo indication");
-QINT(qmi_vocoder_type, qmi_voc_type, "redfin 1093: the QMI vocoder type byte in VocoderInfo (default 0x10)");
-QINT(qmi_codec_ind, qmi_codec_ind, "redfin 1093: VOICE indication id with the speech codec (0 = learn: log VOICE indication ids)");
-QINT(qmi_codec_tlv, qmi_codec_tlv, "redfin 1093: that indication's codec TLV id (default 0x11)");
-QINT(qmux_kick, kickon, "redfin 1068: 1 = RESUME_TX kick after 5 s without an answer (abpkick, default 1)");
-QINT(qmux_holdnas, holdnas, "redfin 1068: NAS indications held until BSP activation (abpholdnas: 0 off, 1 = 5 s, >= 100 ms)");
-QINT(qmux_holddly, holddly, "redfin 1068: ms after the BSP activation indication before held NAS indications go (abpholddly, 500)");
-QINT(qmux_pds, pds_relay, "redfin 1122/1124: 0 PDS answered here as before (default), 1 relayed to the client that said HELLO (sweetlocd or wland, loc.on pds=1) with local fallback");
-QINT(qmux_pds_ms, pds_relay_ms, "redfin 1122: ms to wait for the relay client's PDS answer before the local answer (default 400)");
-QINT(qmi_psave, qmi_psave, "PWR-22: 1 (default) = obey CommCenter's QMI power save lists during AP sleep, 0 = answer them and do nothing");
-QINT(qmi_republish_ms, repub_ms, "redfin 1073: ms after the BSP activation indication before the auto re-publish GETs (20)");
 
 static int
 sysctl_repub SYSCTL_HANDLER_ARGS
@@ -7255,20 +7228,6 @@ sysctl_vauto SYSCTL_HANDLER_ARGS
 	}
 	return 0;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, voice_auto, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_vauto, "I",
-    "redfin 1074: in-call audio follows the modem's call states: 0 off (default), 1 earpiece, 2 speaker");
-
-SYSCTL_PROC(_nami_net, OID_AUTO, qmi_republish, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_repub, "I",
-    "redfin 1073: 0 off (default), 1 = once per CommCenter session the modem's fresh NAS SysInfo/SigInfo as indications "
-    "kern.sweet_qmi_republish_ms after BSP activation; write 2 = send them now; 3 = as 1, the BSP activation deferred until the "
-    "modem has service (1084); 4 = as 3, the PLMN withheld from CommCenter until the activation (1087); 5 = as 4, released "
-    "split: PLMN-less NAS 0x0024/0x004e first, the full ones kern.sweet_qmi_split_ms later (1094)");
-QINT(qmi_split_ms, split_ms, "redfin 1094: mode 5: ms between the PLMN-less and the full NAS 0x0024/0x004e at the activation release (300)");
-QINT(qmi_withhold_s, wh_s, "redfin 1087: mode 4: longest PLMN withholding in s per CommCenter session (600), then the old 5 s hold timeout");
-QINT(qmi_plmnblip, plmnblip, "redfin 1085: 1 = after a re-publish SysInfo shot, a SysInfo with another MNC then the real one (CommCenter re-publishes its registration status: no SOS); 0 off (default)");
-QINT(qmi_plmnblip_ms, plmnblip_ms, "redfin 1085: delay in ms from the shot to the PLMN blip (1500)");
-QINT(qmi_republish_wait_s, repub_wait_s, "redfin 1084: mode 3: longest wait in s for modem service before the BSP activation goes anyway (45)");
-QINT(qmi_policy_file, policy_file, "redfin 1068: 1 = /var/local/abp-policy.conf overrides the built-in default text (checked every 10 s)");
 
 static int
 sysctl_dump SYSCTL_HANDLER_ARGS
@@ -7282,14 +7241,6 @@ sysctl_dump SYSCTL_HANDLER_ARGS
 	}
 	return e;
 }
-SYSCTL_INT(_nami_net, OID_AUTO, lte_voice, CTLFLAG_RD | CTLFLAG_LOCKED, &lte_voice, 0,
-    "TEL-06: the LTE cell offers voice over LTE (-1 not reported yet)");
-SYSCTL_INT(_nami_net, OID_AUTO, voice_ip, CTLFLAG_RW | CTLFLAG_LOCKED, &voice_ip, 0,
-    "TEL-06: show calls over LTE (QMI call type 2) to iOS as voice calls (type 0); 0 = as the modem says");
-SYSCTL_INT(_nami_net, OID_AUTO, lte_voice_seen, CTLFLAG_RD | CTLFLAG_LOCKED, &lte_voice_seen, 0,
-    "TEL-06: SysInfo messages that carried it");
-SYSCTL_PROC(_nami_net, OID_AUTO, qmux_dump, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_dump, "I",
-    "redfin 1068: write 1 = the per-(svc, msg) table to the kernel log");
 
 static int
 sysctl_policy SYSCTL_HANDLER_ARGS
@@ -7309,13 +7260,13 @@ sysctl_policy SYSCTL_HANDLER_ARGS
 	if (n > POLICY_MAX) {
 		return E2BIG;
 	}
-	char *t = kalloc_data(n0 + 1, Z_WAITOK | Z_ZERO);
+	char *t = nami_kpi_alloc(n0 + 1);
 	if (t == NULL) {
 		return ENOMEM;
 	}
 	e = SYSCTL_IN(req, t, n0);
 	if (e) {
-		kfree_data(t, n0 + 1);
+		nami_kpi_free(t, n0 + 1);
 		return e;
 	}
 	while (n && (t[n - 1] == 0 || is_space(t[n - 1]))) {
@@ -7323,17 +7274,17 @@ sysctl_policy SYSCTL_HANDLER_ARGS
 	}
 	char *x = NULL;
 	if (n && !(n == 1 && t[0] == '-')) {
-		x = kalloc_data(n + 1, Z_WAITOK | Z_ZERO);
+		x = nami_kpi_alloc(n + 1);
 		if (x == NULL) {
-			kfree_data(t, n0 + 1);
+			nami_kpi_free(t, n0 + 1);
 			return ENOMEM;
 		}
 		memcpy(x, t, n);
 	}
-	kfree_data(t, n0 + 1);
-	lck_mtx_lock(&push_lock);
+	nami_kpi_free(t, n0 + 1);
+	nami_kpi_mtx_lock(push_lock);
 	if (push_text) {
-		kfree_data(push_text, push_len + 1);
+		nami_kpi_free(push_text, push_len + 1);
 		push_text = NULL;
 		push_len = 0;
 	}
@@ -7347,12 +7298,10 @@ sysctl_policy SYSCTL_HANDLER_ARGS
 		push_pending = true;
 		push_clear = false;
 	}
-	lck_mtx_unlock(&push_lock);
+	nami_kpi_mtx_unlock(push_lock);
 	sbb_wake();
 	return 0;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, qmi_policy, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_policy, "A",
-    "redfin 1068: reads the policy source; write = load this policy text (abp-policy.conf grammar), '-' or empty = back to the file/default");
 /* ---- 1080 sysctls ---- */
 
 static int
@@ -7375,27 +7324,20 @@ sysctl_data_fwd SYSCTL_HANDLER_ARGS
 	sbb_wake();
 	return 0;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, data_fwd, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_data_fwd, "I",
-    "redfin 1080: 1 (default) = with sweetbb & 0x10 and kern.sweet_qmi_rules 1 CommCenter's WDS/WDA/QOS/DSD/DFS go to the modem; "
-    "0 = answered err 0x5e (live calls stopped)");
-QINT(data_opts, data_opts, "redfin 1080: 1 = drop WDA SetDataFormat TLVs outside 0x10-0x19, 2 = add WDS bind client type 0x13 = 1; "
-    "1088: 4 (default on) = the router sends its own WDA SetDataFormat once per modem boot, StartNetworkInterface waits for it");
 
 static int
 sysctl_data_stats SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	char *b = kalloc_data(2048, Z_WAITOK | Z_ZERO);
+	char *b = nami_kpi_alloc(2048);
 	if (b == NULL) {
 		return ENOMEM;
 	}
 	int n = data_stats(b, 2048);
 	int e = SYSCTL_OUT(req, b, (size_t)n + 1);
-	kfree_data(b, 2048);
+	nami_kpi_free(b, 2048);
 	return e;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, data_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_data_stats, "A",
-    "redfin 1080: CommCenter data forwarding: per service forwards, starts/holds/rate, translations, handles per mux, profile gate");
 
 static int
 sysctl_wds_bak SYSCTL_HANDLER_ARGS
@@ -7407,12 +7349,12 @@ sysctl_wds_bak SYSCTL_HANDLER_ARGS
 	if (D == NULL) {
 		return SYSCTL_OUT(req, "off", 4);
 	}
-	char *b = kalloc_data(D_BAK_MAX, Z_WAITOK | Z_ZERO);
+	char *b = nami_kpi_alloc(D_BAK_MAX);
 	if (b == NULL) {
 		return ENOMEM;
 	}
 	size_t n;
-	lck_mtx_lock(&bak_lock);
+	nami_kpi_mtx_lock(bak_lock);
 	if (pb_state == 3 || (pb_state == 4 && D->bakn != 0)) {   /* 1157: autoack leaves the backup readable (not cleared) */
 		memcpy(b, D->bak, D->bakn);
 		n = D->bakn;
@@ -7420,14 +7362,12 @@ sysctl_wds_bak SYSCTL_HANDLER_ARGS
 		n = (size_t)snprintf(b, D_BAK_MAX, "state %d (%s)", pb_state, pb_state == 0 ? "none yet" : pb_state == 4 ?
 		    "acknowledged: exposed once, cleared" : "reading");
 	}
-	lck_mtx_unlock(&bak_lock);
+	nami_kpi_mtx_unlock(bak_lock);
 	b[n] = 0;
 	int e = SYSCTL_OUT(req, b, n + 1);
-	kfree_data(b, D_BAK_MAX);
+	nami_kpi_free(b, D_BAK_MAX);
 	return e;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, wds_profiles_bak, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_wds_bak, "A",
-    "redfin 1080: root only: the modem's WDS profile backup (hex TLVs, no credentials) until kern.sweet_wds_profiles_ack");
 
 static int
 sysctl_wds_ack SYSCTL_HANDLER_ARGS
@@ -7451,8 +7391,6 @@ sysctl_wds_ack SYSCTL_HANDLER_ARGS
 	sbb_wake();
 	return 0;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, wds_profiles_ack, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_wds_ack, "I",
-    "redfin 1080: write 1 after saving kern.sweet_wds_profiles_bak: CommCenter's WDS profile writes then pass (EBUSY = not ready)");
 
 static int
 sysctl_wds_autoack SYSCTL_HANDLER_ARGS
@@ -7474,8 +7412,6 @@ sysctl_wds_autoack SYSCTL_HANDLER_ARGS
 	sbb_wake();
 	return 0;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, wds_autoack, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_wds_autoack, "I",
-    "redfin 1157: 1 (default) = kernel auto-acknowledges the WDS profile backup (pb_state 3->4) with no userland step; 0 = wait for kern.sweet_wds_profiles_ack");
 
 static int
 sysctl_wds_bindfix SYSCTL_HANDLER_ARGS
@@ -7497,8 +7433,6 @@ sysctl_wds_bindfix SYSCTL_HANDLER_ARGS
 	sbb_wake();
 	return 0;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, wds_bindfix, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_wds_bindfix, "I",
-    "redfin 1158: 1 (default) = a BindMuxDataPort the modem rejects before registration is answered success to CommCenter and retried on the modem until accepted (StartNetworkInterface held until then); 0 = k26 (modem error forwarded as-is)");
 
 /* 1265: kern.sweet_uim_pin_hold_ms (see sweet_uim_pin_hold_ms) */
 static int
@@ -7520,8 +7454,6 @@ sysctl_uim_pin_hold SYSCTL_HANDLER_ARGS
 	printf("SWEET QMUX: kern.sweet_uim_pin_hold_ms = %d (1265; held so far %u)\n", v, pinhold_n);
 	return 0;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, uim_pin_hold_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_uim_pin_hold, "I",
-    "redfin 1265: ms after the modem's READY during which a UIM Verify PIN is answered DEVICE_NOT_READY instead of forwarded (CommCenter retries; keeps the cached-PIN unlock off the modem while it loads the WLAN PD). Default 45000; 0 = off");
 
 /* TEL-02: kern.sweet_uim_p1_slot + kern.sweet_uim_p1_status */
 static int
@@ -7549,8 +7481,6 @@ sysctl_uim_p1_slot SYSCTL_HANDLER_ARGS
 	sbb_wake();
 	return 0;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, uim_p1_slot, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_uim_p1_slot, "I",
-    "TEL-02/TEL-05: bit 0 (1) = ensure UIM Logical Slot 1 maps to Physical Slot 1 (nano-SIM tray) before SweetABP READY; bit 1 (2) = send DMS SetOperatingMode(ONLINE) if modem reports LPM (1) or shutting-down (5); default 3; 0 = off");
 
 static int
 sysctl_uim_p1_status SYSCTL_HANDLER_ARGS
@@ -7565,11 +7495,6 @@ sysctl_uim_p1_status SYSCTL_HANDLER_ARGS
 	    p1s.slots_desc[0] ? p1s.slots_desc : "-", p1s.card_desc[0] ? p1s.card_desc : "-");
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, uim_p1_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_uim_p1_status, "A",
-    "TEL-02: kernel P1 SIM slot selection, DMS operating mode, and NAS secondary-sub virtualization status");
-QINT(nas_sub1_stub, sweet_nas_sub1_stub, "TEL-02: 1 (default) = virtualize secondary-subscription (0x0045 sub!=0) NAS clients in-kernel so Dual-SIM D421AP CommCenter stays under MPSS QMI_NAS 11-port cap; 0 = forward all");
-QINT(nas_max_ports, sweet_nas_max_ports, "TEL-02: maximum concurrent MPSS QMI_NAS QRTR client ports (default 10; MPSS wedges on #12; 0 = unlimited)");
-
 
 static int
 sysctl_gate_ids SYSCTL_HANDLER_ARGS
@@ -7619,8 +7544,6 @@ sysctl_gate_ids SYSCTL_HANDLER_ARGS
 	printf("SWEET QMUX: kern.sweet_wds_gate_ids: %d WDS message ids held until the profile backup is acknowledged\n", k);
 	return 0;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, wds_gate_ids, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_gate_ids, "A",
-    "redfin 1080: WDS message ids held until the profile backup is acknowledged (0x0027-0x0029 always; write the extra ids)");
 
 /* SYS-62: what the modem link (QcomSoC) and the audio driver call here, registered instead of linked to by name. */
 #include "nami_ipa.h"
@@ -7653,9 +7576,98 @@ static const struct nami_voice_modem_ops sweet_qmux_voice_ops = {
 	.vocoder_note = sweet_qmux_vocoder_note,
 };
 
+extern void sweet_ipa_early_init(void);
+extern void sweet_ims_early_init(void);
+extern void sweet_loc_early_init(void);
+
+#define QINT_REG(name, var, desc) \
+	(void)nami_kpi_sysctl_add_proc("net", #name, NAMI_SYSCTL_RW, "I", &var, 0, sysctl_qint, desc)
+
 static void
 sweet_modem_register(void)
 {
+	if (push_lock == NULL) {
+		push_lock = nami_kpi_mtx_alloc("sweet-qmux-push");
+	}
+	if (bak_lock == NULL) {
+		bak_lock = nami_kpi_mtx_alloc("sweet-qmux-bak");
+	}
+	if (kpds_lock == NULL) {
+		kpds_lock = nami_kpi_mtx_alloc("sweet-kpds");
+	}
+	if (c2w_lock == NULL) {
+		c2w_lock = nami_kpi_mtx_alloc("sweet-qmux-c2w");
+	}
+	(void)nami_kpi_sysctl_add_proc("net", "qmi_psave_stats", NAMI_SYSCTL_RD, "A", NULL, 0, sysctl_qmi_psave_stats,
+	    "PWR-22: QMI power save: counts and the indications CommCenter allows in sleep, per service");
+	QINT_REG(qmi_filter, qmi_filter, "redfin 1068: 0 pass (hard floor + policy text only), 1 protect (default), 2 protect + frame log");
+	QINT_REG(qmi_rules, qmi_rules, "redfin 1068: built-in list 0 = P2 (abpbridge.c, default), 1 = option-1 (P4-design s.5.3 + user decisions)");
+	QINT_REG(qmux_err, err_code, "redfin 1068: QMI error of the built-in err entries (abperr, default 0x5e)");
+	QINT_REG(qmux_cidfail, cidfail, "redfin 1068: 1 = GetClientId fails for a service the modem lacks (abpcidfail)");
+	QINT_REG(qmux_reuse, reuse, "redfin 1068: 1 = released router clients pooled per service (abpreuse, default 1)");
+	QINT_REG(voice_dtmflog, dtmflog, "redfin 1086: 1 = log VOICE DTMF requests/answers/indications, Apple AUDIO request ids, unanswered requests (default 1)");
+	QINT_REG(qmi_vocoder, qmi_vocoder, "redfin 1093: Apple AUDIO (0xe1): 0 blank ok (default), 1 real GetVocoderType answer + VocoderTypeInfo indication");
+	QINT_REG(qmi_vocoder_type, qmi_voc_type, "redfin 1093: the QMI vocoder type byte in VocoderInfo (default 0x10)");
+	QINT_REG(qmi_codec_ind, qmi_codec_ind, "redfin 1093: VOICE indication id with the speech codec (0 = learn: log VOICE indication ids)");
+	QINT_REG(qmi_codec_tlv, qmi_codec_tlv, "redfin 1093: that indication's codec TLV id (default 0x11)");
+	QINT_REG(qmux_kick, kickon, "redfin 1068: 1 = RESUME_TX kick after 5 s without an answer (abpkick, default 1)");
+	QINT_REG(qmux_holdnas, holdnas, "redfin 1068: NAS indications held until BSP activation (abpholdnas: 0 off, 1 = 5 s, >= 100 ms)");
+	QINT_REG(qmux_holddly, holddly, "redfin 1068: ms after the BSP activation indication before held NAS indications go (abpholddly, 500)");
+	QINT_REG(qmux_pds, pds_relay, "redfin 1122/1124: 0 PDS answered here as before (default), 1 relayed to the client that said HELLO (sweetlocd or wland, loc.on pds=1) with local fallback");
+	QINT_REG(qmux_pds_ms, pds_relay_ms, "redfin 1122: ms to wait for the relay client's PDS answer before the local answer (default 400)");
+	QINT_REG(qmi_psave, qmi_psave, "PWR-22: 1 (default) = obey CommCenter's QMI power save lists during AP sleep, 0 = answer them and do nothing");
+	QINT_REG(qmi_republish_ms, repub_ms, "redfin 1073: ms after the BSP activation indication before the auto re-publish GETs (20)");
+	(void)nami_kpi_sysctl_add_proc("net", "voice_auto", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_vauto,
+	    "redfin 1074: in-call audio follows the modem's call states: 0 off (default), 1 earpiece, 2 speaker");
+	(void)nami_kpi_sysctl_add_proc("net", "qmi_republish", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_repub,
+	    "redfin 1073: 0 off (default), 1 = once per CommCenter session the modem's fresh NAS SysInfo/SigInfo as indications "
+	    "kern.sweet_qmi_republish_ms after BSP activation; write 2 = send them now; 3 = as 1, the BSP activation deferred until the "
+	    "modem has service (1084); 4 = as 3, the PLMN withheld from CommCenter until the activation (1087); 5 = as 4, released "
+	    "split: PLMN-less NAS 0x0024/0x004e first, the full ones kern.sweet_qmi_split_ms later (1094)");
+	QINT_REG(qmi_split_ms, split_ms, "redfin 1094: mode 5: ms between the PLMN-less and the full NAS 0x0024/0x004e at the activation release (300)");
+	QINT_REG(qmi_withhold_s, wh_s, "redfin 1087: mode 4: longest PLMN withholding in s per CommCenter session (600), then the old 5 s hold timeout");
+	QINT_REG(qmi_plmnblip, plmnblip, "redfin 1085: 1 = after a re-publish SysInfo shot, a SysInfo with another MNC then the real one (CommCenter re-publishes its registration status: no SOS); 0 off (default)");
+	QINT_REG(qmi_plmnblip_ms, plmnblip_ms, "redfin 1085: delay in ms from the shot to the PLMN blip (1500)");
+	QINT_REG(qmi_republish_wait_s, repub_wait_s, "redfin 1084: mode 3: longest wait in s for modem service before the BSP activation goes anyway (45)");
+	QINT_REG(qmi_policy_file, policy_file, "redfin 1068: 1 = /var/local/abp-policy.conf overrides the built-in default text (checked every 10 s)");
+	(void)nami_kpi_sysctl_add_int("net", "lte_voice", NAMI_SYSCTL_RD, &lte_voice,
+	    "TEL-06: the LTE cell offers voice over LTE (-1 not reported yet)");
+	(void)nami_kpi_sysctl_add_int("net", "voice_ip", NAMI_SYSCTL_RW, &voice_ip,
+	    "TEL-06: show calls over LTE (QMI call type 2) to iOS as voice calls (type 0); 0 = as the modem says");
+	(void)nami_kpi_sysctl_add_int("net", "lte_voice_seen", NAMI_SYSCTL_RD, &lte_voice_seen,
+	    "TEL-06: SysInfo messages that carried it");
+	(void)nami_kpi_sysctl_add_proc("net", "qmux_dump", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_dump,
+	    "redfin 1068: write 1 = the per-(svc, msg) table to the kernel log");
+	(void)nami_kpi_sysctl_add_proc("net", "qmi_policy", NAMI_SYSCTL_RW, "A", NULL, 0, sysctl_policy,
+	    "redfin 1068: reads the policy source; write = load this policy text (abp-policy.conf grammar), '-' or empty = back to the file/default");
+	(void)nami_kpi_sysctl_add_proc("net", "data_fwd", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_data_fwd,
+	    "redfin 1080: 1 (default) = with sweetbb & 0x10 and kern.sweet_qmi_rules 1 CommCenter's WDS/WDA/QOS/DSD/DFS go to the modem; "
+	    "0 = answered err 0x5e (live calls stopped)");
+	QINT_REG(data_opts, data_opts, "redfin 1080: 1 = drop WDA SetDataFormat TLVs outside 0x10-0x19, 2 = add WDS bind client type 0x13 = 1; "
+	    "1088: 4 (default on) = the router sends its own WDA SetDataFormat once per modem boot, StartNetworkInterface waits for it");
+	(void)nami_kpi_sysctl_add_proc("net", "data_stats", NAMI_SYSCTL_RD, "A", NULL, 0, sysctl_data_stats,
+	    "redfin 1080: CommCenter data forwarding: per service forwards, starts/holds/rate, translations, handles per mux, profile gate");
+	(void)nami_kpi_sysctl_add_proc("net", "wds_profiles_bak", NAMI_SYSCTL_RD, "A", NULL, 0, sysctl_wds_bak,
+	    "redfin 1080: root only: the modem's WDS profile backup (hex TLVs, no credentials) until kern.sweet_wds_profiles_ack");
+	(void)nami_kpi_sysctl_add_proc("net", "wds_profiles_ack", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_wds_ack,
+	    "redfin 1080: write 1 after saving kern.sweet_wds_profiles_bak: CommCenter's WDS profile writes then pass (EBUSY = not ready)");
+	(void)nami_kpi_sysctl_add_proc("net", "wds_autoack", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_wds_autoack,
+	    "redfin 1157: 1 (default) = kernel auto-acknowledges the WDS profile backup (pb_state 3->4) with no userland step; 0 = wait for kern.sweet_wds_profiles_ack");
+	(void)nami_kpi_sysctl_add_proc("net", "wds_bindfix", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_wds_bindfix,
+	    "redfin 1158: 1 (default) = a BindMuxDataPort the modem rejects before registration is answered success to CommCenter and retried on the modem until accepted (StartNetworkInterface held until then); 0 = k26 (modem error forwarded as-is)");
+	(void)nami_kpi_sysctl_add_proc("net", "uim_pin_hold_ms", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_uim_pin_hold,
+	    "redfin 1265: ms after the modem's READY during which a UIM Verify PIN is answered DEVICE_NOT_READY instead of forwarded (CommCenter retries; keeps the cached-PIN unlock off the modem while it loads the WLAN PD). Default 45000; 0 = off");
+	(void)nami_kpi_sysctl_add_proc("net", "uim_p1_slot", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_uim_p1_slot,
+	    "TEL-02/TEL-05: bit 0 (1) = ensure UIM Logical Slot 1 maps to Physical Slot 1 (nano-SIM tray) before SweetABP READY; bit 1 (2) = send DMS SetOperatingMode(ONLINE) if modem reports LPM (1) or shutting-down (5); default 3; 0 = off");
+	(void)nami_kpi_sysctl_add_proc("net", "uim_p1_status", NAMI_SYSCTL_RD, "A", NULL, 0, sysctl_uim_p1_status,
+	    "TEL-02: kernel P1 SIM slot selection, DMS operating mode, and NAS secondary-sub virtualization status");
+	QINT_REG(nas_sub1_stub, sweet_nas_sub1_stub, "TEL-02: 1 (default) = virtualize secondary-subscription (0x0045 sub!=0) NAS clients in-kernel so Dual-SIM D421AP CommCenter stays under MPSS QMI_NAS 11-port cap; 0 = forward all");
+	QINT_REG(nas_max_ports, sweet_nas_max_ports, "TEL-02: maximum concurrent MPSS QMI_NAS QRTR client ports (default 10; MPSS wedges on #12; 0 = unlimited)");
+	(void)nami_kpi_sysctl_add_proc("net", "wds_gate_ids", NAMI_SYSCTL_RW, "A", NULL, 0, sysctl_gate_ids,
+	    "redfin 1080: WDS message ids held until the profile backup is acknowledged (0x0027-0x0029 always; write the extra ids)");
+	sweet_ipa_early_init();
+	sweet_ims_early_init();
+	sweet_loc_early_init();
 	(void)nami_audio_register_voice_modem(&sweet_qmux_voice_ops);
 	(void)sbb_register_modem_ops(&sweet_modem_ops);
 }

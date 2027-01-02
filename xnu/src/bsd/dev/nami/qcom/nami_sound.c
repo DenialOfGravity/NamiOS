@@ -62,22 +62,17 @@
  */
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <kern/clock.h>
-#include <kern/locks.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <libkern/libkern.h>
-#include <libkern/OSAtomic.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
-#include <vm/memory_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
-#include "nami_sysctl.h"
-#include <sys/redwood_audio.h>
+#include "nami_redwood_audio.h"
 #include "nami_kpi.h"
 
-extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
@@ -88,8 +83,7 @@ int sweet_sound_cmd(const char *s, const char *end);
 
 #define SAY(...)                printf("SWEET SOUND: " __VA_ARGS__)
 
-static LCK_GRP_DECLARE(sound_lock_group, "sweet-sound");
-static LCK_MTX_DECLARE(sound_lock, &sound_lock_group);  /* the path being set up or taken down */
+static nami_kpi_mtx_t sound_lock;  /* the path being set up or taken down */
 
 static uint32_t level, hold_secs = 3, use_lpi = 1;
 static uint32_t below = 48;             /* MED-06: -6 dB under Android's level (sndbelow, floor 48 in bypass) */
@@ -106,7 +100,7 @@ extern void sweet_mic_status(void);
 static void
 sleep_ms(uint32_t ms)
 {
-	delay_for_interval(ms, NSEC_PER_MSEC);
+	nami_kpi_sleep_ms(ms);
 }
 
 static uint64_t
@@ -292,7 +286,7 @@ pins_on(void)
 		return false;
 	}
 	if (lpi == 0) {
-		lpi = ml_io_map((vm_offset_t)(lpi_pa + 0x1000ULL * rx->pin_first), 0x1000u * cnt);
+		lpi = nami_kpi_io_map(lpi_pa + 0x1000ULL * rx->pin_first, 0x1000u * cnt, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 		if (lpi == 0) {
 			return false;
 		}
@@ -544,7 +538,7 @@ static struct {
 static vm_offset_t buffer;                      /* SHARED_BYTES, write-combining, of GPU-pool RAM below 4 GB */
 static uint64_t buffer_pa;
 static uint32_t space_users;                    /* bit 0 the speakers, bit 1 the microphone */
-static LCK_MTX_DECLARE(space_lock, &sound_lock_group);
+static nami_kpi_mtx_t space_lock;
 
 static bool
 sid_match(uint32_t smr, uint32_t sid)
@@ -570,7 +564,7 @@ smmu_on(void)
 		}
 	}
 	if (sm.g0 == 0) {
-		sm.g0 = ml_io_map((vm_offset_t)snd_smmu_pa, 0x1000);
+		sm.g0 = nami_kpi_io_map(snd_smmu_pa, 0x1000, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 	}
 	id0 = rd(sm.g0 + 0x20);
 	id1 = rd(sm.g0 + 0x24);
@@ -593,7 +587,7 @@ smmu_on(void)
 		snd_audio_sid_ready = true;
 	}
 	if (sm.gr1 == 0) {
-		sm.gr1 = ml_io_map((vm_offset_t)(snd_smmu_pa + sm.psize), 0x1000);
+		sm.gr1 = nami_kpi_io_map(snd_smmu_pa + sm.psize, 0x1000, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 	}
 	for (uint32_t i = 0; i < nsmr && i < 256; i++) {
 		uint32_t smr = rd(sm.g0 + 0x800 + 4 * i), s2cr = rd(sm.g0 + 0xc00 + 4 * i);
@@ -617,7 +611,7 @@ smmu_on(void)
 				return true;
 			}
 			if (type == 0) {
-				vm_offset_t cbp = ml_io_map((vm_offset_t)(snd_smmu_pa + (sm.npage + c) * sm.psize), 0x1000);
+				vm_offset_t cbp = nami_kpi_io_map(snd_smmu_pa + (sm.npage + c) * sm.psize, 0x1000, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 				uint32_t sctlr = rd(cbp);
 
 				SAY("SMMU: ... through CB%u, SCTLR %#x\n", c, sctlr);
@@ -714,7 +708,7 @@ space_get(unsigned user)
 {
 	bool ok = true;
 
-	lck_mtx_lock(&space_lock);
+	nami_kpi_mtx_lock(space_lock);
 	if (buffer == 0) {
 		if (nami_gpu_pool_alloc(SHARED_BYTES, &buffer_pa) != 0 || buffer_pa + SHARED_BYTES > 0x100000000ull) {
 			SAY("no GPU-pool memory below 4 GB for the DSP's buffers\n");
@@ -736,21 +730,21 @@ space_get(unsigned user)
 	if (ok) {
 		space_users |= 1u << user;
 	}
-	lck_mtx_unlock(&space_lock);
+	nami_kpi_mtx_unlock(space_lock);
 	return ok;
 }
 
 static void
 space_put(unsigned user)
 {
-	lck_mtx_lock(&space_lock);
+	nami_kpi_mtx_lock(space_lock);
 	if (space_users & (1u << user)) {
 		space_users &= ~(1u << user);
 		if (space_users == 0) {
 			smmu_off();
 		}
 	}
-	lck_mtx_unlock(&space_lock);
+	nami_kpi_mtx_unlock(space_lock);
 }
 
 bool
@@ -835,15 +829,15 @@ events(uint8_t service, __unused uint16_t port, uint32_t opcode, uint32_t token,
 	if ((opcode == ASM_DATA_EVENT_WRITE_DONE_V2 || opcode == APR_BASIC_RSP_RESULT) && (token & WRITE_TOKEN) &&
 	    (token & 0xff) < PERIODS) {
 		if (opcode == APR_BASIC_RSP_RESULT || (length >= 16 && payload[3] != 0)) {
-			OSIncrementAtomic((volatile SInt32 *)&write_errors);
+			__atomic_fetch_add(&write_errors, 1u, __ATOMIC_RELAXED);
 		}
-		OSIncrementAtomic((volatile SInt32 *)&written_done);
-		OSBitOrAtomic(1u << (token & 31), &returned);
+		__atomic_fetch_add(&written_done, 1u, __ATOMIC_RELAXED);
+		__atomic_fetch_or(&returned, 1u << (token & 31), __ATOMIC_RELEASE);
 		thread_wakeup(&feeder_wake);
 		return true;
 	}
 	if (opcode == ASM_SESSION_EVENT_RX_UNDERFLOW) {
-		OSIncrementAtomic((volatile SInt32 *)&underflows);
+		__atomic_fetch_add(&underflows, 1u, __ATOMIC_RELAXED);
 		return true;
 	}
 	return false;
@@ -990,7 +984,7 @@ ios_sink(const int16_t *frames, uint32_t count)
 		ring[2 * ((head + i) % RING_FRAMES)] = frames[2 * i];
 		ring[2 * ((head + i) % RING_FRAMES) + 1] = frames[2 * i + 1];
 	}
-	OSMemoryBarrier();
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	ring_head = head + taken;
 	ios_frames += taken;
 	ios_dropped += count - taken;
@@ -1060,12 +1054,12 @@ period_fill(unsigned period, uint32_t frames)
 				call_underruns++;
 				call_primed = false;
 			}
-			OSMemoryBarrier();
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
 			for (uint32_t i = 0; i < c; i++) {
 				samples[2 * i] = call_ring[2 * ((tail + i) % CALL_RING_FRAMES)];
 				samples[2 * i + 1] = call_ring[2 * ((tail + i) % CALL_RING_FRAMES) + 1];
 			}
-			OSMemoryBarrier();
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
 			call_tail = tail + c;
 		}
 		call_periods++;
@@ -1077,7 +1071,7 @@ period_fill(unsigned period, uint32_t frames)
 			ios_ring_short++;
 		}
 		n = available < frames ? available : frames;
-		OSMemoryBarrier();
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
 		for (uint32_t i = 0; i < n; i++) {
 			if (i < c) {
 				samples[2 * i] = mix16(samples[2 * i], ring[2 * ((tail + i) % RING_FRAMES)]);
@@ -1087,7 +1081,7 @@ period_fill(unsigned period, uint32_t frames)
 			samples[2 * i] = ring[2 * ((tail + i) % RING_FRAMES)];
 			samples[2 * i + 1] = ring[2 * ((tail + i) % RING_FRAMES) + 1];
 		}
-		OSMemoryBarrier();
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
 		ring_tail = tail + n;
 		fed_frames += n;
 	}
@@ -1163,7 +1157,7 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 		uint32_t q = 0;
 
 		if (back != 0) {
-			OSBitAndAtomic(~back, &returned);
+			__atomic_fetch_and(&returned, ~back, __ATOMIC_ACQ_REL);
 			inflight &= ~back;
 			idle |= back;
 		}
@@ -1215,7 +1209,7 @@ feeder_thread(__unused void *parameter, __unused wait_result_t result)
 			unsigned wait_ms = pause_sleep ? 2000u : (cm || frames <= 480u ? 5u : 40u);
 			if (pause_sleep) {
 				feeder_idle = true;
-				OSMemoryBarrier();
+				__atomic_thread_fence(__ATOMIC_SEQ_CST);
 			}
 			assert_wait_timeout((event_t)&feeder_wake, THREAD_UNINT, wait_ms, NSEC_PER_MSEC);
 			if (pause_sleep && (ring_head != ring_tail || speaker_io_active || now_us() < tone_until_us ||
@@ -1255,7 +1249,7 @@ redwood_sound_call_mode_on(bool on)
 		call_tail = call_head;
 		call_primed = false;
 		call_underruns = call_overruns = call_periods = 0;
-		OSMemoryBarrier();
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
 		call_mode = true;
 		SAY("call mode ON: periods of 10 ms, at most %u at the DSP (was %u x 20 ms; the 20 ms ones drain first)%s\n",
 		    CALL_QUEUED, PERIODS, feeder_runs ? "" : " -- NO STREAM RUNS (sound < 2): the call ring is not played");
@@ -1281,7 +1275,7 @@ redwood_sound_call_put(const int16_t *stereo, uint32_t frames)
 		call_ring[2 * ((head + i) % CALL_RING_FRAMES)] = stereo[2 * i];
 		call_ring[2 * ((head + i) % CALL_RING_FRAMES) + 1] = stereo[2 * i + 1];
 	}
-	OSMemoryBarrier();
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	call_head = head + taken;
 	if (taken < frames) {
 		call_overruns++;
@@ -1505,7 +1499,7 @@ take_down(void)
 	for (unsigned ms = 0; ms < 2000 && (feeder_runs || watcher_runs); ms++) {
 		sleep_ms(1);
 	}
-	lck_mtx_lock(&sound_lock);
+	nami_kpi_mtx_lock(sound_lock);
 	if (running && !taken_down) {
 		taken_down = true;
 		if (amps_on) {
@@ -1522,7 +1516,7 @@ take_down(void)
 		path_up = false;
 		SAY("everything of the speakers' path is stopped and put back\n");
 	}
-	lck_mtx_unlock(&sound_lock);
+	nami_kpi_mtx_unlock(sound_lock);
 }
 
 static void
@@ -1538,7 +1532,7 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 	bool ok = false;
 	thread_t feeder;
 
-	lck_mtx_lock(&sound_lock);
+	nami_kpi_mtx_lock(sound_lock);
 	if (!snd_ensure_cfg()) {
 		goto out;
 	}
@@ -1590,7 +1584,7 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 			SAY("no amplifier: the tone goes into the DSP unheard\n");
 		}
 	}
-	lck_mtx_unlock(&sound_lock);
+	nami_kpi_mtx_unlock(sound_lock);
 	SAY("PATH UP: RX port %#x, COPP %u, ASM session 1 running; poke `a tone MS` plays the test tone\n",
 	    snd_acfg.rx.port_id, copp);
 	if (level >= 3) {
@@ -1616,7 +1610,7 @@ sound_thread(__unused void *parameter, __unused wait_result_t result)
 	SAY("sound=%u: LEVEL DONE (the path stays up feeding silence)\n", level);
 	thread_terminate(current_thread());
 out:
-	lck_mtx_unlock(&sound_lock);
+	nami_kpi_mtx_unlock(sound_lock);
 	take_down();
 	SAY("sound=%u: %s\n", level, ok ? "LEVEL DONE" : "STOPPED SHORT");
 	thread_terminate(current_thread());
@@ -1704,15 +1698,15 @@ redwood_sound_voice(uint32_t amps, uint32_t level_below)
 		    amps_on ? "on" : amps_held_off ? "held off (poke a off)" : amps_given_up ? "GIVEN UP" : "off");
 		return amps != 0 && port_on;
 	}
-	lck_mtx_lock(&sound_lock);
+	nami_kpi_mtx_lock(sound_lock);
 	if (amps != 0 && !port_on && !voice_own_port) {
 		if (running && !taken_down) {
 			SAY("voice: sound=%u's path is being set up or is not up: the port is not taken over\n", level);
-			lck_mtx_unlock(&sound_lock);
+			nami_kpi_mtx_unlock(sound_lock);
 			return false;
 		}
 		if (!snd_ensure_cfg()) {
-			lck_mtx_unlock(&sound_lock);
+			nami_kpi_mtx_unlock(sound_lock);
 			return false;
 		}
 		SAY("voice: no speaker path running (sound=%u): the call brings up port %#x itself\n",
@@ -1729,7 +1723,7 @@ redwood_sound_voice(uint32_t amps, uint32_t level_below)
 			devote(LPASS_HW_DCODEC_BLOCK);
 			devote(LPASS_HW_MACRO_BLOCK);
 			voice_own_port = false;
-			lck_mtx_unlock(&sound_lock);
+			nami_kpi_mtx_unlock(sound_lock);
 			return false;
 		}
 	}
@@ -1765,7 +1759,7 @@ redwood_sound_voice(uint32_t amps, uint32_t level_below)
 	voice_applied = amps;
 	voice_below_applied = level_below;
 	up = amps != 0 && port_on;
-	lck_mtx_unlock(&sound_lock);
+	nami_kpi_mtx_unlock(sound_lock);
 	return up;
 }
 
@@ -1928,8 +1922,6 @@ sysctl_sweet_snd_gain SYSCTL_HANDLER_ARGS
 	}
 	return err;
 }
-SYSCTL_PROC(_nami_audio, OID_AUTO, snd_gain, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_snd_gain, "I",
-    "Speaker guard pre-gain in 1/8 dB (0..96)");
 
 static int
 sysctl_sweet_snd_hpf SYSCTL_HANDLER_ARGS
@@ -1945,8 +1937,6 @@ sysctl_sweet_snd_hpf SYSCTL_HANDLER_ARGS
 	}
 	return err;
 }
-SYSCTL_PROC(_nami_audio, OID_AUTO, snd_hpf, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_snd_hpf, "I",
-    "Speaker guard 200 Hz high-pass filter (0=off, 1=on)");
 
 static int
 sysctl_sweet_snd_below SYSCTL_HANDLER_ARGS
@@ -1968,8 +1958,7 @@ sysctl_sweet_snd_below SYSCTL_HANDLER_ARGS
 	}
 	return err;
 }
-SYSCTL_PROC(_nami_audio, OID_AUTO, snd_below, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_snd_below, "I",
-    "CS35L41 digital volume in 1/8 dB under Android level (0..816; floor 48 in bypass, 0 with Halo DSP)");
+
 static int
 sysctl_sweet_snd_guard SYSCTL_HANDLER_ARGS
 {
@@ -1983,8 +1972,6 @@ sysctl_sweet_snd_guard SYSCTL_HANDLER_ARGS
 	}
 	return err;
 }
-SYSCTL_PROC(_nami_audio, OID_AUTO, snd_guard, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_snd_guard, "I",
-    "Software speaker guard (1=on, 0=bypass when CS35L41 Halo DSP is active)");
 
 static int
 sysctl_sweet_snd_frames SYSCTL_HANDLER_ARGS
@@ -2004,8 +1991,6 @@ sysctl_sweet_snd_frames SYSCTL_HANDLER_ARGS
 	}
 	return err;
 }
-SYSCTL_PROC(_nami_audio, OID_AUTO, snd_frames, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_snd_frames, "I",
-    "SYS-08: ADSP speaker period size in 48 kHz frames (240/256/480/512/960, default 256)");
 
 static int
 sysctl_sweet_snd_periods SYSCTL_HANDLER_ARGS
@@ -2026,8 +2011,6 @@ sysctl_sweet_snd_periods SYSCTL_HANDLER_ARGS
 	}
 	return err;
 }
-SYSCTL_PROC(_nami_audio, OID_AUTO, snd_periods, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_snd_periods, "I",
-    "SYS-08: ADSP speaker in-flight periods (2..8, default 3)");
 
 static int
 sysctl_sweet_snd_fade_ms SYSCTL_HANDLER_ARGS
@@ -2045,8 +2028,6 @@ sysctl_sweet_snd_fade_ms SYSCTL_HANDLER_ARGS
 	}
 	return err;
 }
-SYSCTL_PROC(_nami_audio, OID_AUTO, snd_fade_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_snd_fade_ms, "I",
-    "SYS-08: CS35L41 SW fade-in step delay in ms (0..20, 0 = HW soft-ramp)");
 
 static int
 sysctl_sweet_snd_quiet_ms SYSCTL_HANDLER_ARGS
@@ -2065,8 +2046,6 @@ sysctl_sweet_snd_quiet_ms SYSCTL_HANDLER_ARGS
 	}
 	return err;
 }
-SYSCTL_PROC(_nami_audio, OID_AUTO, snd_quiet_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_snd_quiet_ms, "I",
-    "SYS-08: silence hold before powering CS35L41 amps off in ms (500..30000, default 5000)");
 
 #include "nami_audio.h"
 #include "nami_startup.h"
@@ -2081,6 +2060,28 @@ sweet_sound_poke_a(const char *s, const char *end)
 static void
 sweet_sound_register_hooks(void)
 {
+	if (sound_lock == NULL) {
+		sound_lock = nami_kpi_mtx_alloc("sweet-sound");
+	}
+	if (space_lock == NULL) {
+		space_lock = nami_kpi_mtx_alloc("sweet-sound-space");
+	}
+	(void)nami_kpi_sysctl_add_proc("audio", "snd_gain", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_sweet_snd_gain,
+	    "Speaker guard pre-gain in 1/8 dB (0..96)");
+	(void)nami_kpi_sysctl_add_proc("audio", "snd_hpf", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_sweet_snd_hpf,
+	    "Speaker guard 200 Hz high-pass filter (0=off, 1=on)");
+	(void)nami_kpi_sysctl_add_proc("audio", "snd_below", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_sweet_snd_below,
+	    "CS35L41 digital volume in 1/8 dB under Android level (0..816; floor 48 in bypass, 0 with Halo DSP)");
+	(void)nami_kpi_sysctl_add_proc("audio", "snd_guard", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_sweet_snd_guard,
+	    "Software speaker guard (1=on, 0=bypass when CS35L41 Halo DSP is active)");
+	(void)nami_kpi_sysctl_add_proc("audio", "snd_frames", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_sweet_snd_frames,
+	    "SYS-08: ADSP speaker period size in 48 kHz frames (240/256/480/512/960, default 256)");
+	(void)nami_kpi_sysctl_add_proc("audio", "snd_periods", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_sweet_snd_periods,
+	    "SYS-08: ADSP speaker in-flight periods (2..8, default 3)");
+	(void)nami_kpi_sysctl_add_proc("audio", "snd_fade_ms", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_sweet_snd_fade_ms,
+	    "SYS-08: CS35L41 SW fade-in step delay in ms (0..20, 0 = HW soft-ramp)");
+	(void)nami_kpi_sysctl_add_proc("audio", "snd_quiet_ms", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_sweet_snd_quiet_ms,
+	    "SYS-08: silence hold before powering CS35L41 amps off in ms (500..30000, default 5000)");
 	nami_audio_register_speaker_io(redwood_sound_speaker_io);
 #if CONFIG_NAMI_BRINGUP_DEBUG
 	nami_poke_register_op('a', false, sweet_sound_poke_a);

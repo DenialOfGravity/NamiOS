@@ -39,14 +39,10 @@
 #include <sys/errno.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
-#include "nami_sysctl.h"
-#include <kern/locks.h>
-#include <kern/kalloc.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
-#include <os/atomic_private.h>
 #include <mach/mach_types.h>
 #include "nami_qcom_ipc.h"
 #include "nami_blkdev.h"
@@ -83,8 +79,7 @@ static const char *const pname[] = { "modem", "adsp" };
 static int sweet_mdm_crash;
 static int sweet_ssr_notify;
 
-static LCK_GRP_DECLARE(ssr_grp, "sweet-ssr");
-static LCK_MTX_DECLARE(ssr_lock, &ssr_grp);     /* the receive queue and the thread's start; never held across sbb_/redwood_ */
+static nami_kpi_mtx_t ssr_lock;     /* the receive queue and the thread's start; never held across sbb_/redwood_ */
 
 /* ---- packets to our ports (queued by the links' threads, handled here) ---- */
 
@@ -100,7 +95,7 @@ static uint32_t rx_dropped;
 
 static thread_t ssr_thread_ref;
 
-static const struct sweet_ssr_adsp_ops *_Atomic ssr_adsp_ops;   /* SYS-62: the audio DSP's link, if its driver is there */
+static const struct sweet_ssr_adsp_ops *ssr_adsp_ops;   /* SYS-62: the audio DSP's link, if its driver is there */
 
 int
 sweet_ssr_register_adsp_ops(const struct sweet_ssr_adsp_ops *ops)
@@ -109,21 +104,21 @@ sweet_ssr_register_adsp_ops(const struct sweet_ssr_adsp_ops *ops)
 	if (ops == NULL) {
 		return EINVAL;
 	}
-	os_atomic_store(&ssr_adsp_ops, ops, release);
+	__atomic_store_n(&ssr_adsp_ops, ops, __ATOMIC_RELEASE);
 	return 0;
 }
 
 static int
 ssr_adsp_send(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port, const void *data, uint32_t length)
 {
-	const struct sweet_ssr_adsp_ops *ops = os_atomic_load(&ssr_adsp_ops, acquire);
+	const struct sweet_ssr_adsp_ops *ops = __atomic_load_n(&ssr_adsp_ops, __ATOMIC_ACQUIRE);
 	return (ops != NULL && ops->qrtr_send != NULL) ? ops->qrtr_send(type, from_port, to_node, to_port, data, length) : ENODEV;
 }
 
 static bool
 ssr_adsp_server(uint32_t service, uint32_t instance, uint32_t *node, uint32_t *port, uint32_t *version)
 {
-	const struct sweet_ssr_adsp_ops *ops = os_atomic_load(&ssr_adsp_ops, acquire);
+	const struct sweet_ssr_adsp_ops *ops = __atomic_load_n(&ssr_adsp_ops, __ATOMIC_ACQUIRE);
 	return ops != NULL && ops->qrtr_server != NULL && ops->qrtr_server(service, instance, node, port, version);
 }
 static bool ssr_started;
@@ -147,7 +142,7 @@ static struct {
 void
 sweet_ssr_qrtr_in(unsigned from, uint32_t type, uint32_t node, uint32_t port, uint32_t confirm, const uint8_t *d, uint32_t n)
 {
-	lck_mtx_lock(&ssr_lock);
+	nami_kpi_mtx_lock(ssr_lock);
 	if (rx_count < RXQ) {
 		struct rxp *p = &rxq[(rx_head + rx_count) % RXQ];
 		p->from = from;
@@ -162,21 +157,21 @@ sweet_ssr_qrtr_in(unsigned from, uint32_t type, uint32_t node, uint32_t port, ui
 	} else {
 		rx_dropped++;
 	}
-	lck_mtx_unlock(&ssr_lock);
+	nami_kpi_mtx_unlock(ssr_lock);
 }
 
 static bool
 rx_pop(struct rxp *out)
 {
 	bool got = false;
-	lck_mtx_lock(&ssr_lock);
+	nami_kpi_mtx_lock(ssr_lock);
 	if (rx_count) {
 		*out = rxq[rx_head];
 		rx_head = (rx_head + 1) % RXQ;
 		rx_count--;
 		got = true;
 	}
-	lck_mtx_unlock(&ssr_lock);
+	nami_kpi_mtx_unlock(ssr_lock);
 	return got;
 }
 
@@ -191,12 +186,13 @@ now_ms(void)
 static void
 nap_ms(uint32_t ms)
 {
-	struct timespec ts = { .tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000 };
-	lck_mtx_lock(&ssr_lock);
+	uint64_t dl = 0;
+	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &dl);
+	nami_kpi_mtx_lock(ssr_lock);
 	if (rx_count == 0) {
-		(void)msleep(&rx_count, &ssr_lock, PZERO, "sweetssr", &ts);
+		(void)nami_kpi_mtx_sleep_deadline(ssr_lock, &rx_count, THREAD_UNINT, dl);
 	}
-	lck_mtx_unlock(&ssr_lock);
+	nami_kpi_mtx_unlock(ssr_lock);
 }
 
 /* ---- crash reader ---- */
@@ -254,9 +250,9 @@ crash_read(const char *why, bool only_if_changed)
 	for (int i = 0; i < len; i++) {
 		sum = sum * 33 + (uint8_t)text[i];
 	}
-	lck_mtx_lock(&ssr_lock);
+	nami_kpi_mtx_lock(ssr_lock);
 	if (only_if_changed && (len <= 0 || sum == st.reason_sum)) {
-		lck_mtx_unlock(&ssr_lock);
+		nami_kpi_mtx_unlock(ssr_lock);
 		return;
 	}
 	st.crash_reads++;
@@ -264,7 +260,7 @@ crash_read(const char *why, bool only_if_changed)
 		st.reason_sum = sum;
 		strlcpy(st.reason, text, sizeof(st.reason));
 	}
-	lck_mtx_unlock(&ssr_lock);
+	nami_kpi_mtx_unlock(ssr_lock);
 	if (len < 0) {
 		MDM("crash reason (%s): SMEM item %u not there\n", why, ITEM_MDM_CRASH_REASON);
 		return;
@@ -594,12 +590,12 @@ ssr_thread(__unused void *param, __unused wait_result_t wr)
 		if (sweet_ssr_notify) {
 			track(t);
 			bool do_now = false;
-			lck_mtx_lock(&ssr_lock);
+			nami_kpi_mtx_lock(ssr_lock);
 			if (st.now_pending) {
 				st.now_pending = false;
 				do_now = true;
 			}
-			lck_mtx_unlock(&ssr_lock);
+			nami_kpi_mtx_unlock(ssr_lock);
 			if (do_now) {
 				if (sweet_ssr_notify & 1) {
 					ssctl_event(SWEET_SSR_ADSP, SWEET_SSR_MODEM, EV_AFTER_POWERUP);
@@ -617,18 +613,18 @@ static void
 ssr_start(void)
 {
 	bool go = false;
-	lck_mtx_lock(&ssr_lock);
+	nami_kpi_mtx_lock(ssr_lock);
 	if (!ssr_started) {
 		ssr_started = go = true;
 	}
-	lck_mtx_unlock(&ssr_lock);
+	nami_kpi_mtx_unlock(ssr_lock);
 	if (go) {
 		if (kernel_thread_start(ssr_thread, NULL, &ssr_thread_ref) == KERN_SUCCESS) {
 			thread_deallocate(ssr_thread_ref);
 		} else {
-			lck_mtx_lock(&ssr_lock);
+			nami_kpi_mtx_lock(ssr_lock);
 			ssr_started = false;
-			lck_mtx_unlock(&ssr_lock);
+			nami_kpi_mtx_unlock(ssr_lock);
 			SSR("no thread\n");
 		}
 	}
@@ -662,8 +658,6 @@ sysctl_mdm_crash SYSCTL_HANDLER_ARGS
 	}
 	return 0;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, mdm_crash, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_mdm_crash, "I",
-    "redfin 1070: modem crash reason (SMEM 421), read-only: 1 watch SMP2P err-fatal/ready + item 421; write 2 (|1) = read now");
 
 static int
 sysctl_ssr_notify SYSCTL_HANDLER_ARGS
@@ -689,23 +683,20 @@ sysctl_ssr_notify SYSCTL_HANDLER_ARGS
 	SSR("notify %#x: tell adsp %s, tell modem %s, %s%s\n", v, (v & 1) ? "on" : "off", (v & 2) ? "on" : "off",
 	    (v & 4) ? "when both are up (Linux order, again after restarts)" : "once now", (v & 8) ? ", answer requests" : "");
 	if (v & 3) {
-		lck_mtx_lock(&ssr_lock);
+		nami_kpi_mtx_lock(ssr_lock);
 		if (!(v & 4)) {
 			st.now_pending = true;
 		} else {
 			st.sent_up[0] = st.sent_up[1] = false;
 		}
-		lck_mtx_unlock(&ssr_lock);
+		nami_kpi_mtx_unlock(ssr_lock);
 		ssr_start();
-		lck_mtx_lock(&ssr_lock);
+		nami_kpi_mtx_lock(ssr_lock);
 		wakeup(&rx_count);
-		lck_mtx_unlock(&ssr_lock);
+		nami_kpi_mtx_unlock(ssr_lock);
 	}
 	return 0;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, ssr_notify, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_ssr_notify, "I",
-    "redfin 1070: SSCTL notices: 1 tell adsp 'modem up/down', 2 tell modem 'adsp up/down', 4 when both up (Linux order), "
-    "8 answer requests; needs sweet_ufs_recover=3 and sweet_mdm_crash&1");
 
 static int
 sysctl_ssr_state SYSCTL_HANDLER_ARGS
@@ -714,11 +705,11 @@ sysctl_ssr_state SYSCTL_HANDLER_ARGS
 	char s[640];
 	char reason_copy[sizeof(st.reason)];
 	uint32_t crash_reads_snap, dropped_snap;
-	lck_mtx_lock(&ssr_lock);
+	nami_kpi_mtx_lock(ssr_lock);
 	strlcpy(reason_copy, st.reason, sizeof(reason_copy));
 	crash_reads_snap = st.crash_reads;
 	dropped_snap = rx_dropped;
-	lck_mtx_unlock(&ssr_lock);
+	nami_kpi_mtx_unlock(ssr_lock);
 	int n = snprintf(s, sizeof(s), "mdm_crash %d notify %#x ufs_recover %d | modem up %d (ups %u downs %u) mk 0x%x (seen %d, "
 	    "changes %u) ssctl srv %d | adsp up %d (ups %u downs %u) | sent %u ok %u failed %u no answer %u refused %u | in: inds %u "
 	    "reqs %u other %u dropped %u | crash reads %u, last: %s", sweet_mdm_crash, sweet_ssr_notify,
@@ -728,8 +719,22 @@ sysctl_ssr_state SYSCTL_HANDLER_ARGS
 	    reason_copy[0] ? reason_copy : "-");
 	return SYSCTL_OUT(req, s, (size_t)MIN(n, (int)sizeof(s) - 1) + 1);
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, ssr_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_ssr_state, "A",
-    "redfin 1070: modem/adsp up state, SSCTL notice counters, last modem crash reason");
+
+void sweet_ssr_early_init(void);
+void
+sweet_ssr_early_init(void)
+{
+	if (ssr_lock == NULL) {
+		ssr_lock = nami_kpi_mtx_alloc("sweet-ssr");
+	}
+	(void)nami_kpi_sysctl_add_proc("net", "mdm_crash", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_mdm_crash,
+	    "redfin 1070: modem crash reason (SMEM 421), read-only: 1 watch SMP2P err-fatal/ready + item 421; write 2 (|1) = read now");
+	(void)nami_kpi_sysctl_add_proc("net", "ssr_notify", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_ssr_notify,
+	    "redfin 1070: SSCTL notices: 1 tell adsp 'modem up/down', 2 tell modem 'adsp up/down', 4 when both up (Linux order), "
+	    "8 answer requests; needs sweet_ufs_recover=3 and sweet_mdm_crash&1");
+	(void)nami_kpi_sysctl_add_proc("net", "ssr_state", NAMI_SYSCTL_RD, "A", NULL, 0, sysctl_ssr_state,
+	    "redfin 1070: modem/adsp up state, SSCTL notice counters, last modem crash reason");
+}
 
 void
 sweet_ssr_init(void)

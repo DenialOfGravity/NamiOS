@@ -14,42 +14,31 @@
  */
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <sys/param.h>
-#include <sys/redwood_net.h>
+#include "nami_redwood_net.h"
 #include <sys/systm.h>
 #include <sys/errno.h>
 #include <sys/fcntl.h>
 #include <sys/proc.h>
 #include <sys/random.h>
 #include <sys/sysctl.h>
-#include "nami_sysctl.h"
 #include <sys/uio.h>
 #include <sys/vnode.h>
-#include <sys/vnode_internal.h>
-#include <sys/flame_wlan.h>
+#include "nami_flame_wlan.h"
 #include <kern/clock.h>
-#include <kern/kalloc.h>
-#include <kern/locks.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
-#include <os/atomic_private.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
-#include <vm/pmap.h>
-#include <vm/vm_kern.h>
-#include <vm/vm_kern_xnu.h>
 #include "nami_qcom_soc.h"
 #include "nami_qcom_ipc.h"
 #include "nami_stall.h"    /* 1311 */
 #include "nami_wlan.h"
-#include <libkern/crypto/aes.h>
 #include <libkern/crypto/sha1.h>
 #include "nami_kpi.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
-extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
-extern void flush_dcache64(addr64_t addr, unsigned count, int phys);
 #include "nami_runtime.h"
 /* Uses nami_kpi_irq_* from core/nami_kpi.h (SYS-43). */
 
@@ -92,10 +81,11 @@ now_ms(void)
 static void
 sleep_us(uint32_t us)
 {
-	if (us == 0) {
-		return;
+	if (us >= 1000u) {
+		nami_kpi_sleep_ms(us / 1000u);
+	} else if (us > 0u) {
+		nami_kpi_delay_us(us);
 	}
-	delay_for_interval(us, NSEC_PER_USEC);
 }
 
 static uint32_t
@@ -299,10 +289,10 @@ static uint8_t *
 sw_vfs_read(const char *path, size_t *out_len, size_t max_len)
 {
 	*out_len = 0;
-	if (rootvnode == NULLVP) {
+	if (!nami_kpi_rootfs_ready()) {
 		return NULL;
 	}
-	vfs_context_t ctx = vfs_context_kernel();
+	vfs_context_t ctx = nami_kpi_vfs_context_kernel();
 	vnode_t vp = NULLVP;
 	if (vnode_lookup(path, 0, &vp, ctx) != 0) {
 		return NULL;
@@ -315,7 +305,7 @@ sw_vfs_read(const char *path, size_t *out_len, size_t max_len)
 		return NULL;
 	}
 	size_t sz = (size_t)va.va_data_size;
-	uint8_t *buf = kalloc_data(sz + 1, Z_WAITOK);
+	uint8_t *buf = nami_kpi_alloc(sz + 1);
 	if (!buf) {
 		vnode_put(vp);
 		return NULL;
@@ -325,7 +315,7 @@ sw_vfs_read(const char *path, size_t *out_len, size_t max_len)
 	    vfs_context_ucred(ctx), &left, current_proc());
 	vnode_put(vp);
 	if (e != 0 || left == (int)sz) {
-		kfree_data(buf, sz + 1);
+		nami_kpi_free(buf, sz + 1);
 		return NULL;
 	}
 	sz -= (size_t)left;
@@ -338,7 +328,7 @@ static void
 sw_vfs_free(uint8_t *buf, size_t len)
 {
 	if (buf) {
-		kfree_data(buf, len + 1);
+		nami_kpi_free(buf, len + 1);
 	}
 }
 
@@ -379,7 +369,7 @@ str_case_prefix(const char *s, const char *p)
 static void
 sw_read_configs(void)
 {
-	if (sw_cfg_read || rootvnode == NULLVP) {
+	if (sw_cfg_read || !nami_kpi_rootfs_ready()) {
 		return;
 	}
 	sw_cfg_read = true;
@@ -814,11 +804,6 @@ aes_unwrap(const uint8_t kek[16], const uint8_t *in, size_t len, uint8_t *out)
 	if (n > 64) {
 		return 0;
 	}
-	aes_decrypt_ctx dk[1];
-	if (aes_decrypt_key128(kek, dk) != 0) {
-		return 0;
-	}
-
 	uint8_t a[8];
 	memcpy(a, in, 8);
 	memcpy(out, in + 8, n * 8);
@@ -833,7 +818,7 @@ aes_unwrap(const uint8_t kek[16], const uint8_t *in, size_t len, uint8_t *out)
 				t >>= 8;
 			}
 			memcpy(blk + 8, out + (size_t)(i - 1) * 8, 8);
-			if (aes_decrypt_cbc(blk, NULL, 1, blk, dk) != 0) {
+			if (nami_kpi_aes128_cbc_decrypt(kek, NULL, blk, blk, 1) != 0) {
 				return 0;
 			}
 			memcpy(a, blk, 8);
@@ -880,16 +865,15 @@ wlan_hyp_assign(uint64_t pa, uint64_t size, const uint32_t *src, uint32_t nsrc, 
 		return -1;
 	}
 	vm_offset_t scratch_va = 0;
-	if (nami_kpi_kmem_alloc_contig(kernel_map, &scratch_va, PAGE_SIZE, PAGE_MASK, 0, 0, KMA_DATA | KMA_ZERO,
-	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+	if (nami_kpi_alloc_contig(&scratch_va, PAGE_SIZE, PAGE_MASK, 0,
+	    NAMI_CONTIG_DATA | NAMI_CONTIG_ZERO) != KERN_SUCCESS) {
 		return -1;
 	}
-	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)scratch_va);
-	if (pn == 0) {
-		kmem_free_external(kernel_map, scratch_va, PAGE_SIZE);
+	uint64_t t = nami_kpi_kvtophys(scratch_va);
+	if (t == 0) {
+		nami_kpi_kmem_free(scratch_va, PAGE_SIZE);
 		return -1;
 	}
-	uint64_t t = ptoa_64(pn);
 	uint8_t *vp = (uint8_t *)scratch_va;
 	bzero(vp, PAGE_SIZE);
 
@@ -911,7 +895,7 @@ wlan_hyp_assign(uint64_t pa, uint64_t size, const uint32_t *src, uint32_t nsrc, 
 	memcpy(vp + 64, src, nsrc * sizeof(uint32_t));
 	memcpy(vp + 128, dst_arr, dst_sz);
 	memcpy(vp + 512, ext, sizeof(ext));
-	flush_dcache64((addr64_t)t, PAGE_SIZE, TRUE);
+	nami_kpi_dcache_op(t, PAGE_SIZE, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
 
 	uint64_t x[8] = {
 		0x42000000ULL | (0xcU << 8) | 0x16ULL,
@@ -919,7 +903,7 @@ wlan_hyp_assign(uint64_t pa, uint64_t size, const uint32_t *src, uint32_t nsrc, 
 		t, sizeof(mem), t + 64, t + 512, 0, 0,
 	};
 	nami_qcom_scm_call(x);
-	kmem_free_external(kernel_map, scratch_va, PAGE_SIZE);
+	nami_kpi_kmem_free(scratch_va, PAGE_SIZE);
 	return x[0] == 0 ? 0 : -1;
 }
 
@@ -947,9 +931,8 @@ wlan_hyp_assign(uint64_t pa, uint64_t size, const uint32_t *src, uint32_t nsrc, 
 #define BDF_DIR             "/private/var/local/fw/modem"
 #define BDF_DEFAULT_NAME    "bdwlan.bin"
 
-static LCK_GRP_DECLARE(sw_grp, "sweet_wlan");
-static LCK_MTX_DECLARE(sw_q_lock, &sw_grp);
-static LCK_MTX_DECLARE(sw_lock, &sw_grp);
+static nami_kpi_mtx_t sw_q_lock;
+static nami_kpi_mtx_t sw_lock;
 
 static int sw_wake_tok;
 static volatile uint32_t sw_woken;
@@ -957,24 +940,24 @@ static volatile uint32_t sw_woken;
 static void
 sw_kick(void)
 {
-	os_atomic_store(&sw_woken, 1u, release);
+	__atomic_store_n(&sw_woken, 1u, __ATOMIC_RELEASE);
 	thread_wakeup(&sw_wake_tok);
 }
 
 static bool
 sw_wait_ms(uint32_t sl_ms)
 {
-	bool kicked = (os_atomic_xchg(&sw_woken, 0u, acq_rel) != 0);
+	bool kicked = (__atomic_exchange_n(&sw_woken, 0u, __ATOMIC_ACQ_REL) != 0);
 	if (!kicked) {
 		uint64_t dl;
 		clock_interval_to_deadline(sl_ms, NSEC_PER_MSEC, &dl);
 		if (assert_wait_deadline(&sw_wake_tok, THREAD_UNINT, dl) == THREAD_WAITING) {
-			if (os_atomic_xchg(&sw_woken, 0u, acq_rel) != 0) {
+			if (__atomic_exchange_n(&sw_woken, 0u, __ATOMIC_ACQ_REL) != 0) {
 				nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 				kicked = true;
 			} else {
 				thread_block(THREAD_CONTINUE_NULL);
-				kicked = (os_atomic_xchg(&sw_woken, 0u, acq_rel) != 0);
+				kicked = (__atomic_exchange_n(&sw_woken, 0u, __ATOMIC_ACQ_REL) != 0);
 			}
 		}
 	}
@@ -1001,15 +984,15 @@ sweet_wlan_qrtr_enqueue(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t
 		return;
 	}
 	if (n > SW_Q_MAX) {
-		lck_mtx_lock(&sw_q_lock);
+		nami_kpi_mtx_lock(sw_q_lock);
 		sw_q_drop++;
-		lck_mtx_unlock(&sw_q_lock);
+		nami_kpi_mtx_unlock(sw_q_lock);
 		return;
 	}
-	lck_mtx_lock(&sw_q_lock);
+	nami_kpi_mtx_lock(sw_q_lock);
 	if (sw_q_count >= SW_Q_CAP) {
 		sw_q_drop++;
-		lck_mtx_unlock(&sw_q_lock);
+		nami_kpi_mtx_unlock(sw_q_lock);
 		return;
 	}
 	struct sw_qslot *s = &sw_q[sw_q_tail];
@@ -1020,7 +1003,7 @@ sweet_wlan_qrtr_enqueue(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t
 	}
 	sw_q_tail = (sw_q_tail + 1) % SW_Q_CAP;
 	sw_q_count++;
-	lck_mtx_unlock(&sw_q_lock);
+	nami_kpi_mtx_unlock(sw_q_lock);
 	sw_kick();
 }
 
@@ -1200,15 +1183,15 @@ sw_qrtr_drain(void)
 {
 	struct sw_qslot slot;
 	for (;;) {
-		lck_mtx_lock(&sw_q_lock);
+		nami_kpi_mtx_lock(sw_q_lock);
 		if (sw_q_count == 0) {
-			lck_mtx_unlock(&sw_q_lock);
+			nami_kpi_mtx_unlock(sw_q_lock);
 			break;
 		}
 		slot = sw_q[sw_q_head];
 		sw_q_head = (sw_q_head + 1) % SW_Q_CAP;
 		sw_q_count--;
-		lck_mtx_unlock(&sw_q_lock);
+		nami_kpi_mtx_unlock(sw_q_lock);
 		sw_qrtr_process_one(&slot);
 	}
 }
@@ -1320,11 +1303,11 @@ wlfw_bdf_download(void)
 	WLOG("wlfw: loading BDF %s (%zu bytes)", bdf_path, len);
 	uint32_t seg = 0;
 	int rc = 0;
-	struct qmi_buf *q = kalloc_data(sizeof(*q), Z_WAITOK);
-	uint8_t *data = kalloc_data(2 + 6144, Z_WAITOK);
+	struct qmi_buf *q = nami_kpi_alloc(sizeof(*q));
+	uint8_t *data = nami_kpi_alloc(2 + 6144);
 	if (!q || !data) {
-		if (q) kfree_data(q, sizeof(*q));
-		if (data) kfree_data(data, 2 + 6144);
+		if (q) nami_kpi_free(q, sizeof(*q));
+		if (data) nami_kpi_free(data, 2 + 6144);
 		sw_vfs_free(bdf, len);
 		return -1;
 	}
@@ -1348,8 +1331,8 @@ wlfw_bdf_download(void)
 		}
 		off += chunk;
 	}
-	kfree_data(q, sizeof(*q));
-	kfree_data(data, 2 + 6144);
+	nami_kpi_free(q, sizeof(*q));
+	nami_kpi_free(data, 2 + 6144);
 	sw_vfs_free(bdf, len);
 	if (rc == 0) {
 		WLOG("wlfw: board data sent (%zu bytes, %u segs)", len, seg);
@@ -1363,11 +1346,11 @@ static int
 wlfw_start(void)
 {
 	wlfw_started = true;
-	struct qmi_buf *q = kalloc_data(sizeof(*q), Z_WAITOK);
-	uint8_t *rbuf = kalloc_data(SW_Q_MAX, Z_WAITOK);
+	struct qmi_buf *q = nami_kpi_alloc(sizeof(*q));
+	uint8_t *rbuf = nami_kpi_alloc(SW_Q_MAX);
 	if (!q || !rbuf) {
-		if (q) kfree_data(q, sizeof(*q));
-		if (rbuf) kfree_data(rbuf, SW_Q_MAX);
+		if (q) nami_kpi_free(q, sizeof(*q));
+		if (rbuf) nami_kpi_free(rbuf, SW_Q_MAX);
 		return -1;
 	}
 	uint32_t rlen = 0;
@@ -1506,8 +1489,8 @@ wlfw_start(void)
 		rc = 0;
 	}
 out:
-	kfree_data(q, sizeof(*q));
-	kfree_data(rbuf, SW_Q_MAX);
+	nami_kpi_free(q, sizeof(*q));
+	nami_kpi_free(rbuf, SW_Q_MAX);
 	return rc;
 }
 
@@ -1517,11 +1500,11 @@ wlfw_mode_off(void)
 	if (!wlfw_up) {
 		return -1;
 	}
-	struct qmi_buf *q = kalloc_data(sizeof(*q), Z_WAITOK);
-	uint8_t *rbuf = kalloc_data(SW_Q_MAX, Z_WAITOK);
+	struct qmi_buf *q = nami_kpi_alloc(sizeof(*q));
+	uint8_t *rbuf = nami_kpi_alloc(SW_Q_MAX);
 	if (!q || !rbuf) {
-		if (q) kfree_data(q, sizeof(*q));
-		if (rbuf) kfree_data(rbuf, SW_Q_MAX);
+		if (q) nami_kpi_free(q, sizeof(*q));
+		if (rbuf) nami_kpi_free(rbuf, SW_Q_MAX);
 		return -1;
 	}
 	uint32_t rlen = 0;
@@ -1530,8 +1513,8 @@ wlfw_mode_off(void)
 	qmi_tlv_u8(q, 0x10, 0);
 	int rc = wlfw_request(q, rbuf, &rlen, 5000);
 	WLOG("wlfw: mode OFF -> rc %d", rc);
-	kfree_data(q, sizeof(*q));
-	kfree_data(rbuf, SW_Q_MAX);
+	nami_kpi_free(q, sizeof(*q));
+	nami_kpi_free(rbuf, SW_Q_MAX);
 	return rc;
 }
 
@@ -1613,9 +1596,9 @@ sw_ce_irq(void *arg)
 	uint32_t c = (uint32_t)(uintptr_t)arg;
 	if (c < CE_COUNT) {
 		nami_kpi_irq_set_mask(ce_intid[c], true);
-		os_atomic_or(&sw_irq_pending_mask, 1u << c, release);
+		__atomic_fetch_or(&sw_irq_pending_mask, 1u << c, __ATOMIC_RELEASE);
 	}
-	os_atomic_inc(&sw_irq_count, relaxed);
+	__atomic_add_fetch(&sw_irq_count, 1ULL, __ATOMIC_RELAXED);
 	sw_kick();
 }
 
@@ -1691,7 +1674,7 @@ sw_ce_irq_arm(void)
 			return;
 		}
 	}
-	os_atomic_store(&sw_irq_pending_mask, 0u, relaxed);
+	__atomic_store_n(&sw_irq_pending_mask, 0u, __ATOMIC_RELAXED);
 	for (uint32_t c = 0; c < CE_COUNT; c++) {
 		if (sw_irq_attached_mask & (1u << c)) {
 			nami_kpi_irq_set_mask(ce_intid[c], false);
@@ -5121,7 +5104,7 @@ sta_poll(void)
 static void
 wlfw_reset_state(void)
 {
-	lck_mtx_lock(&sw_lock);
+	nami_kpi_mtx_lock(sw_lock);
 	if (s_state == S_UP) {
 		w_queue_link(0);
 	}
@@ -5175,14 +5158,14 @@ wlfw_reset_state(void)
 	rri_pa = 0;
 	bzero(ce, sizeof(ce));
 	pool_next = POOL_PA;
-	lck_mtx_unlock(&sw_lock);
+	nami_kpi_mtx_unlock(sw_lock);
 }
 
 /* Soft reset for Wi-Fi-only recovery: keeps wlfw_up/node/port and en0 hello intact */
 static void
 wlfw_reset_state_soft(void)
 {
-	lck_mtx_lock(&sw_lock);
+	nami_kpi_mtx_lock(sw_lock);
 	wlfw_started = false;
 	wlfw_done = false;
 	wlfw_fw_ready = false;
@@ -5234,7 +5217,7 @@ wlfw_reset_state_soft(void)
 	ap_stop_pend = false;
 	sta_stop_pend = false;
 	bzero(ap_stas, sizeof(ap_stas));
-	lck_mtx_unlock(&sw_lock);
+	nami_kpi_mtx_unlock(sw_lock);
 }
 
 /* ---- Scan / Join / Leave request coordination (replaces bridge.c state machine) ---- */
@@ -5437,7 +5420,7 @@ sw_flush_events_unlocked(void)
 	uint16_t r_rate = 0;
 	uint8_t r_bssid[6];
 
-	lck_mtx_lock(&sw_lock);
+	nami_kpi_mtx_lock(sw_lock);
 	if (sw_hello_pend) {
 		sw_hello_pend = false;
 		sw_hello_sent = true;
@@ -5486,7 +5469,7 @@ sw_flush_events_unlocked(void)
 		r_rate = ev_rssi_rate;
 		memcpy(r_bssid, ev_rssi_bssid, 6);
 	}
-	lck_mtx_unlock(&sw_lock);
+	nami_kpi_mtx_unlock(sw_lock);
 
 	if (do_hello) {
 		flame_wlan_kern_hello(radio_mac);
@@ -5513,42 +5496,42 @@ sw_flush_events_unlocked(void)
 
 	for (;;) {
 		struct sw_ev_frame f;
-		lck_mtx_lock(&sw_lock);
+		nami_kpi_mtx_lock(sw_lock);
 		if (sw_rx_cnt == 0) {
-			lck_mtx_unlock(&sw_lock);
+			nami_kpi_mtx_unlock(sw_lock);
 			break;
 		}
 		f = sw_rxq[sw_rx_head];
 		sw_rx_head = (sw_rx_head + 1) % SW_RX_RING;
 		sw_rx_cnt--;
-		lck_mtx_unlock(&sw_lock);
+		nami_kpi_mtx_unlock(sw_lock);
 		flame_wlan_kern_rx(f.data, f.len);
 	}
 	/* TEL-08: flush SoftAP events & RX Ethernet frames without sw_lock held */
 	for (;;) {
 		struct sw_ap_ev ev;
-		lck_mtx_lock(&sw_lock);
+		nami_kpi_mtx_lock(sw_lock);
 		if (sw_ap_ev_cnt == 0) {
-			lck_mtx_unlock(&sw_lock);
+			nami_kpi_mtx_unlock(sw_lock);
 			break;
 		}
 		ev = sw_ap_evq[sw_ap_ev_head];
 		sw_ap_ev_head = (sw_ap_ev_head + 1) % SW_AP_EV_RING;
 		sw_ap_ev_cnt--;
-		lck_mtx_unlock(&sw_lock);
+		nami_kpi_mtx_unlock(sw_lock);
 		(void)nami_wlan_80211_ctl(NAMI_WLAN_80211_AP_EVENT, (int)ev.code, 0, ev.data, ev.len);
 	}
 	for (;;) {
 		struct sw_ev_frame f;
-		lck_mtx_lock(&sw_lock);
+		nami_kpi_mtx_lock(sw_lock);
 		if (sw_ap_rx_cnt == 0) {
-			lck_mtx_unlock(&sw_lock);
+			nami_kpi_mtx_unlock(sw_lock);
 			break;
 		}
 		f = sw_ap_rxq[sw_ap_rx_head];
 		sw_ap_rx_head = (sw_ap_rx_head + 1) % SW_AP_RX_RING;
 		sw_ap_rx_cnt--;
-		lck_mtx_unlock(&sw_lock);
+		nami_kpi_mtx_unlock(sw_lock);
 		nami_wlan_net_input(true, f.data, f.len);
 	}
 }
@@ -5596,7 +5579,7 @@ sweet_wlan_thread(void *arg __unused, wait_result_t wr __unused)
 {
 	WLOG("thread started");
 
-	while (rootvnode == NULLVP) {
+	while (!nami_kpi_rootfs_ready()) {
 		(void)sw_wait_ms(100);
 	}
 
@@ -5639,7 +5622,7 @@ sweet_wlan_thread(void *arg __unused, wait_result_t wr __unused)
 				sw_recover_cnt++;
 				WLOG("recover #%u: Wi-Fi-only WLFW mode OFF/ON (reason=%s)", sw_recover_cnt, sw_recover_reason);
 				nami_stall_idle(SWEET_STALL_WLAN, "wlan:recover");
-				lck_mtx_lock(&sw_lock);
+				nami_kpi_mtx_lock(sw_lock);
 				sw_ce_irq_disarm();
 				ce_up = false;
 				radio_start_ms = 0;
@@ -5657,7 +5640,7 @@ sweet_wlan_thread(void *arg __unused, wait_result_t wr __unused)
 					ev_join_status = ETIMEDOUT;
 					ev_join_done_pend = true;
 				}
-				lck_mtx_unlock(&sw_lock);
+				nami_kpi_mtx_unlock(sw_lock);
 				sw_flush_events_unlocked();
 				(void)wlfw_mode_off();
 				sleep_us(100000);
@@ -5677,7 +5660,7 @@ sweet_wlan_thread(void *arg __unused, wait_result_t wr __unused)
 		}
 
 		SWEET_WHERE(SWEET_STALL_WLAN, "wlan:sw_lock");          /* 1311 */
-		lck_mtx_lock(&sw_lock);
+		nami_kpi_mtx_lock(sw_lock);
 		now = now_ms();
 		if (ce_up) {
 			SWEET_WHERE(SWEET_STALL_WLAN, "wlan:ce_poll");
@@ -5780,7 +5763,7 @@ sweet_wlan_thread(void *arg __unused, wait_result_t wr __unused)
 		uint32_t sl_ms = sw_pick_sleep_ms(now_ms());
 		uint32_t bk = sw_last_bucket;
 		sw_last_sleep_ms = sl_ms;
-		lck_mtx_unlock(&sw_lock);
+		nami_kpi_mtx_unlock(sw_lock);
 
 		SWEET_WHERE(SWEET_STALL_WLAN, "wlan:flush_events");     /* 1311 */
 		sw_flush_events_unlocked();
@@ -5809,7 +5792,7 @@ sweet_wlan_syssleep(bool enter)
 	if (!sweet_wlan_on()) {
 		return;
 	}
-	lck_mtx_lock(&sw_lock);
+	nami_kpi_mtx_lock(sw_lock);
 	if (!enter) {
 		uint32_t no;
 		bool wl = sw_is_wlan_intid(nami_syssleep_last_wake(&no)) && no != sw_wk_no;
@@ -5827,7 +5810,7 @@ sweet_wlan_syssleep(bool enter)
 				sw_slp_check_ms = now_ms() + 500ULL;
 			}
 		}
-		lck_mtx_unlock(&sw_lock);
+		nami_kpi_mtx_unlock(sw_lock);
 		sw_kick();
 		return;
 	}
@@ -5867,11 +5850,11 @@ sweet_wlan_syssleep(bool enter)
 	}
 	const volatile uint64_t *txb = &tx_busy;
 	bool txw = s_state == S_UP && *txb != 0;
-	lck_mtx_unlock(&sw_lock);
+	nami_kpi_mtx_unlock(sw_lock);
 	if (we || txw) {                /* the credit, queued WMI filter cmds, or tx completion: drain before CPU0 sleeps */
 		sw_kick();
 		for (int i = 0; i < 20 && ((we && (*wqh != *wqt || we->credits < cr)) || (txw && *txb)); i++) {
-			delay_for_interval(2, NSEC_PER_MSEC);
+			nami_kpi_sleep_ms(2);
 		}
 	}
 	if (!stop || !sw_scan_sleep) {
@@ -5879,7 +5862,7 @@ sweet_wlan_syssleep(bool enter)
 	}
 	sw_kick();
 	while (scanning && now_ms() - t0 < 200ULL) {
-		delay_for_interval(2, NSEC_PER_MSEC);
+		nami_kpi_sleep_ms(2);
 	}
 	if (scanning) {
 		sw_slp_stop_tmo++;
@@ -5889,19 +5872,16 @@ sweet_wlan_syssleep(bool enter)
 	WLOG("scan: stopped for system sleep: %s after %llu ms", scanning ? "NO end event" : "ended", now_ms() - t0);
 }
 
-SYSCTL_INT(_nami_net, OID_AUTO, wlan_sleep_filter, CTLFLAG_RW | CTLFLAG_LOCKED, &sw_slp_filter, 0,
-    "PWR-22/PWR-03: firmware sleep filter: 1 bcast-except-ARP, 2 mcast-except-ICMPv6, 4 unchanged beacons, 8 ARP/NS offload (default 15)");
-
 static int
 sysctl_wlan_wakes SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	const size_t cap = 3072;
-	char *s = kalloc_data(cap, Z_WAITOK | Z_ZERO);
+	char *s = nami_kpi_alloc(cap);
 	if (s == NULL) {
 		return ENOMEM;
 	}
-	lck_mtx_lock(&sw_lock);
+	nami_kpi_mtx_lock(sw_lock);
 	size_t o = (size_t)scnprintf(s, cap, "wlan wakes %u, other kinds %u | filter %d svc %d/%d/%d now %u on %u off %u err %u | "
 	    "kind/cast/ethertype/proto/port count", sw_wk_wakes, sw_wk_lost, sw_slp_filter, wmi_svc(SVC_HW_DATA_FILTERING), wmi_svc(SVC_BCN_FILTER),
 	    wmi_svc(SVC_ARPNS_OFFLOAD), sw_flt_cur, sw_flt_on_n, sw_flt_off_n, sw_flt_err);
@@ -5910,16 +5890,11 @@ sysctl_wlan_wakes SYSCTL_HANDLER_ARGS
 		o += (size_t)scnprintf(s + o, cap - o, "\n%c/%c/%04x/%u/%u %u", w->kind, w->cast ? w->cast : '-', w->et, w->proto,
 		    w->port, w->n);
 	}
-	lck_mtx_unlock(&sw_lock);
+	nami_kpi_mtx_unlock(sw_lock);
 	int e = SYSCTL_OUT(req, s, o + 1);
-	kfree_data(s, cap);
+	nami_kpi_free(s, cap);
 	return e;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, wlan_wakes, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_wlan_wakes, "A",
-    "PWR-22: the first Wi-Fi message after each system sleep that Wi-Fi ended, by kind");
-
-SYSCTL_INT(_nami_net, OID_AUTO, wlan_scan_sleep, CTLFLAG_RW | CTLFLAG_LOCKED, &sw_scan_sleep, 0,
-    "PWR-22: 1 (default) = stop a running Wi-Fi scan before system sleep and restart a lost one after it; 0 = leave it");
 
 /* ---- Entry points called by flame_wlan.c ---- */
 
@@ -5950,9 +5925,9 @@ sweet_wlan_scan_req(void)
 	if (!sweet_wlan_on()) {
 		return ENXIO;
 	}
-	lck_mtx_lock(&sw_lock);
+	nami_kpi_mtx_lock(sw_lock);
 	req_scan_pend = true;
-	lck_mtx_unlock(&sw_lock);
+	nami_kpi_mtx_unlock(sw_lock);
 	sw_kick();
 	return 0;
 }
@@ -5966,7 +5941,7 @@ sweet_wlan_join_req(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid
 	if (ssid_len == 0 || ssid_len > 32 || key_len > 64) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&sw_lock);
+	nami_kpi_mtx_lock(sw_lock);
 	bzero(&req_join_data, sizeof(req_join_data));
 	memcpy(req_join_data.ssid, ssid, ssid_len);
 	req_join_data.ssid_len = (uint8_t)ssid_len;
@@ -5981,7 +5956,7 @@ sweet_wlan_join_req(const uint8_t *ssid, unsigned ssid_len, const uint8_t *bssid
 		memcpy(req_join_data.key, key, key_len);
 	}
 	req_join_pend = true;
-	lck_mtx_unlock(&sw_lock);
+	nami_kpi_mtx_unlock(sw_lock);
 	sw_kick();
 	return 0;
 }
@@ -5992,9 +5967,9 @@ sweet_wlan_leave_req(void)
 	if (!sweet_wlan_on()) {
 		return ENXIO;
 	}
-	lck_mtx_lock(&sw_lock);
+	nami_kpi_mtx_lock(sw_lock);
 	req_leave_pend = true;
-	lck_mtx_unlock(&sw_lock);
+	nami_kpi_mtx_unlock(sw_lock);
 	sw_kick();
 	return 0;
 }
@@ -6005,9 +5980,9 @@ sweet_wlan_tx_ether(const uint8_t *frame, size_t length)
 	if (!sweet_wlan_on() || length < 14 || length > FW_FRAME_MAX) {
 		return false;
 	}
-	lck_mtx_lock(&sw_lock);
+	nami_kpi_mtx_lock(sw_lock);
 	int r = (s_state == S_UP) ? w_tx_ether(frame, (uint32_t)length, 0) : -1;
-	lck_mtx_unlock(&sw_lock);
+	nami_kpi_mtx_unlock(sw_lock);
 	if (r == 0) {
 		sw_kick();
 		return true;
@@ -6031,7 +6006,7 @@ sweet_wlan_ap_create(const char *ifname, uint8_t mac_inout[6])
 		return EOPNOTSUPP;
 	}
 	uint8_t mac[6];
-	lck_mtx_lock(&sw_lock);
+	nami_kpi_mtx_lock(sw_lock);
 	bool caller_zero = (mac_inout[0] | mac_inout[1] | mac_inout[2] | mac_inout[3] | mac_inout[4] | mac_inout[5]) == 0;
 	if (caller_zero) {
 		memcpy(mac, radio_mac, 6);
@@ -6043,7 +6018,7 @@ sweet_wlan_ap_create(const char *ifname, uint8_t mac_inout[6])
 	memcpy(ap_mac, mac, 6);
 	memcpy(mac_inout, mac, 6);
 	ap_if_created = true;
-	lck_mtx_unlock(&sw_lock);
+	nami_kpi_mtx_unlock(sw_lock);
 	return nami_wlan_net_ctl(NAMI_WLAN_AP_CREATE, false, 0, ifname, mac);
 }
 
@@ -6053,9 +6028,9 @@ int
 sweet_wlan_ap_delete(void)
 {
 	(void)sweet_wlan_ap_stop();
-	lck_mtx_lock(&sw_lock);
+	nami_kpi_mtx_lock(sw_lock);
 	ap_if_created = false;
-	lck_mtx_unlock(&sw_lock);
+	nami_kpi_mtx_unlock(sw_lock);
 	(void)nami_wlan_net_ctl(NAMI_WLAN_AP_DELETE, false, 0, NULL, NULL);
 	return 0;
 }
@@ -6066,15 +6041,16 @@ sweet_wlan_ap_start(const struct sweet_ap_start_cfg *cfg)
 	if (!sweet_wlan_ap_enabled() || cfg == NULL) {
 		return ENXIO;
 	}
-	struct timespec ts = { .tv_sec = 5, .tv_nsec = 0 };
-	lck_mtx_lock(&sw_lock);
+	uint64_t dl = 0;
+	clock_interval_to_deadline(5, NSEC_PER_SEC, &dl);
+	nami_kpi_mtx_lock(sw_lock);
 	ap_req_cfg = *cfg;
 	ap_req_result = ETIMEDOUT;
 	ap_req_start = true;
 	sw_kick();
-	(void)msleep(&ap_req_wait_chan, &sw_lock, PZERO, "sw_ap_start", &ts);
+	(void)nami_kpi_mtx_sleep_deadline(sw_lock, &ap_req_wait_chan, THREAD_UNINT, dl);
 	int rc = ap_req_result;
-	lck_mtx_unlock(&sw_lock);
+	nami_kpi_mtx_unlock(sw_lock);
 	return rc;
 }
 
@@ -6084,18 +6060,19 @@ sweet_wlan_ap_stop(void)
 	if (!sweet_wlan_on()) {
 		return 0;
 	}
-	struct timespec ts = { .tv_sec = 2, .tv_nsec = 0 };
-	lck_mtx_lock(&sw_lock);
+	uint64_t dl = 0;
+	clock_interval_to_deadline(2, NSEC_PER_SEC, &dl);
+	nami_kpi_mtx_lock(sw_lock);
 	if (ap_state == AP_IDLE && !ap_vdev_created) {
-		lck_mtx_unlock(&sw_lock);
+		nami_kpi_mtx_unlock(sw_lock);
 		return 0;
 	}
 	ap_req_result = 0;
 	ap_req_stop = true;
 	sw_kick();
-	(void)msleep(&ap_req_wait_chan, &sw_lock, PZERO, "sw_ap_stop", &ts);
+	(void)nami_kpi_mtx_sleep_deadline(sw_lock, &ap_req_wait_chan, THREAD_UNINT, dl);
 	int rc = ap_req_result;
-	lck_mtx_unlock(&sw_lock);
+	nami_kpi_mtx_unlock(sw_lock);
 	return rc;
 }
 
@@ -6105,7 +6082,7 @@ sweet_wlan_ap_set_ies(const uint8_t *ies, uint16_t len)
 	if (!sweet_wlan_ap_enabled()) {
 		return ENXIO;
 	}
-	lck_mtx_lock(&sw_lock);
+	nami_kpi_mtx_lock(sw_lock);
 	ap_extra_ie_len = len <= sizeof(ap_extra_ie) ? len : (uint16_t)sizeof(ap_extra_ie);
 	if (ap_extra_ie_len && ies) {
 		memcpy(ap_extra_ie, ies, ap_extra_ie_len);
@@ -6114,7 +6091,7 @@ sweet_wlan_ap_set_ies(const uint8_t *ies, uint16_t len)
 		ap_req_bcn_refresh = true;
 		sw_kick();
 	}
-	lck_mtx_unlock(&sw_lock);
+	nami_kpi_mtx_unlock(sw_lock);
 	return 0;
 }
 
@@ -6139,9 +6116,9 @@ sweet_wlan_ap_install_key(const uint8_t peer_mac[6], bool group, uint16_t key_id
 			return EINVAL;
 		}
 	}
-	lck_mtx_lock(&sw_lock);
+	nami_kpi_mtx_lock(sw_lock);
 	if (ap_state != AP_UP || !wmi_ready) {
-		lck_mtx_unlock(&sw_lock);
+		nami_kpi_mtx_unlock(sw_lock);
 		return ENXIO;
 	}
 	int rc = 0;
@@ -6154,7 +6131,7 @@ sweet_wlan_ap_install_key(const uint8_t peer_mac[6], bool group, uint16_t key_id
 	} else {
 		struct ap_sta_entry *st = ap_sta_find(peer_mac);
 		if (!st) {
-			lck_mtx_unlock(&sw_lock);
+			nami_kpi_mtx_unlock(sw_lock);
 			return key_len == 0 ? 0 : ENOENT;
 		}
 		rc = w_install_key_vid(AP_VDEV_ID, st->mac, 0, key_idx, wmi_cipher, key, key_len) == 0 ? 0 : EIO;
@@ -6165,7 +6142,7 @@ sweet_wlan_ap_install_key(const uint8_t peer_mac[6], bool group, uint16_t key_id
 			    key_idx, wmi_cipher, key_len);
 		}
 	}
-	lck_mtx_unlock(&sw_lock);
+	nami_kpi_mtx_unlock(sw_lock);
 	sw_kick();
 	return rc;
 }
@@ -6176,17 +6153,17 @@ sweet_wlan_ap_sta_authorize(const uint8_t mac[6], bool authorize)
 	if (!sweet_wlan_ap_enabled()) {
 		return ENXIO;
 	}
-	lck_mtx_lock(&sw_lock);
+	nami_kpi_mtx_lock(sw_lock);
 	struct ap_sta_entry *st = (ap_state == AP_UP) ? ap_sta_find(mac) : NULL;
 	if (!st) {
-		lck_mtx_unlock(&sw_lock);
+		nami_kpi_mtx_unlock(sw_lock);
 		return authorize ? ENOENT : 0;
 	}
 	st->authorized = authorize;
 	int rc = w_peer_param_vid(AP_VDEV_ID, st->mac, PEER_PARAM_AUTHORIZE, authorize ? 1U : 0U) == 0 ? 0 : EIO;
 	WLOG("ap: STA %02x:%02x:%02x:%02x:%02x:%02x authorize=%d rc=%d",
 	    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], authorize ? 1 : 0, rc);
-	lck_mtx_unlock(&sw_lock);
+	nami_kpi_mtx_unlock(sw_lock);
 	sw_kick();
 	return rc;
 }
@@ -6197,13 +6174,13 @@ sweet_wlan_ap_sta_kick(const uint8_t mac[6], uint16_t reason, bool deauth)
 	if (!sweet_wlan_ap_enabled()) {
 		return ENXIO;
 	}
-	lck_mtx_lock(&sw_lock);
+	nami_kpi_mtx_lock(sw_lock);
 	struct ap_sta_entry *st = (ap_state == AP_UP) ? ap_sta_find(mac) : NULL;
 	if (st) {
 		ap_send_deauth_frame(st->mac, reason ? reason : 3U, deauth);
 		ap_sta_remove(st, deauth ? "hostapd deauth" : "hostapd disassoc");
 	}
-	lck_mtx_unlock(&sw_lock);
+	nami_kpi_mtx_unlock(sw_lock);
 	sw_kick();
 	return 0;
 }
@@ -6214,10 +6191,10 @@ sweet_wlan_ap_get_sta_ie(const uint8_t mac[6], uint8_t *out, uint32_t *len_inout
 	if (!sweet_wlan_ap_enabled() || out == NULL || len_inout == NULL) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&sw_lock);
+	nami_kpi_mtx_lock(sw_lock);
 	struct ap_sta_entry *st = ap_sta_find(mac);
 	if (!st || !st->associated) {
-		lck_mtx_unlock(&sw_lock);
+		nami_kpi_mtx_unlock(sw_lock);
 		return ENOENT;
 	}
 	/* hostapd expects STA_IE_LIST payload (+0x10) to start directly with the RSN (0x30) or WPA IE */
@@ -6243,7 +6220,7 @@ sweet_wlan_ap_get_sta_ie(const uint8_t mac[6], uint8_t *out, uint32_t *len_inout
 		    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], ie[0], n);
 	}
 	*len_inout = n;
-	lck_mtx_unlock(&sw_lock);
+	nami_kpi_mtx_unlock(sw_lock);
 	return 0;
 }
 
@@ -6251,13 +6228,13 @@ uint32_t
 sweet_wlan_ap_get_stations(uint8_t (*macs)[6], uint32_t max_count)
 {
 	uint32_t n = 0;
-	lck_mtx_lock(&sw_lock);
+	nami_kpi_mtx_lock(sw_lock);
 	for (uint32_t i = 0; i < MAX_AP_STAS && n < max_count; i++) {
 		if (ap_stas[i].used && ap_stas[i].associated) {
 			memcpy(macs[n++], ap_stas[i].mac, 6);
 		}
 	}
-	lck_mtx_unlock(&sw_lock);
+	nami_kpi_mtx_unlock(sw_lock);
 	return n;
 }
 
@@ -6265,7 +6242,7 @@ void
 sweet_wlan_ap_get_state(struct sweet_ap_state *out)
 {
 	bzero(out, sizeof(*out));
-	lck_mtx_lock(&sw_lock);
+	nami_kpi_mtx_lock(sw_lock);
 	out->created = ap_if_created;
 	out->running = (ap_state == AP_UP);
 	memcpy(out->mac, ap_mac, 6);
@@ -6281,7 +6258,7 @@ sweet_wlan_ap_get_state(struct sweet_ap_state *out)
 			out->sta_count++;
 		}
 	}
-	lck_mtx_unlock(&sw_lock);
+	nami_kpi_mtx_unlock(sw_lock);
 }
 
 bool
@@ -6290,9 +6267,9 @@ sweet_wlan_ap_tx_ether(const uint8_t *frame, size_t length)
 	if (!sweet_wlan_ap_enabled() || length < 14 || length > FW_FRAME_MAX) {
 		return false;
 	}
-	lck_mtx_lock(&sw_lock);
+	nami_kpi_mtx_lock(sw_lock);
 	int r = ap_tx_ether_locked(frame, (uint32_t)length);
-	lck_mtx_unlock(&sw_lock);
+	nami_kpi_mtx_unlock(sw_lock);
 	if (r == 0) {
 		sw_kick();
 		return true;
@@ -6309,8 +6286,6 @@ sysctl_sweet_wlan_kernel SYSCTL_HANDLER_ARGS
 	int v = sweet_wlan_on() ? 1 : 0;
 	return SYSCTL_OUT(req, &v, sizeof(v));
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, wlan_kernel, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
-    NULL, 0, sysctl_sweet_wlan_kernel, "I", "redfin 1308: 1 if in-kernel WCN3990 Wi-Fi driver owns radio");
 
 static int
 sysctl_sweet_wlan_stats SYSCTL_HANDLER_ARGS
@@ -6335,7 +6310,7 @@ sysctl_sweet_wlan_stats SYSCTL_HANDLER_ARGS
 	    (unsigned long long)sw_wake_kick, (unsigned long long)sw_wake_tmo,
 	    (unsigned long long)sw_wake_bk[SW_BK_BUSY], (unsigned long long)sw_wake_bk[SW_BK_UP],
 	    (unsigned long long)sw_wake_bk[SW_BK_OFF], (unsigned long long)sw_wake_bk[SW_BK_SETUP],
-	    sw_irq_cfg, sw_irq_armed_mask, (unsigned long long)os_atomic_load(&sw_irq_count, relaxed),
+	    sw_irq_cfg, sw_irq_armed_mask, (unsigned long long)__atomic_load_n(&sw_irq_count, __ATOMIC_RELAXED),
 	    sw_ps_cur, sw_ps_cfg, sw_ps_toggles, sw_ps_listen,
 	    wmi_svc(6), wmi_svc(36), wmi_svc(43), wmi_svc(67), sw_bmiss_cnt, sw_kickout_cnt,
 	    sw_recover_cnt, sw_wd_scan_tmo, sw_wd_wmi_tmo, sw_wd_ce_tmo,
@@ -6348,8 +6323,6 @@ sysctl_sweet_wlan_stats SYSCTL_HANDLER_ARGS
 	}
 	return SYSCTL_OUT(req, buf, (size_t)n + 1);
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, wlan_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-    NULL, 0, sysctl_sweet_wlan_stats, "A", "redfin 1308: kernel Wi-Fi driver status and counters");
 
 /* 1309: poll tuning knobs; arg2 = index into sw_tune_lim (min, max). Out-of-range writes are clamped. */
 static const int sw_tune_lim[9][2] = {
@@ -6387,24 +6360,6 @@ sysctl_sweet_wlan_tune SYSCTL_HANDLER_ARGS
 	sw_kick();
 	return 0;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, wlan_hold_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    &sw_hold_ms, 0, sysctl_sweet_wlan_tune, "I", "redfin 1309: ms of fast polling after activity (0-5000, default 50)");
-SYSCTL_PROC(_nami_net, OID_AUTO, wlan_busy_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    &sw_busy_ms, 1, sysctl_sweet_wlan_tune, "I", "redfin 1309: poll interval while active (1-1000, default 2)");
-SYSCTL_PROC(_nami_net, OID_AUTO, wlan_up_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    &sw_up_ms, 2, sysctl_sweet_wlan_tune, "I", "redfin 1309: idle poll interval, associated, display on (1-1000, default 15)");
-SYSCTL_PROC(_nami_net, OID_AUTO, wlan_off_ms, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    &sw_off_ms, 3, sysctl_sweet_wlan_tune, "I", "redfin 1309: idle poll interval, associated, display off (1-1000, default 50)");
-SYSCTL_PROC(_nami_net, OID_AUTO, wlan_act_mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    &sw_act_mode, 4, sysctl_sweet_wlan_tune, "I", "redfin 1309: 0 any CE rx is activity (1308), 1 data path only");
-SYSCTL_PROC(_nami_net, OID_AUTO, wlan_ps, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    &sw_ps_cfg, 5, sysctl_sweet_wlan_tune, "I", "redfin 1622/NET-03: WMI STA_PS_MODE (0=off, 1=on when display off, 2=always on)");
-SYSCTL_PROC(_nami_net, OID_AUTO, wlan_irq, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    &sw_irq_cfg, 6, sysctl_sweet_wlan_tune, "I", "NET-03: WCN3990 CE interrupt-driven RX path (1=IRQ, 0=polling fallback)");
-SYSCTL_PROC(_nami_net, OID_AUTO, wlan_ps_listen, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    &sw_ps_listen, 7, sysctl_sweet_wlan_tune, "I", "NET-03: WMI STA PS DTIM listen interval in beacons (1..10, default 3)");
-SYSCTL_PROC(_nami_net, OID_AUTO, wlan_ap, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    &sw_ap_cfg, 8, sysctl_sweet_wlan_tune, "I", "TEL-08: WCN3990 SoftAP / Personal Hotspot support (1=on, 0=off)");
 
 static int
 sysctl_sweet_wlan_recover SYSCTL_HANDLER_ARGS
@@ -6422,8 +6377,6 @@ sysctl_sweet_wlan_recover SYSCTL_HANDLER_ARGS
 	}
 	return 0;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, wlan_recover, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, sysctl_sweet_wlan_recover, "I", "redfin 1560 (NET-02): read recovery count; write 1 to force Wi-Fi-only WLFW recovery");
 
 void sweet_wlan_init(void);
 
@@ -6547,6 +6500,42 @@ static const struct nami_wlan_info sweet_wlan_info = {
 static void
 sweet_wlan_startup(void)
 {
+	if (sw_q_lock == NULL) {
+		sw_q_lock = nami_kpi_mtx_alloc("sweet_wlan_q");
+	}
+	if (sw_lock == NULL) {
+		sw_lock = nami_kpi_mtx_alloc("sweet_wlan");
+	}
+	(void)nami_kpi_sysctl_add_int("net", "wlan_sleep_filter", NAMI_SYSCTL_RW, &sw_slp_filter,
+	    "PWR-22/PWR-03: firmware sleep filter: 1 bcast-except-ARP, 2 mcast-except-ICMPv6, 4 unchanged beacons, 8 ARP/NS offload (default 15)");
+	(void)nami_kpi_sysctl_add_proc("net", "wlan_wakes", NAMI_SYSCTL_RD, "A", NULL, 0, sysctl_wlan_wakes,
+	    "PWR-22: the first Wi-Fi message after each system sleep that Wi-Fi ended, by kind");
+	(void)nami_kpi_sysctl_add_int("net", "wlan_scan_sleep", NAMI_SYSCTL_RW, &sw_scan_sleep,
+	    "PWR-22: 1 (default) = stop a running Wi-Fi scan before system sleep and restart a lost one after it; 0 = leave it");
+	(void)nami_kpi_sysctl_add_proc("net", "wlan_kernel", NAMI_SYSCTL_RD, "I", NULL, 0, sysctl_sweet_wlan_kernel,
+	    "redfin 1308: 1 if in-kernel WCN3990 Wi-Fi driver owns radio");
+	(void)nami_kpi_sysctl_add_proc("net", "wlan_stats", NAMI_SYSCTL_RD, "A", NULL, 0, sysctl_sweet_wlan_stats,
+	    "redfin 1308: kernel Wi-Fi driver status and counters");
+	(void)nami_kpi_sysctl_add_proc("net", "wlan_hold_ms", NAMI_SYSCTL_RW, "I", &sw_hold_ms, 0, sysctl_sweet_wlan_tune,
+	    "redfin 1309: ms of fast polling after activity (0-5000, default 50)");
+	(void)nami_kpi_sysctl_add_proc("net", "wlan_busy_ms", NAMI_SYSCTL_RW, "I", &sw_busy_ms, 1, sysctl_sweet_wlan_tune,
+	    "redfin 1309: poll interval while active (1-1000, default 2)");
+	(void)nami_kpi_sysctl_add_proc("net", "wlan_up_ms", NAMI_SYSCTL_RW, "I", &sw_up_ms, 2, sysctl_sweet_wlan_tune,
+	    "redfin 1309: idle poll interval, associated, display on (1-1000, default 15)");
+	(void)nami_kpi_sysctl_add_proc("net", "wlan_off_ms", NAMI_SYSCTL_RW, "I", &sw_off_ms, 3, sysctl_sweet_wlan_tune,
+	    "redfin 1309: idle poll interval, associated, display off (1-1000, default 50)");
+	(void)nami_kpi_sysctl_add_proc("net", "wlan_act_mode", NAMI_SYSCTL_RW, "I", &sw_act_mode, 4, sysctl_sweet_wlan_tune,
+	    "redfin 1309: 0 any CE rx is activity (1308), 1 data path only");
+	(void)nami_kpi_sysctl_add_proc("net", "wlan_ps", NAMI_SYSCTL_RW, "I", &sw_ps_cfg, 5, sysctl_sweet_wlan_tune,
+	    "redfin 1622/NET-03: WMI STA_PS_MODE (0=off, 1=on when display off, 2=always on)");
+	(void)nami_kpi_sysctl_add_proc("net", "wlan_irq", NAMI_SYSCTL_RW, "I", &sw_irq_cfg, 6, sysctl_sweet_wlan_tune,
+	    "NET-03: WCN3990 CE interrupt-driven RX path (1=IRQ, 0=polling fallback)");
+	(void)nami_kpi_sysctl_add_proc("net", "wlan_ps_listen", NAMI_SYSCTL_RW, "I", &sw_ps_listen, 7, sysctl_sweet_wlan_tune,
+	    "NET-03: WMI STA PS DTIM listen interval in beacons (1..10, default 3)");
+	(void)nami_kpi_sysctl_add_proc("net", "wlan_ap", NAMI_SYSCTL_RW, "I", &sw_ap_cfg, 8, sysctl_sweet_wlan_tune,
+	    "TEL-08: WCN3990 SoftAP / Personal Hotspot support (1=on, 0=off)");
+	(void)nami_kpi_sysctl_add_proc("net", "wlan_recover", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_sweet_wlan_recover,
+	    "redfin 1560 (NET-02): read recovery count; write 1 to force Wi-Fi-only WLFW recovery");
 	nami_wlan_set_info(&sweet_wlan_info);
 	nami_wlan_ap_register(&sweet_wlan_ap_ops);
 	nami_wlan_register_ps_state(sweet_wlan_ps_state);

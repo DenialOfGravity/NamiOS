@@ -41,17 +41,9 @@
 #include <sys/errno.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
-#include "nami_sysctl.h"
 #include <sys/kpi_mbuf.h>
-#include <kern/locks.h>
-#include <kern/kalloc.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
-#include <machine/machine_routines.h>
-#include <arm/caches_internal.h>
-#include <vm/pmap.h>
-#include <vm/vm_kern.h>
-#include <vm/vm_kern_xnu.h>
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -59,11 +51,10 @@
 #include "nami_ipa.h"
 #include "nami_pdp.h"
 #include "nami_stall.h"
+#include "nami_kpi.h"
 
-extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
-extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 
 #define SAY(...)                printf("SWEET IPA: " __VA_ARGS__)
 
@@ -71,7 +62,6 @@ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
-#include "nami_kpi.h"
 static uint64_t ipa_reg_pa, gsi_base_pa;
 static uint32_t ipa_hw_ver_probed;
 static const struct nami_ipa_data *ipa_cfg;
@@ -413,8 +403,7 @@ struct ring {
 
 /* ---- state ---- */
 
-static LCK_GRP_DECLARE(ipa_grp, "sweet-ipa");
-static LCK_MTX_DECLARE(ipa_lock, &ipa_grp);     /* rx queue, tx queue, requests; a leaf lock: nothing is called under it */
+static nami_kpi_mtx_t ipa_lock;     /* rx queue, tx queue, requests; a leaf lock: nothing is called under it */
 
 #include "nami_runtime.h"
 static volatile int ipa_state;                  /* kern.sweet_ipa_state */
@@ -497,16 +486,16 @@ static bool wake_flag;
 static void
 sleep_ms(uint32_t ms)
 {
-	delay_for_interval(ms * 1000u, NSEC_PER_USEC);
+	nami_kpi_sleep_ms(ms);
 }
 
 static void
 ipa_wake(void)
 {
-	lck_mtx_lock(&ipa_lock);
+	nami_kpi_mtx_lock(ipa_lock);
 	wake_flag = true;
 	wakeup(&wake_flag);
-	lck_mtx_unlock(&ipa_lock);
+	nami_kpi_mtx_unlock(ipa_lock);
 }
 
 static void
@@ -615,7 +604,7 @@ ee1_ch7_state(void)
 		if (gsi_base_pa == 0 && !nami_soc_pa(NAMI_PA_IPA_GSI, &gsi_base_pa)) {
 			return 0;
 		}
-		ee1_va = ml_io_map((vm_offset_t)(gsi_base_pa + (ee1_off & ~0xfffu)), 0x1000);
+		ee1_va = nami_kpi_io_map(gsi_base_pa + (ee1_off & ~0xfffu), 0x1000, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 		if (!ee1_va) {
 			return 0;
 		}
@@ -635,18 +624,18 @@ arena_init(void)
 		return true;
 	}
 	vm_offset_t va = 0;
-	if (nami_kpi_kmem_alloc_contig(kernel_map, &va, ARENA_SIZE, PAGE_MASK, 0, (ppnum_t)(atop_64(65536) - 1),
-	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+	if (nami_kpi_alloc_contig(&va, ARENA_SIZE, 65536u - 1u, 0,
+	    NAMI_CONTIG_DATA | NAMI_CONTIG_ZERO) != KERN_SUCCESS) {
 		SAY("no contiguous DMA memory (%u KiB)\n", ARENA_SIZE / 1024);
 		return false;
 	}
-	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)va);
-	if (!pn) {
+	uint64_t pa = nami_kpi_kvtophys(va);
+	if (!pa) {
 		SAY("DMA memory has no physical page\n");
 		return false;
 	}
-	arena_pa = ptoa_64(pn);
-	flush_dcache64((addr64_t)arena_pa, ARENA_SIZE, TRUE);
+	arena_pa = pa;
+	nami_kpi_dcache_op(arena_pa, ARENA_SIZE, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
 	arena_va = va;
 	arena_next = arena_pa;
 	SAY("DMA arena %u KiB at PA %#llx (kept for the life of the boot)\n", ARENA_SIZE / 1024, arena_pa);
@@ -675,13 +664,13 @@ static void
 dma_wr(uint64_t pa, const void *src, uint32_t n)
 {
 	memcpy(dva(pa), src, n);
-	flush_dcache64((addr64_t)pa, n, TRUE);
+	nami_kpi_dcache_op(pa, n, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
 }
 
 static void
 dma_sync(uint64_t pa, uint32_t n)
 {
-	flush_dcache64((addr64_t)pa, n, TRUE);
+	nami_kpi_dcache_op(pa, n, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
 }
 
 /* ---- GSI (wland ipagsi.c) ---- */
@@ -1068,7 +1057,7 @@ hw_up(void)
 		SAY("hw: missing ipa_reg/ipa_gsi board address, skipping\n");
 		return -1;
 	}
-	ipa_va = ml_io_map((vm_offset_t)ipa_reg_pa, IPA_PROBE_REG_SIZE);
+	ipa_va = nami_kpi_io_map(ipa_reg_pa, IPA_PROBE_REG_SIZE, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 	if (!ipa_va) {
 		SAY("hw: cannot map IPA register window\n");
 		return -1;
@@ -1104,8 +1093,8 @@ hw_up(void)
 			sh_pa = fdt_sh;
 		}
 	}
-	sh_va = ml_io_map((vm_offset_t)sh_pa, d->shared_map_size);
-	gsi_va = ml_io_map((vm_offset_t)(gsi_base_pa + d->gsi_ee0_lo), d->gsi_ee0_hi - d->gsi_ee0_lo);
+	sh_va = nami_kpi_io_map(sh_pa, d->shared_map_size, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
+	gsi_va = nami_kpi_io_map(gsi_base_pa + d->gsi_ee0_lo, d->gsi_ee0_hi - d->gsi_ee0_lo, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 	if (!sh_va || !gsi_va) {
 		SAY("hw: cannot map IPA shared/GSI windows\n");
 		return -1;
@@ -1828,16 +1817,16 @@ tx_pump(void)
 	while (tx_wp - tx_done < TX_BUFS) {
 		uint32_t mux;
 		mbuf_t m;
-		lck_mtx_lock(&ipa_lock);
+		nami_kpi_mtx_lock(ipa_lock);
 		if (!txq_count) {
-			lck_mtx_unlock(&ipa_lock);
+			nami_kpi_mtx_unlock(ipa_lock);
 			return;
 		}
 		mux = txq[txq_head].mux;
 		m = txq[txq_head].m;
 		txq_head = (txq_head + 1) % TXQ_MAX;
 		txq_count--;
-		lck_mtx_unlock(&ipa_lock);
+		nami_kpi_mtx_unlock(ipa_lock);
 		size_t len = mbuf_pkthdr_len(m);
 		uint8_t h[20];
 		if (len < 20 || len > TX_CAP - QMAP_HDR - QMAP5_CSUM_HDR || mbuf_copydata(m, 0, 20, h) != 0) {
@@ -1978,13 +1967,13 @@ txq_flush(void)
 {
 	for (;;) {
 		mbuf_t m = NULL;
-		lck_mtx_lock(&ipa_lock);
+		nami_kpi_mtx_lock(ipa_lock);
 		if (txq_count) {
 			m = txq[txq_head].m;
 			txq_head = (txq_head + 1) % TXQ_MAX;
 			txq_count--;
 		}
-		lck_mtx_unlock(&ipa_lock);
+		nami_kpi_mtx_unlock(ipa_lock);
 		if (!m) {
 			return;
 		}
@@ -2002,7 +1991,7 @@ ipa_output(__unused uint32_t unit, uint32_t mux, mbuf_t m)
 		return ENETDOWN;
 	}
 	int e = 0;
-	lck_mtx_lock(&ipa_lock);
+	nami_kpi_mtx_lock(ipa_lock);
 	if (dp_stage < 2) {
 		arm_req = 1;
 	}
@@ -2015,7 +2004,7 @@ ipa_output(__unused uint32_t unit, uint32_t mux, mbuf_t m)
 		wake_flag = true;
 		wakeup(&wake_flag);
 	}
-	lck_mtx_unlock(&ipa_lock);
+	nami_kpi_mtx_unlock(ipa_lock);
 	if (e) {
 		sx.tx_drop_full++;
 		mbuf_freem(m);
@@ -2177,23 +2166,23 @@ ipa_thread(__unused void *param, __unused wait_result_t wr)
 	for (;;) {
 		uint64_t now = sbb_ms();
 		int req = 0, arm = 0;
-		lck_mtx_lock(&ipa_lock);
+		nami_kpi_mtx_lock(ipa_lock);
 		req = up_req;
 		up_req = 0;
 		arm = arm_req;
 		arm_req = 0;
-		lck_mtx_unlock(&ipa_lock);
+		nami_kpi_mtx_unlock(ipa_lock);
 		if (req == 1) {
 			int r = -1;
 			if (ipa_state == 0) {
 				r = hw_up();
 				set_state(r == 0 ? 1 : -1, r == 0 ? "hw up (meminit + tables)" : "hw/meminit failed");
 			}
-			lck_mtx_lock(&ipa_lock);
+			nami_kpi_mtx_lock(ipa_lock);
 			up_res = r;
 			up_done = 1;
 			wakeup(&up_done);
-			lck_mtx_unlock(&ipa_lock);
+			nami_kpi_mtx_unlock(ipa_lock);
 		} else if (req == 2 && ipa_state == 1) {
 			set_state(2, "QMI handshake");
 			announce();
@@ -2204,21 +2193,21 @@ ipa_thread(__unused void *param, __unused wait_result_t wr)
 		for (;;) {
 			struct qpkt p;
 			bool got = false;
-			lck_mtx_lock(&ipa_lock);
+			nami_kpi_mtx_lock(ipa_lock);
 			if (rxq_count) {
 				p = rxq[rxq_head];
 				rxq_head = (rxq_head + 1) % RXQ;
 				rxq_count--;
 				got = true;
 			}
-			lck_mtx_unlock(&ipa_lock);
+			nami_kpi_mtx_unlock(ipa_lock);
 			if (!got) {
 				break;
 			}
 			if (ipa_state >= 2) {
 				qmi_in(&p);
 			}
-			kfree_data(p.d, p.n);
+			nami_kpi_free(p.d, p.n);
 		}
 		if (ipa_state == 2) {
 			qmi_step(now);
@@ -2294,13 +2283,14 @@ ipa_thread(__unused void *param, __unused wait_result_t wr)
 		    sweet_ipcc_irq_live()) {
 			us = 250000;    /* 1310: only QMI to wait for, which arrives through sbb's IPCC IRQ (sweet_ipa_qrtr_in wakes) */
 		}
-		struct timespec ts = { .tv_sec = us / 1000000, .tv_nsec = (long)(us % 1000000) * 1000 };
-		lck_mtx_lock(&ipa_lock);
+		uint64_t dl = 0;
+		clock_interval_to_deadline(us, NSEC_PER_USEC, &dl);
+		nami_kpi_mtx_lock(ipa_lock);
 		if (!wake_flag) {
-			(void)msleep(&wake_flag, &ipa_lock, PZERO, "sweetipa", &ts);
+			(void)nami_kpi_mtx_sleep_deadline(ipa_lock, &wake_flag, THREAD_UNINT, dl);
 		}
 		wake_flag = false;
-		lck_mtx_unlock(&ipa_lock);
+		nami_kpi_mtx_unlock(ipa_lock);
 	}
 }
 
@@ -2314,7 +2304,7 @@ sweet_ipa_qrtr_in(uint32_t type, uint32_t src_node, uint32_t src_port, uint32_t 
 		sx.qmi_dropped++;
 		return;
 	}
-	uint8_t *c = kalloc_data(n ? n : 1, Z_NOWAIT);
+	uint8_t *c = nami_kpi_alloc_nowait(n ? n : 1);
 	if (c == NULL) {
 		sx.qmi_dropped++;
 		return;
@@ -2322,7 +2312,7 @@ sweet_ipa_qrtr_in(uint32_t type, uint32_t src_node, uint32_t src_port, uint32_t 
 	if (n) {
 		memcpy(c, d, n);
 	}
-	lck_mtx_lock(&ipa_lock);
+	nami_kpi_mtx_lock(ipa_lock);
 	if (rxq_count < RXQ) {
 		struct qpkt *p = &rxq[(rxq_head + rxq_count) % RXQ];
 		p->type = type;
@@ -2337,10 +2327,10 @@ sweet_ipa_qrtr_in(uint32_t type, uint32_t src_node, uint32_t src_port, uint32_t 
 		wakeup(&wake_flag);
 		c = NULL;
 	}
-	lck_mtx_unlock(&ipa_lock);
+	nami_kpi_mtx_unlock(ipa_lock);
 	if (c) {
 		sx.qmi_dropped++;
-		kfree_data(c, n ? n : 1);
+		nami_kpi_free(c, n ? n : 1);
 	}
 }
 
@@ -2363,9 +2353,9 @@ sweet_ipa_call(uint32_t mux, int up, uint32_t gw)
 		gw_mux[mux & 0xff] = 0;         /* 1080: the call went: no keep-alive to its old gateway */
 	}
 	if (up) {
-		lck_mtx_lock(&ipa_lock);
+		nami_kpi_mtx_lock(ipa_lock);
 		arm_req = 1;
-		lck_mtx_unlock(&ipa_lock);
+		nami_kpi_mtx_unlock(ipa_lock);
 		ipa_wake();
 	}
 }
@@ -2377,10 +2367,10 @@ sweet_ipa_prepare(void)
 		return true;
 	}
 	if (started && ipa_state == 3) {
-		lck_mtx_lock(&ipa_lock);
+		nami_kpi_mtx_lock(ipa_lock);
 		join_soon = true;
 		arm_req = dp_stage == 0;
-		lck_mtx_unlock(&ipa_lock);
+		nami_kpi_mtx_unlock(ipa_lock);
 		ipa_wake();
 	}
 	return false;
@@ -2417,30 +2407,31 @@ sweet_ipa_boot(int phase)
 		if (ipa_state != 0) {
 			return EALREADY;
 		}
-		lck_mtx_lock(&ipa_lock);
+		nami_kpi_mtx_lock(ipa_lock);
 		up_done = 0;
 		up_req = 1;
 		wake_flag = true;
 		wakeup(&wake_flag);
-		struct timespec ts = { 10, 0 };
+		uint64_t dl = 0;
+		clock_interval_to_deadline(10, NSEC_PER_SEC, &dl);
 		while (!up_done) {
-			if (msleep(&up_done, &ipa_lock, PZERO, "sweetipaup", &ts) == EWOULDBLOCK) {
+			if (nami_kpi_mtx_sleep_deadline(ipa_lock, &up_done, THREAD_UNINT, dl) == THREAD_TIMED_OUT) {
 				break;
 			}
 		}
 		int r = up_done ? up_res : -1;
-		lck_mtx_unlock(&ipa_lock);
+		nami_kpi_mtx_unlock(ipa_lock);
 		return r == 0 ? 0 : EIO;
 	}
 	if (phase == 2) {
 		if (ipa_state != 1) {
 			return EINVAL;
 		}
-		lck_mtx_lock(&ipa_lock);
+		nami_kpi_mtx_lock(ipa_lock);
 		up_req = 2;
 		wake_flag = true;
 		wakeup(&wake_flag);
-		lck_mtx_unlock(&ipa_lock);
+		nami_kpi_mtx_unlock(ipa_lock);
 		return 0;
 	}
 	return EINVAL;
@@ -2471,8 +2462,6 @@ sysctl_ipa_up SYSCTL_HANDLER_ARGS
 	}
 	return sweet_ipa_boot(v);
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, ipa_up, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_ipa_up, "I",
-    "redfin 1076: wland's IPA handoff: write 1 after IP0/PAS/SMMU (kernel meminit), 2 after SMP2P ipa=3 (kernel QMI); reads the state");
 
 static int
 sysctl_ipa_state SYSCTL_HANDLER_ARGS
@@ -2481,8 +2470,6 @@ sysctl_ipa_state SYSCTL_HANDLER_ARGS
 	int v = ipa_state;
 	return SYSCTL_OUT(req, &v, sizeof(v));
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, ipa_state, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_ipa_state, "I",
-    "redfin 1076: 0 off, 1 hw up, 2 QMI handshake, 3 ready (INIT_COMPLETE + DPM open); negative = failed step");
 
 static int
 sysctl_ipa_drv SYSCTL_HANDLER_ARGS
@@ -2491,8 +2478,6 @@ sysctl_ipa_drv SYSCTL_HANDLER_ARGS
 	int v = ipa_drv;
 	return SYSCTL_OUT(req, &v, sizeof(v));
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, ipa_drv, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_ipa_drv, "I",
-    "redfin 1076: INIT_DRIVER 1 accepted, -1 refused/unanswered, 0 not yet");
 
 static int
 sysctl_ipa_arm SYSCTL_HANDLER_ARGS
@@ -2509,28 +2494,13 @@ sysctl_ipa_arm SYSCTL_HANDLER_ARGS
 	if (!started || v != 1) {
 		return started ? EINVAL : ENXIO;
 	}
-	lck_mtx_lock(&ipa_lock);
+	nami_kpi_mtx_lock(ipa_lock);
 	arm_req = 1;
 	wake_flag = true;
 	wakeup(&wake_flag);
-	lck_mtx_unlock(&ipa_lock);
+	nami_kpi_mtx_unlock(ipa_lock);
 	return 0;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, ipa_arm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_ipa_arm, "I",
-    "redfin 1076: data plane stage (0 idle, 1 armed, 2 running); write 1 = arm (as the first packet does)");
-
-SYSCTL_UINT(_nami_net, OID_AUTO, ipa_join_s, CTLFLAG_RW | CTLFLAG_LOCKED, &join_s, 0,
-    "redfin 1076: RX join this many s after arming (wland p2join=40; 0 = only the EE1 trigger)");
-SYSCTL_INT(_nami_net, OID_AUTO, ipa_ee1, CTLFLAG_RW | CTLFLAG_LOCKED, &use_ee1, 0,
-    "redfin 1076: 1 = also join when the modem's EE1 ch 7 has been started 5 s (reads one EE1 register; default 0)");
-SYSCTL_UINT(_nami_net, OID_AUTO, pdp_keep, CTLFLAG_RW | CTLFLAG_LOCKED, &keep_s, 0,
-    "redfin 1076: keep-alive gateway echo period in s (wland p2keep=3; 0 off, max 30)");
-SYSCTL_INT(_nami_net, OID_AUTO, pdp_keep_sleep, CTLFLAG_RW | CTLFLAG_LOCKED, &keep_sleep_stop, 0,
-    "PWR-22: 1 (default) = no keep-alive after a system sleep until iOS sends a packet, 0 = keep sending");
-SYSCTL_UINT(_nami_net, OID_AUTO, pdp_keepidle, CTLFLAG_RW | CTLFLAG_LOCKED, &keepidle_s, 0,
-    "redfin 1076: keep-alive only within this many s of the last iOS packet (wland p2keepidle=120)");
-SYSCTL_UINT(_nami_net, OID_AUTO, pdp_poll_us, CTLFLAG_RW | CTLFLAG_LOCKED, &poll_us, 0,
-    "redfin 1076: ring poll period while the data plane runs (us, >= 500; wland's loop: 1000)");
 
 static int
 sysctl_pdp_irq SYSCTL_HANDLER_ARGS
@@ -2544,8 +2514,6 @@ sysctl_pdp_irq SYSCTL_HANDLER_ARGS
 	SAY("kern.sweet_pdp_irq=%d refused: the IRQ mode needs GSI IEOB interrupt enables wland never wrote (polled only)\n", v);
 	return ENOTSUP;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, pdp_irq, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_pdp_irq, "I",
-    "redfin 1076: 0 = polled kernel thread (the only mode in this patch; 1 is refused)");
 
 static int
 sysctl_pdp_gw SYSCTL_HANDLER_ARGS
@@ -2580,15 +2548,13 @@ sysctl_pdp_gw SYSCTL_HANDLER_ARGS
 	memcpy(&gw_sysctl, b, 4);
 	return 0;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, pdp_gw, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_pdp_gw, "A",
-    "redfin 1076: the call's IPv4 gateway for the keep-alive (a.b.c.d; sweet_ipa_call's per-mux value wins)");
 
 static int
 sysctl_ipa_stats SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	size_t cap = 2048;
-	char *s = kalloc_data(cap, Z_WAITOK | Z_ZERO);
+	char *s = nami_kpi_alloc(cap);
 	if (s == NULL) {
 		return ENOMEM;
 	}
@@ -2604,15 +2570,48 @@ sysctl_ipa_stats SYSCTL_HANDLER_ARGS
 	    keep_mux, sx.keep_sent, sx.keep_replies, sx.qmi_in, sx.qmi_dropped, slp_n, slp_rx, slp_keep, slp_tx, refused_mmio,
 	    arena_va ? arena_next - arena_pa : 0, ARENA_SIZE);
 	int e = SYSCTL_OUT(req, s, strlen(s) + 1);
-	kfree_data(s, cap);
+	nami_kpi_free(s, cap);
 	return e;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, ipa_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_ipa_stats, "A",
-    "redfin 1076: kernel IPA data path state and counters");
-SYSCTL_INT(_nami_net, OID_AUTO, ipa_qtime, CTLFLAG_RW | CTLFLAG_LOCKED, &ipa_qtime_en, 0,
-    "redfin 1430: 1 (default) = run downstream ipa_cfg_qtime() at IPA hw init so WDS Stop Network / airplane LPM survive (boot-arg sweetipaqtime=0 disables)");
-SYSCTL_UINT(_nami_net, OID_AUTO, ipa_hw_ver, CTLFLAG_RD | CTLFLAG_LOCKED, &ipa_hw_ver_probed, 0,
-    "SYS-15: probed IPA COMP_HW_VERSION register value");
+
+void sweet_ipa_early_init(void);
+void
+sweet_ipa_early_init(void)
+{
+	if (ipa_lock == NULL) {
+		ipa_lock = nami_kpi_mtx_alloc("sweet-ipa");
+	}
+	(void)nami_kpi_sysctl_add_proc("net", "ipa_up", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_ipa_up,
+	    "redfin 1076: wland's IPA handoff: write 1 after IP0/PAS/SMMU (kernel meminit), 2 after SMP2P ipa=3 (kernel QMI); reads the state");
+	(void)nami_kpi_sysctl_add_proc("net", "ipa_state", NAMI_SYSCTL_RD, "I", NULL, 0, sysctl_ipa_state,
+	    "redfin 1076: 0 off, 1 hw up, 2 QMI handshake, 3 ready (INIT_COMPLETE + DPM open); negative = failed step");
+	(void)nami_kpi_sysctl_add_proc("net", "ipa_drv", NAMI_SYSCTL_RD, "I", NULL, 0, sysctl_ipa_drv,
+	    "redfin 1076: INIT_DRIVER 1 accepted, -1 refused/unanswered, 0 not yet");
+	(void)nami_kpi_sysctl_add_proc("net", "ipa_arm", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_ipa_arm,
+	    "redfin 1076: data plane stage (0 idle, 1 armed, 2 running); write 1 = arm (as the first packet does)");
+	(void)nami_kpi_sysctl_add_uint("net", "ipa_join_s", NAMI_SYSCTL_RW, &join_s,
+	    "redfin 1076: RX join this many s after arming (wland p2join=40; 0 = only the EE1 trigger)");
+	(void)nami_kpi_sysctl_add_int("net", "ipa_ee1", NAMI_SYSCTL_RW, &use_ee1,
+	    "redfin 1076: 1 = also join when the modem's EE1 ch 7 has been started 5 s (reads one EE1 register; default 0)");
+	(void)nami_kpi_sysctl_add_uint("net", "pdp_keep", NAMI_SYSCTL_RW, &keep_s,
+	    "redfin 1076: keep-alive gateway echo period in s (wland p2keep=3; 0 off, max 30)");
+	(void)nami_kpi_sysctl_add_int("net", "pdp_keep_sleep", NAMI_SYSCTL_RW, &keep_sleep_stop,
+	    "PWR-22: 1 (default) = no keep-alive after a system sleep until iOS sends a packet, 0 = keep sending");
+	(void)nami_kpi_sysctl_add_uint("net", "pdp_keepidle", NAMI_SYSCTL_RW, &keepidle_s,
+	    "redfin 1076: keep-alive only within this many s of the last iOS packet (wland p2keepidle=120)");
+	(void)nami_kpi_sysctl_add_uint("net", "pdp_poll_us", NAMI_SYSCTL_RW, &poll_us,
+	    "redfin 1076: ring poll period while the data plane runs (us, >= 500; wland's loop: 1000)");
+	(void)nami_kpi_sysctl_add_proc("net", "pdp_irq", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_pdp_irq,
+	    "redfin 1076: 0 = polled kernel thread (the only mode in this patch; 1 is refused)");
+	(void)nami_kpi_sysctl_add_proc("net", "pdp_gw", NAMI_SYSCTL_RW, "A", NULL, 0, sysctl_pdp_gw,
+	    "redfin 1076: the call's IPv4 gateway for the keep-alive (a.b.c.d; sweet_ipa_call's per-mux value wins)");
+	(void)nami_kpi_sysctl_add_proc("net", "ipa_stats", NAMI_SYSCTL_RD, "A", NULL, 0, sysctl_ipa_stats,
+	    "redfin 1076: kernel IPA data path state and counters");
+	(void)nami_kpi_sysctl_add_int("net", "ipa_qtime", NAMI_SYSCTL_RW, &ipa_qtime_en,
+	    "redfin 1430: 1 (default) = run downstream ipa_cfg_qtime() at IPA hw init so WDS Stop Network / airplane LPM survive (boot-arg sweetipaqtime=0 disables)");
+	(void)nami_kpi_sysctl_add_uint("net", "ipa_hw_ver", NAMI_SYSCTL_RD, &ipa_hw_ver_probed,
+	    "SYS-15: probed IPA COMP_HW_VERSION register value");
+}
 
 #include "nami_sleep.h"
 #include "nami_startup.h"

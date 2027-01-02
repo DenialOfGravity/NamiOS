@@ -38,23 +38,20 @@
  */
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <kern/clock.h>
-#include <kern/locks.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <libkern/libkern.h>
-#include <libkern/OSAtomic.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
-#include <vm/memory_types.h>
 #include <miscfs/devfs/devfs.h>
 #include <pexpert/pexpert.h>
 #include <sys/conf.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
-#include <sys/redwood_audio.h>
+#include "nami_redwood_audio.h"
+#include "nami_kpi.h"
 
-extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
@@ -67,7 +64,7 @@ void sweet_mic_status(void);
 static void
 sleep_ms(uint32_t ms)
 {
-	delay_for_interval(ms, NSEC_PER_MSEC);
+	nami_kpi_sleep_ms(ms);
 }
 
 static uint64_t
@@ -85,7 +82,6 @@ now_us(void)
 #include "nami_qcom_audio_cfg.h"
 #include "nami_audio.h"
 #include "nami_tlmm.h"
-#include "nami_kpi.h"
 
 static struct nami_qcom_audio_cfg mic_acfg;
 static bool mic_acfg_ok;
@@ -161,7 +157,7 @@ pins_on(void)
 			return;
 		}
 		if (mic_lpi_va == 0) {
-			mic_lpi_va = ml_io_map((vm_offset_t)(lpi_pa + 0x1000ULL * tx->pin_first), 0x1000u * cnt);
+			mic_lpi_va = nami_kpi_io_map(lpi_pa + 0x1000ULL * tx->pin_first, 0x1000u * cnt, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 			if (mic_lpi_va == 0) {
 				return;
 			}
@@ -319,17 +315,17 @@ mic_events(uint8_t service, __unused uint16_t port, uint32_t opcode, uint32_t to
 	}
 	if (opcode == ASM_DATA_EVENT_READ_DONE_V2) {
 		if (length < 24 || payload[0] != 0) {
-			OSIncrementAtomic((volatile SInt32 *)&read_errors);
+			__atomic_fetch_add(&read_errors, 1u, __ATOMIC_RELAXED);
 		}
 		read_sizes[token & 0x3fffffffu] = length >= 24 ? payload[4] : 0;
-		OSIncrementAtomic((volatile SInt32 *)&reads_done);
-		OSBitOrAtomic(1u << (token & 31), &read_ready);
+		__atomic_fetch_add(&reads_done, 1u, __ATOMIC_RELAXED);
+		__atomic_fetch_or(&read_ready, 1u << (token & 31), __ATOMIC_RELEASE);
 		return true;
 	}
 	if (opcode == APR_BASIC_RSP_RESULT) {
-		OSIncrementAtomic((volatile SInt32 *)&read_errors);
+		__atomic_fetch_add(&read_errors, 1u, __ATOMIC_RELAXED);
 		read_sizes[token & 0x3fffffffu] = 0;
-		OSBitOrAtomic(1u << (token & 31), &read_ready);
+		__atomic_fetch_or(&read_ready, 1u << (token & 31), __ATOMIC_RELEASE);
 		return true;
 	}
 	return false;
@@ -583,8 +579,7 @@ gain_apply(void)
 }
 static uint32_t record_secs;
 static int mic_wake;
-static LCK_GRP_DECLARE(mic_lock_group, "sweet-mic");
-static LCK_MTX_DECLARE(read_lock, &mic_lock_group);
+static nami_kpi_mtx_t read_lock;
 
 static void
 ring_put(const int16_t *samples, uint32_t count)
@@ -626,7 +621,7 @@ mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	if (uio_resid(uio) < 2) {
 		return 0;
 	}
-	lck_mtx_lock(&read_lock);
+	nami_kpi_mtx_lock(read_lock);
 	written = __atomic_load_n(&ring_written, __ATOMIC_ACQUIRE);
 	want = (uint64_t)uio_resid(uio) / 2;
 	avail = written - ring_read;
@@ -637,7 +632,7 @@ mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	}
 	if (!ring_primed) {
 		if (avail < RING_KEEP) {
-			lck_mtx_unlock(&read_lock);
+			nami_kpi_mtx_unlock(read_lock);
 			return 0;
 		}
 		ring_primed = true;
@@ -655,7 +650,7 @@ mic_dev_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		want -= n;
 		avail -= n;
 	}
-	lck_mtx_unlock(&read_lock);
+	nami_kpi_mtx_unlock(read_lock);
 	return error;
 }
 
@@ -707,7 +702,7 @@ sweet_mic_kernel_read(int16_t *out, uint32_t frames)
 	if (out == NULL || frames == 0 || !running) {
 		return 0;
 	}
-	lck_mtx_lock(&read_lock);
+	nami_kpi_mtx_lock(read_lock);
 	written = __atomic_load_n(&ring_written, __ATOMIC_ACQUIRE);
 	want = frames;
 	avail = written - ring_read;
@@ -718,7 +713,7 @@ sweet_mic_kernel_read(int16_t *out, uint32_t frames)
 	}
 	if (!ring_primed) {
 		if (avail < RING_KEEP) {
-			lck_mtx_unlock(&read_lock);
+			nami_kpi_mtx_unlock(read_lock);
 			return 0;
 		}
 		ring_primed = true;
@@ -737,7 +732,7 @@ sweet_mic_kernel_read(int16_t *out, uint32_t frames)
 		want -= n;
 		avail -= n;
 	}
-	lck_mtx_unlock(&read_lock);
+	nami_kpi_mtx_unlock(read_lock);
 	return copied;
 }
 
@@ -857,7 +852,7 @@ listen(void)
 			sleep_ms(4);
 			continue;
 		}
-		OSBitAndAtomic(~(1u << next), &read_ready);
+		__atomic_fetch_and(&read_ready, ~(1u << next), __ATOMIC_ACQ_REL);
 		gain_apply();   /* 1086 */
 		{
 			int16_t *samples = (int16_t *)(mic_memory + 4096u * next);
@@ -1072,6 +1067,9 @@ static const struct nami_mic_ops sweet_mic_ops = {
 static void
 sweet_mic_register_hooks(void)
 {
+	if (read_lock == NULL) {
+		read_lock = nami_kpi_mtx_alloc("sweet-mic");
+	}
 	nami_audio_register_mic(&sweet_mic_ops);
 }
 NAMI_STARTUP_ENTRY(NAMI_PHASE_GRAPHICS, "mic_hooks", sweet_mic_register_hooks);

@@ -100,7 +100,7 @@ case $REF in *.bundle/*) REPO_URL=$P/${REF%%.bundle/*}.bundle; REF=${REF#*.bundl
 (
 	flock -w 120 7 || die "mirror fetch lock timeout"
 	[ -d "$MIRROR" ] || git init -q --bare "$MIRROR"
-	git -C "$MIRROR" fetch -q "$REPO_URL" "+$REF:refs/lb/$SLOT_TAG" || die "cannot fetch $REF"
+	git -C "$MIRROR" fetch -q "$REPO_URL" "+$REF:refs/lb/$SLOT_TAG" || die "cannot fetch $REF from $REPO_URL"
 ) 7>"$SRC/ios27-redfin.mirror.lock" || exit 1
 SHA=$(git -C "$MIRROR" rev-parse "refs/lb/$SLOT_TAG")
 [ -d "$R/.git" ] || git clone -q --shared --no-checkout "$MIRROR" "$R"
@@ -108,7 +108,7 @@ git -C "$R" fetch -q "$MIRROR" "$SHA" && git -C "$R" checkout -q -f "$SHA" && gi
 SAFE=$(echo "$REF" | tr '/' '_')
 OUT=$P/builds/$T/$SAFE-${SHA:0:10}${LB_SUFFIX:-}	# LB_SUFFIX: a second build of the same commit (e.g. -public)
 mkdir -p "$OUT"
-say "$T at $REF = $SHA -> ${OUT#$P/}"
+say "$T at $REF = $SHA (from $REPO_URL) -> ${OUT#$P/}"
 stamp() {
 	{ echo "source $SHA"; echo "ref $REF"; echo "target $T"; echo "built $(date -Is) on $(hostname) in $(( $(date +%s) - START )) s"
 	  echo "host $(grep PRETTY /etc/os-release | cut -d= -f2) $(uname -r)"

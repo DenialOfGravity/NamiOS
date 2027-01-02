@@ -16,8 +16,9 @@
 #                             cycle exp mon-start mon-stop netlog-start netlog-stop reload attach net net-use build-apt
 #
 # Who did what, and what runs (2026-11-30, HK-05 2026-12-06; tools/agent/phonelog.py + palock.py):
-#   pa27 start TASK [--agent NAME] [--model M] [--effort E] [--exclusive [--ttl S]] [--force]
-#                             register active session for TASK (concurrent by default; --exclusive takes a short full lock)
+#   pa27 start TASK [--agent NAME] [--model M] [--effort E] [--host-only] [--exclusive [--ttl S]] [--force]
+#                             register active session for TASK (concurrent by default; --host-only registers without
+#                             blocking on another session's exclusive phone lease; --exclusive takes a short full lock)
 #   pa27 end [TASK]             end session (and release any lease)     pa27 holder   active sessions, leases & locks
 #   pa27 run [--class shared|daemon:NAME|screen|perf|reboot] [--task T] [--wait S] -- CMD...
 #                             run CMD (or a quoted shell pipeline) holding only that resource lock for CMD's duration
@@ -1343,12 +1344,23 @@ case $act in
 			ios16) echo "WRONG OS: iOS 16 (Darwin $_r) — use ~/bin/pa or RAM-boot iOS 27 (ufsroot=ios27)";;
 			*) echo "unknown (phone not reachable over SSH)";;
 		esac;;
-	start)	local resume= nowt= a2=()
-		for x in "$@"; do case $x in --resume) resume=1;; --no-worktree) nowt=1;; *) a2+=("$x");; esac; done
+	start)	local resume= nowt= start_task= skip_val= a2=()
+		for x in "$@"; do
+			if [ -n "$skip_val" ]; then
+				a2+=("$x"); skip_val=; continue
+			fi
+			case $x in
+			--resume) resume=1;;
+			--no-worktree) nowt=1;;
+			--agent|--model|--effort|--ttl) a2+=("$x"); skip_val=1;;
+			-*) a2+=("$x");;
+			*) [ -z "$start_task" ] && start_task=$x; a2+=("$x");;
+			esac
+		done
 		PF="$P" P="$P" python3 -I "$T/phonelog.py" start "${a2[@]}" || return
-		[ -n "$nowt" ] || PF="$P" P="$P" python3 -I "$T/track.py" worktree "${a2[0]}" || true
-		PF="$P" P="$P" python3 -I "$T/track.py" learnings --task "${a2[0]}" 2>/dev/null || true	# HK-09
-		if [ -n "$resume" ]; then PF="$P" P="$P" python3 -I "$T/track.py" resume "${a2[0]}"; fi;;
+		[ -n "$nowt" ] || [ -z "$start_task" ] || PF="$P" P="$P" python3 -I "$T/track.py" worktree "$start_task" || true
+		[ -z "$start_task" ] || PF="$P" P="$P" python3 -I "$T/track.py" learnings --task "$start_task" 2>/dev/null || true	# HK-09
+		if [ -n "$resume" ] && [ -n "$start_task" ]; then PF="$P" P="$P" python3 -I "$T/track.py" resume "$start_task"; fi;;
 	end|note|log|holder|flashed|approve) PF="$P" P="$P" python3 -I "$T/phonelog.py" "$act" "$@";;
 	run) pa_run_scoped "$@";;
 	lease) PF="$P" P="$P" python3 -I "$T/palock.py" lease "$@";;

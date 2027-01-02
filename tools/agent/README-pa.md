@@ -56,7 +56,8 @@ one action; this file has the details that don't fit there. All scripts of the r
   - `pa27 lock`: **retired in HK-05** (use automatic resource locks, `pa27 run --class ...`, or `pa27 lease acquire`).
 - Locks (`HK-05`, `tools/agent/palock.py`, `/tmp/pa-locks/`): ordered resource-scoped `flock`s (`train`, `perf`,
   `screen`, `state`, `daemon-<name>`, `pmem-klog`, plus crash-safe `want-train`/`want-perf` barriers). `pa27 start TASK`
-  registers a concurrent session (`pa27 start TASK --exclusive` or `pa27 lease acquire` for temporary exclusive control);
+  registers a concurrent session (`pa27 start TASK --host-only` registers without blocking on an active exclusive phone
+  lease; `pa27 start TASK --exclusive` or `pa27 lease acquire` for temporary exclusive control);
   `pa27 run --class ... -- CMD` holds a resource lock across multi-step sequences; `pa27 overlay`, `pa27 train`, and `pa27 test`
   let multiple agents deploy overlays/trains and capture partitioned test outputs simultaneously.
 - Journal and checked boots (phonelog.py): `pa27 log`, `pa27 note`, `pa27 flashed`; `pa27 boot`/`cycle` verify the kernel by

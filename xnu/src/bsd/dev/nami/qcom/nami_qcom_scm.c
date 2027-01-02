@@ -15,12 +15,9 @@
 #include <sys/systm.h>
 #include <sys/sysctl.h>
 #include <kern/clock.h>
-#include <kern/locks.h>
 #include <libkern/libkern.h>
 #include <machine/machine_routines.h>
-#include <arm/cpu_number.h>
-#include <os/atomic_private.h>
-#include "nami_sysctl.h"
+#include <stdatomic.h>
 #include "nami_kpi.h"
 #include "nami_log.h"
 #include "nami_pmem.h"
@@ -33,13 +30,13 @@ extern boolean_t preemption_enabled(void);
 #define QCOM_TZ_SLOW_US         500000ull
 #define QCOM_TZ_WAIT_US         20000ull
 
-static LCK_GRP_DECLARE(qcom_scm_grp, "nami_qcom_scm");
-static LCK_MTX_DECLARE(qcom_scm_lock, &qcom_scm_grp);
+static nami_kpi_mtx_t qcom_scm_lock;
 static struct {
-	uint64_t calls, resumes, waited, max_wait_us, max_call_us, unlocked, abandoned;
+	uint64_t calls, resumes, waited, max_wait_us, max_call_us;
+	_Atomic uint64_t unlocked, abandoned;
 	uint64_t max_wait_fn, max_wait_for, max_call_fn;
 } qcom_scm_stat;
-static uint64_t qcom_scm_now; /* Function ID currently holding qcom_scm_lock (0 = none) */
+static _Atomic uint64_t qcom_scm_now; /* Function ID currently holding qcom_scm_lock (0 = none) */
 
 static uint64_t
 qcom_scm_us(uint64_t since)
@@ -64,14 +61,15 @@ nami_qcom_scm_call(uint64_t x[8])
 	uint64_t fn = req[0], arg = req[2];
 	uint64_t resumes = 0, waited = 0, warned = 0, took, t0;
 	bool irqs = ml_get_interrupts_enabled();
-	bool locked = irqs && preemption_enabled() && !panic_active();
+	nami_kpi_mtx_t mtx = qcom_scm_lock;
+	bool locked = irqs && preemption_enabled() && !nami_kpi_panic_active() && mtx != NULL;
 	bool gave_up = false;
 
-	if (locked && !lck_mtx_try_lock(&qcom_scm_lock)) {
-		uint64_t other = os_atomic_load(&qcom_scm_now, relaxed);
+	if (locked && !nami_kpi_mtx_trylock(mtx)) {
+		uint64_t other = atomic_load_explicit(&qcom_scm_now, memory_order_relaxed);
 
 		t0 = mach_absolute_time();
-		lck_mtx_lock(&qcom_scm_lock);
+		nami_kpi_mtx_lock(mtx);
 		waited = qcom_scm_us(t0);
 		qcom_scm_stat.waited++;
 		if (waited > qcom_scm_stat.max_wait_us) {
@@ -84,9 +82,9 @@ nami_qcom_scm_call(uint64_t x[8])
 		}
 	}
 	if (locked) {
-		os_atomic_store(&qcom_scm_now, fn, relaxed);
+		atomic_store_explicit(&qcom_scm_now, fn, memory_order_relaxed);
 		if (qcom_scm_loud(fn)) {
-			printf("SWEET TZ: > %llx(%llx) cpu %d\n", fn, arg, cpu_number());
+			printf("SWEET TZ: > %llx(%llx) cpu %d\n", fn, arg, nami_kpi_cpu_number());
 			nami_log_kick();
 		}
 	}
@@ -94,7 +92,7 @@ nami_qcom_scm_call(uint64_t x[8])
 	uint64_t cur[8];
 	memcpy(cur, req, sizeof(cur));
 	struct nami_smccc_res res;
-	int cpu = cpu_number();
+	int cpu = nami_kpi_cpu_number();
 	t0 = mach_absolute_time();
 	for (;;) {
 		nami_kpi_smccc_call(cur[0], cur[1], cur[2], cur[3],
@@ -127,10 +125,10 @@ nami_qcom_scm_call(uint64_t x[8])
 			qcom_scm_stat.max_call_us = took;
 			qcom_scm_stat.max_call_fn = fn;
 		}
-		os_atomic_store(&qcom_scm_now, 0, relaxed);
-		lck_mtx_unlock(&qcom_scm_lock);
+		atomic_store_explicit(&qcom_scm_now, 0, memory_order_relaxed);
+		nami_kpi_mtx_unlock(mtx);
 	} else {
-		os_atomic_inc(&qcom_scm_stat.unlocked, relaxed);
+		(void)atomic_fetch_add_explicit(&qcom_scm_stat.unlocked, 1, memory_order_relaxed);
 		printf("SWEET TZ: %llx(%llx) cpu %d called without the lock (irqs %d)\n", fn, arg, cpu, irqs);
 	}
 
@@ -140,7 +138,7 @@ nami_qcom_scm_call(uint64_t x[8])
 	x[3] = res.a3;
 
 	if (gave_up) {
-		os_atomic_inc(&qcom_scm_stat.abandoned, relaxed);
+		(void)atomic_fetch_add_explicit(&qcom_scm_stat.abandoned, 1, memory_order_relaxed);
 		printf("SWEET TZ: %llx(%llx) cpu %d ABANDONED after %llu us, %llu resumes, interrupts off\n",
 		    fn, arg, cpu, took, resumes);
 	} else if (qcom_scm_loud(fn) || took >= QCOM_TZ_SLOW_US) {
@@ -150,7 +148,7 @@ nami_qcom_scm_call(uint64_t x[8])
 }
 
 static int
-sysctl_qcom_tz SYSCTL_HANDLER_ARGS
+sysctl_qcom_tz(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
 #pragma unused(oidp, arg1, arg2)
 	char line[320];
@@ -161,7 +159,9 @@ sysctl_qcom_tz SYSCTL_HANDLER_ARGS
 	    qcom_scm_stat.calls, qcom_scm_stat.resumes, qcom_scm_stat.waited,
 	    qcom_scm_stat.max_wait_us, qcom_scm_stat.max_wait_fn, qcom_scm_stat.max_wait_for,
 	    qcom_scm_stat.max_call_us, qcom_scm_stat.max_call_fn,
-	    qcom_scm_stat.unlocked, qcom_scm_stat.abandoned, qcom_scm_now);
+	    atomic_load_explicit(&qcom_scm_stat.unlocked, memory_order_relaxed),
+	    atomic_load_explicit(&qcom_scm_stat.abandoned, memory_order_relaxed),
+	    atomic_load_explicit(&qcom_scm_now, memory_order_relaxed));
 	return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 
@@ -173,10 +173,11 @@ static const struct nami_scm_ops qcom_scm_ops = {
 static void
 nami_qcom_scm_startup(void)
 {
+	qcom_scm_lock = nami_kpi_mtx_alloc("nami_qcom_scm");
 	(void)nami_scm_register(&qcom_scm_ops);
 	(void)nami_kpi_sysctl_add_proc("debug", "tz", NAMI_SYSCTL_RD, "A", NULL, 0, sysctl_qcom_tz,
 	    "KRN-15: TrustZone SCM calls: count, resumes, waits for the lock, longest call");
 }
-NAMI_STARTUP_ENTRY(NAMI_PHASE_PLATFORM, "qcom-scm", nami_qcom_scm_startup);
+NAMI_STARTUP_ENTRY(NAMI_PHASE_BUS, "qcom-scm", nami_qcom_scm_startup);
 
 #endif /* ARM64_BOARD_CONFIG_NAMI */

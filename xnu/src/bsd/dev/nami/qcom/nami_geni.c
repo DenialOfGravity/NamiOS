@@ -22,16 +22,15 @@
 #include <sys/systm.h>
 #include <sys/errno.h>
 #include <kern/clock.h>
-#include <kern/locks.h>
 #include <libkern/libkern.h>
 #include <machine/machine_routines.h>
 #include <pexpert/arm64/nami_board.h>
 #include "nami_bus.h"
 #include "nami_fdt.h"
+#include "nami_kpi.h"
 #include "nami_startup.h"
 #include "nami_tlmm.h"
 #include "nami_geni.h"
-extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #else
 #include <stdbool.h>
 #include <stddef.h>
@@ -833,9 +832,9 @@ struct nami_geni_bus {
 	char          name_buf[32];
 	const char   *name;
 	unsigned      proto;
-	vm_offset_t   se;
-	lck_mtx_t     mtx;
-	bool          mtx_inited;
+	vm_offset_t    se;
+	nami_kpi_mtx_t mtx;
+	bool           mtx_inited;
 	bool          ready;
 	bool          dead;
 	uint32_t      khz;
@@ -847,8 +846,7 @@ struct nami_geni_bus {
 	unsigned      nfilters;
 };
 
-static LCK_GRP_DECLARE(geni_grp, "nami_geni");
-static LCK_MTX_DECLARE(geni_pool_mtx, &geni_grp);
+static nami_kpi_mtx_t geni_pool_mtx;
 static struct nami_geni_bus geni_buses[GENI_MAX_BUSES];
 static unsigned geni_bus_n;
 static vm_offset_t geni_gcc_va;
@@ -864,7 +862,7 @@ geni_gcc_map(void)
 	if (!nami_soc_pa(NAMI_PA_GCC, &gcc_pa)) {
 		return 0;
 	}
-	va = ml_io_map((vm_offset_t)gcc_pa, 0x60000);
+	va = nami_kpi_io_map(gcc_pa, 0x60000, NAMI_IO_MAP_DEVICE);
 	if (va != 0) {
 		__atomic_store_n(&geni_gcc_va, va, __ATOMIC_RELEASE);
 	}
@@ -878,7 +876,7 @@ geni_wait_clear(vm_offset_t base, uint32_t off, uint32_t mask, unsigned loops)
 		if (!(nami_geni_rd(base, off) & mask)) {
 			return true;
 		}
-		delay(1);
+		nami_kpi_delay_us(1);
 	}
 	return false;
 }
@@ -890,7 +888,7 @@ nami_geni_se_wait(vm_offset_t se_va, uint32_t off, uint32_t mask, bool set, unsi
 		if (!!(nami_geni_rd(se_va, off) & mask) == set) {
 			return true;
 		}
-		delay(10);
+		nami_kpi_delay_us(10);
 	}
 	return false;
 }
@@ -954,8 +952,8 @@ nami_geni_se_probe(uint64_t se_pa, uint64_t wrap_pa, unsigned want_proto,
 	if (!se_pa || !out) {
 		return false;
 	}
-	vm_offset_t se = ml_io_map((vm_offset_t)se_pa, 0x4000);
-	vm_offset_t wrap = wrap_pa ? ml_io_map((vm_offset_t)wrap_pa, 0x1000) : 0;
+	vm_offset_t se = nami_kpi_io_map(se_pa, 0x4000, NAMI_IO_MAP_DEVICE);
+	vm_offset_t wrap = wrap_pa ? nami_kpi_io_map(wrap_pa, 0x1000, NAMI_IO_MAP_DEVICE) : 0;
 	if (!se || (wrap_pa && !wrap)) {
 		printf("NAMI GENI (%s): MMIO mapping failed\n", tag ? tag : "?");
 		return false;
@@ -1029,7 +1027,7 @@ nami_geni_se_cancel_abort_s(vm_offset_t se)
 static struct nami_geni_bus *
 geni_bus_find_or_alloc(uint64_t se_pa, const char *name, unsigned proto)
 {
-	lck_mtx_lock(&geni_pool_mtx);
+	nami_kpi_mtx_lock(geni_pool_mtx);
 	for (unsigned i = 0; i < geni_bus_n; ++i) {
 		if (geni_buses[i].se_pa == se_pa) {
 			struct nami_geni_bus *b = &geni_buses[i];
@@ -1038,12 +1036,12 @@ geni_bus_find_or_alloc(uint64_t se_pa, const char *name, unsigned proto)
 				geni_copy_cstr(b->name_buf, sizeof(b->name_buf), name);
 				b->name = b->name_buf;
 			}
-			lck_mtx_unlock(&geni_pool_mtx);
+			nami_kpi_mtx_unlock(geni_pool_mtx);
 			return b;
 		}
 	}
 	if (geni_bus_n >= GENI_MAX_BUSES) {
-		lck_mtx_unlock(&geni_pool_mtx);
+		nami_kpi_mtx_unlock(geni_pool_mtx);
 		printf("NAMI GENI: bus pool full (%u)\n", GENI_MAX_BUSES);
 		return NULL;
 	}
@@ -1053,9 +1051,9 @@ geni_bus_find_or_alloc(uint64_t se_pa, const char *name, unsigned proto)
 	geni_copy_cstr(b->name_buf, sizeof(b->name_buf), name ? name : "geni");
 	b->name = b->name_buf;
 	b->proto = proto;
-	lck_mtx_init(&b->mtx, &geni_grp, LCK_ATTR_NULL);
+	b->mtx = nami_kpi_mtx_alloc("nami_geni_bus");
 	b->mtx_inited = true;
-	lck_mtx_unlock(&geni_pool_mtx);
+	nami_kpi_mtx_unlock(geni_pool_mtx);
 	return b;
 }
 
@@ -1084,7 +1082,7 @@ geni_abort_locked(struct nami_geni_bus *b)
 			done = true;
 			break;
 		}
-		delay(1);
+		nami_kpi_delay_us(1);
 	}
 	for (unsigned i = 0; i < 64 && (nami_geni_rd(b->se, NAMI_GENI_RX_FIFO_STATUS) & 0x1ffffffu); ++i) {
 		(void)nami_geni_rd(b->se, NAMI_GENI_RX_FIFO);
@@ -1108,20 +1106,20 @@ nami_geni_i2c_open(const struct nami_geni_i2c_cfg *cfg)
 	if (!b) {
 		return NULL;
 	}
-	lck_mtx_lock(&b->mtx);
+	nami_kpi_mtx_lock(b->mtx);
 	if (b->ready) {
-		lck_mtx_unlock(&b->mtx);
+		nami_kpi_mtx_unlock(b->mtx);
 		return b;
 	}
 	if (b->dead) {
-		lck_mtx_unlock(&b->mtx);
+		nami_kpi_mtx_unlock(b->mtx);
 		return NULL;
 	}
 	if (!nami_geni_clocks_enable(&cfg->clk, b->name)) {
 		if (cfg->latch_fail) {
 			b->dead = true;
 		}
-		lck_mtx_unlock(&b->mtx);
+		nami_kpi_mtx_unlock(b->mtx);
 		return NULL;
 	}
 	unsigned sda_func = cfg->pin_sda_func ? cfg->pin_sda_func : cfg->pin_func;
@@ -1137,7 +1135,7 @@ nami_geni_i2c_open(const struct nami_geni_i2c_cfg *cfg)
 		if (cfg->latch_fail) {
 			b->dead = true;
 		}
-		lck_mtx_unlock(&b->mtx);
+		nami_kpi_mtx_unlock(b->mtx);
 		return NULL;
 	}
 	b->se = info.se_va;
@@ -1148,7 +1146,7 @@ nami_geni_i2c_open(const struct nami_geni_i2c_cfg *cfg)
 		if (cfg->latch_fail) {
 			b->dead = true;
 		}
-		lck_mtx_unlock(&b->mtx);
+		nami_kpi_mtx_unlock(b->mtx);
 		return NULL;
 	}
 	nami_geni_se_fifo_common_init(b->se);
@@ -1174,7 +1172,7 @@ nami_geni_i2c_open(const struct nami_geni_i2c_cfg *cfg)
 	    b->name, b->ready ? "ready" : "FAILED", b->khz, info.fw_rev, b->tx_depth, b->rx_depth,
 	    cfg->pin_sda, cfg->pin_scl, sda_func, scl_func);
 	bool ok = b->ready;
-	lck_mtx_unlock(&b->mtx);
+	nami_kpi_mtx_unlock(b->mtx);
 	return ok ? b : NULL;
 }
 
@@ -1198,24 +1196,24 @@ nami_geni_i2c_set_filter(struct nami_geni_bus *b, uint8_t addr, nami_geni_i2c_tx
 	if (!b) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&b->mtx);
+	nami_kpi_mtx_lock(b->mtx);
 	for (unsigned i = 0; i < b->nfilters; ++i) {
 		if (b->filters[i].addr == addr) {
 			b->filters[i].fn = fn;
 			b->filters[i].required = (fn != NULL);
-			lck_mtx_unlock(&b->mtx);
+			nami_kpi_mtx_unlock(b->mtx);
 			return 0;
 		}
 	}
 	if (b->nfilters >= GENI_MAX_FILTERS) {
-		lck_mtx_unlock(&b->mtx);
+		nami_kpi_mtx_unlock(b->mtx);
 		return ENOSPC;
 	}
 	b->filters[b->nfilters].addr = addr;
 	b->filters[b->nfilters].fn = fn;
 	b->filters[b->nfilters].required = (fn != NULL);
 	b->nfilters++;
-	lck_mtx_unlock(&b->mtx);
+	nami_kpi_mtx_unlock(b->mtx);
 	return 0;
 }
 
@@ -1248,13 +1246,13 @@ nami_geni_i2c_set_khz(struct nami_geni_bus *b, uint32_t khz)
 	if (!b || (khz != 100u && khz != 400u)) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&b->mtx);
+	nami_kpi_mtx_lock(b->mtx);
 	if (b->ready && !b->dead && b->se != 0 && geni_wait_clear(b->se, NAMI_GENI_STATUS, NAMI_GENI_M_ACTIVE, 5000)) {
 		geni_i2c_apply_khz_locked(b, khz);
 	} else {
 		b->khz = khz;
 	}
-	lck_mtx_unlock(&b->mtx);
+	nami_kpi_mtx_unlock(b->mtx);
 	return 0;
 }
 
@@ -1299,7 +1297,7 @@ geni_i2c_msg_locked(struct nami_geni_bus *b, uint8_t addr, const uint8_t *tx, un
 		if (irq & GENI_I2C_ERRORS) {
 			err = (irq & GENI_I2C_NACK) ? ENXIO : EIO;
 			for (unsigned j = 0; j < 5000 && !(irq & NAMI_GENI_CMD_DONE); ++j) {
-				delay(1);
+				nami_kpi_delay_us(1);
 				irq = nami_geni_rd(b->se, NAMI_GENI_M_IRQ_STATUS);
 			}
 			if ((irq & NAMI_GENI_CMD_DONE) && !(nami_geni_rd(b->se, NAMI_GENI_STATUS) & NAMI_GENI_M_ACTIVE)) {
@@ -1340,7 +1338,7 @@ geni_i2c_msg_locked(struct nami_geni_bus *b, uint8_t addr, const uint8_t *tx, un
 		}
 		nami_geni_wr(b->se, NAMI_GENI_M_IRQ_CLEAR,
 		    irq & (NAMI_GENI_RX_WM_IRQ | NAMI_GENI_RX_LAST_IRQ | NAMI_GENI_TX_WM_IRQ));
-		delay(1);
+		nami_kpi_delay_us(1);
 	}
 	geni_abort_locked(b);
 	return err;
@@ -1353,13 +1351,13 @@ nami_geni_i2c_xfer(struct nami_geni_bus *b, uint8_t addr, const uint8_t *tx, uns
 	if (!b || (!nt && !nr) || nt > 64u || nr > 64u) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&b->mtx);
+	nami_kpi_mtx_lock(b->mtx);
 	if (!b->ready || b->dead) {
-		lck_mtx_unlock(&b->mtx);
+		nami_kpi_mtx_unlock(b->mtx);
 		return ENXIO;
 	}
 	if (nt && !geni_i2c_tx_check_locked(b, addr, tx, nt)) {
-		lck_mtx_unlock(&b->mtx);
+		nami_kpi_mtx_unlock(b->mtx);
 		return EPERM;
 	}
 	int err = 0;
@@ -1369,7 +1367,7 @@ nami_geni_i2c_xfer(struct nami_geni_bus *b, uint8_t addr, const uint8_t *tx, uns
 	if (!err && nr) {
 		err = geni_i2c_msg_locked(b, addr, NULL, 0, rx, nr, false);
 	}
-	lck_mtx_unlock(&b->mtx);
+	nami_kpi_mtx_unlock(b->mtx);
 	return err;
 }
 
@@ -1385,18 +1383,18 @@ nami_geni_spi_open(const struct nami_geni_spi_cfg *cfg)
 	if (!b) {
 		return NULL;
 	}
-	lck_mtx_lock(&b->mtx);
+	nami_kpi_mtx_lock(b->mtx);
 	if (b->ready) {
-		lck_mtx_unlock(&b->mtx);
+		nami_kpi_mtx_unlock(b->mtx);
 		return b;
 	}
 	if (b->dead) {
-		lck_mtx_unlock(&b->mtx);
+		nami_kpi_mtx_unlock(b->mtx);
 		return NULL;
 	}
 	if (!nami_geni_clocks_enable(&cfg->clk, b->name)) {
 		b->dead = true;
-		lck_mtx_unlock(&b->mtx);
+		nami_kpi_mtx_unlock(b->mtx);
 		return NULL;
 	}
 	for (unsigned i = 0; i < cfg->npins && i < 4u; ++i) {
@@ -1407,7 +1405,7 @@ nami_geni_spi_open(const struct nami_geni_spi_cfg *cfg)
 	if (!nami_geni_se_probe(cfg->se_pa, 0, NAMI_GENI_PROTO_SPI, b->name, &info) ||
 	    info.tx_depth < 4u || info.rx_depth < 4u) {
 		b->dead = true;
-		lck_mtx_unlock(&b->mtx);
+		nami_kpi_mtx_unlock(b->mtx);
 		return NULL;
 	}
 	b->se = info.se_va;
@@ -1417,7 +1415,7 @@ nami_geni_spi_open(const struct nami_geni_spi_cfg *cfg)
 	if (nami_geni_rd(b->se, NAMI_GENI_STATUS) & 0x1001u) {
 		printf("NAMI GENI (%s): SPI SE busy\n", b->name);
 		b->dead = true;
-		lck_mtx_unlock(&b->mtx);
+		nami_kpi_mtx_unlock(b->mtx);
 		return NULL;
 	}
 	nami_geni_se_fifo_common_init(b->se);
@@ -1452,13 +1450,13 @@ nami_geni_spi_open(const struct nami_geni_spi_cfg *cfg)
 	    (nami_geni_rd(b->se, NAMI_GENI_RX_FIFO_STATUS) & 0x1ffffffu)) {
 		printf("NAMI GENI (%s): inherited SPI FIFO data\n", b->name);
 		b->dead = true;
-		lck_mtx_unlock(&b->mtx);
+		nami_kpi_mtx_unlock(b->mtx);
 		return NULL;
 	}
 	b->ready = true;
 	printf("NAMI GENI (%s): SPI ready (fw=%#x fifo=%u words div=%u npins=%u)\n",
 	    b->name, info.fw_rev, b->fifo_words, div, cfg->npins);
-	lck_mtx_unlock(&b->mtx);
+	nami_kpi_mtx_unlock(b->mtx);
 	return b;
 }
 
@@ -1479,14 +1477,14 @@ nami_geni_spi_xfer_duplex(struct nami_geni_bus *b, const uint8_t *tx, uint8_t *r
 	bool do_tx = (tx != NULL);
 	bool do_rx = (rx != NULL);
 	unsigned total_words = (unsigned)((len + 3u) / 4u);
-	lck_mtx_lock(&b->mtx);
+	nami_kpi_mtx_lock(b->mtx);
 	if (!b->ready || b->dead) {
-		lck_mtx_unlock(&b->mtx);
+		nami_kpi_mtx_unlock(b->mtx);
 		return EIO;
 	}
 	if (!geni_wait_clear(b->se, NAMI_GENI_STATUS, NAMI_GENI_M_ACTIVE, 5000)) {
 		b->dead = true;
-		lck_mtx_unlock(&b->mtx);
+		nami_kpi_mtx_unlock(b->mtx);
 		return EBUSY;
 	}
 	unsigned tx_words_sent = 0;
@@ -1542,7 +1540,7 @@ nami_geni_spi_xfer_duplex(struct nami_geni_bus *b, const uint8_t *tx, uint8_t *r
 			}
 			nami_geni_wr(b->se, NAMI_GENI_M_IRQ_CLEAR, irq);
 			if ((!do_tx || tx_words_sent == total_words) && (!do_rx || got == len)) {
-				lck_mtx_unlock(&b->mtx);
+				nami_kpi_mtx_unlock(b->mtx);
 				return 0;
 			}
 			if (do_rx && got < len) {
@@ -1552,14 +1550,14 @@ nami_geni_spi_xfer_duplex(struct nami_geni_bus *b, const uint8_t *tx, uint8_t *r
 		}
 		nami_geni_wr(b->se, NAMI_GENI_M_IRQ_CLEAR,
 		    irq & (NAMI_GENI_RX_WM_IRQ | NAMI_GENI_RX_LAST_IRQ | NAMI_GENI_TX_WM_IRQ));
-		delay(1);
+		nami_kpi_delay_us(1);
 	}
 	printf("NAMI GENI (%s): SPI xfer op=%u len=%zu txw=%u/%u got=%zu irq=%#x status=%#x\n",
 	    b->name, op, len, tx_words_sent, total_words, got,
 	    nami_geni_rd(b->se, NAMI_GENI_M_IRQ_STATUS),
 	    nami_geni_rd(b->se, NAMI_GENI_STATUS));
 	geni_abort_locked(b);
-	lck_mtx_unlock(&b->mtx);
+	nami_kpi_mtx_unlock(b->mtx);
 	return EIO;
 }
 
@@ -1716,22 +1714,22 @@ nami_geni_uart_register(nami_pa_id_t se_id, const struct nami_geni_uart_ops *ops
 	if (ops == NULL) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&geni_pool_mtx);
+	nami_kpi_mtx_lock(geni_pool_mtx);
 	for (unsigned i = 0; i < geni_uart_n; i++) {
 		if (geni_uarts[i].se_id == se_id) {
 			geni_uarts[i].ops = ops;
-			lck_mtx_unlock(&geni_pool_mtx);
+			nami_kpi_mtx_unlock(geni_pool_mtx);
 			return 0;
 		}
 	}
 	if (geni_uart_n >= GENI_MAX_UARTS) {
-		lck_mtx_unlock(&geni_pool_mtx);
+		nami_kpi_mtx_unlock(geni_pool_mtx);
 		return ENOMEM;
 	}
 	geni_uarts[geni_uart_n].se_id = se_id;
 	geni_uarts[geni_uart_n].ops = ops;
 	geni_uart_n++;
-	lck_mtx_unlock(&geni_pool_mtx);
+	nami_kpi_mtx_unlock(geni_pool_mtx);
 	return 0;
 }
 
@@ -1742,15 +1740,15 @@ nami_geni_uart_get(nami_pa_id_t se_id)
 	if (!nami_soc_pa(se_id, &se_pa) || se_pa == 0) {
 		return NULL;
 	}
-	lck_mtx_lock(&geni_pool_mtx);
+	nami_kpi_mtx_lock(geni_pool_mtx);
 	for (unsigned i = 0; i < geni_uart_n; i++) {
 		if (geni_uarts[i].se_id == se_id) {
 			const struct nami_geni_uart_ops *ops = geni_uarts[i].ops;
-			lck_mtx_unlock(&geni_pool_mtx);
+			nami_kpi_mtx_unlock(geni_pool_mtx);
 			return ops;
 		}
 	}
-	lck_mtx_unlock(&geni_pool_mtx);
+	nami_kpi_mtx_unlock(geni_pool_mtx);
 	if (se_id == NAMI_PA_BT_UART_SE) {
 		return &geni_btuart_default_ops;
 	}
@@ -1772,19 +1770,19 @@ geni_bus_i2c_xfer(void *bus_ptr, uint16_t addr, const struct nami_i2c_msg *msgs,
 	if (!b || addr > 0x7fu || !msgs || nmsgs == 0) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&b->mtx);
+	nami_kpi_mtx_lock(b->mtx);
 	if (!b->ready || b->dead) {
-		lck_mtx_unlock(&b->mtx);
+		nami_kpi_mtx_unlock(b->mtx);
 		return ENXIO;
 	}
 	for (unsigned i = 0; i < nmsgs; ++i) {
 		if (msgs[i].len == 0 || msgs[i].len > 64u || msgs[i].buf == NULL) {
-			lck_mtx_unlock(&b->mtx);
+			nami_kpi_mtx_unlock(b->mtx);
 			return EINVAL;
 		}
 		if (!(msgs[i].flags & NAMI_I2C_M_RD)) {
 			if (!geni_i2c_tx_check_locked(b, (uint8_t)addr, msgs[i].buf, msgs[i].len)) {
-				lck_mtx_unlock(&b->mtx);
+				nami_kpi_mtx_unlock(b->mtx);
 				return EPERM;
 			}
 		}
@@ -1799,7 +1797,7 @@ geni_bus_i2c_xfer(void *bus_ptr, uint16_t addr, const struct nami_i2c_msg *msgs,
 			err = geni_i2c_msg_locked(b, (uint8_t)addr, msgs[i].buf, msgs[i].len, NULL, 0, stretch);
 		}
 	}
-	lck_mtx_unlock(&b->mtx);
+	nami_kpi_mtx_unlock(b->mtx);
 	return err;
 }
 
@@ -1902,7 +1900,7 @@ geni_find_uart_by_pa(uint64_t ctrl_pa)
 		return NULL;
 	}
 	const struct nami_geni_uart_ops *found = NULL;
-	lck_mtx_lock(&geni_pool_mtx);
+	nami_kpi_mtx_lock(geni_pool_mtx);
 	for (unsigned i = 0; i < geni_uart_n; i++) {
 		uint64_t se_pa = 0;
 		if (nami_soc_pa(geni_uarts[i].se_id, &se_pa) && se_pa == ctrl_pa) {
@@ -1910,7 +1908,7 @@ geni_find_uart_by_pa(uint64_t ctrl_pa)
 			break;
 		}
 	}
-	lck_mtx_unlock(&geni_pool_mtx);
+	nami_kpi_mtx_unlock(geni_pool_mtx);
 	if (found != NULL) {
 		return found;
 	}
@@ -2106,6 +2104,7 @@ static const struct nami_uart_ops qcom_geni_uart_ops = {
 static void
 nami_geni_bus_startup(void)
 {
+	geni_pool_mtx = nami_kpi_mtx_alloc("nami_geni");
 	(void)nami_i2c_register(&qcom_geni_i2c_ops);
 	(void)nami_spi_register(&qcom_geni_spi_ops);
 	(void)nami_uart_register(&qcom_geni_uart_ops);

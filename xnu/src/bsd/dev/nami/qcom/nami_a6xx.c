@@ -10,7 +10,7 @@
 #include <sys/systm.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
-#include <pexpert/device_tree.h>
+#include "nami_kpi.h"
 #else
 #include <string.h>
 #endif
@@ -195,11 +195,11 @@ static uint32_t a6_detect_chip_id(const char **src_out)
 		}
 	}
 #ifdef KERNEL
-	DTEntry board = NULL;
-	if (SecureDTLookupEntry(NULL, "/chosen/nami-board", &board) == kSuccess && board != NULL) {
+	{
 		const void *prop = NULL;
-		unsigned int sz = 0;
-		if (SecureDTGetProperty(board, "gpu-chip-id", &prop, &sz) == kSuccess && prop && sz == sizeof(uint32_t)) {
+		uint32_t sz = 0;
+		if (nami_kpi_adt_get_prop("/chosen/nami-board", "gpu-chip-id", &prop, &sz) &&
+		    prop != NULL && sz == sizeof(uint32_t)) {
 			memcpy(&cid, prop, sizeof(cid));
 			if (cid != 0) {
 				*src_out = "adt:gpu-chip-id";
@@ -230,12 +230,10 @@ static void a6_resolve_fw_names(const struct nami_a6xx_profile *chip)
 	a6_str_copy(a6_fw_zap_b02, sizeof(a6_fw_zap_b02), chip->zap_b02);
 
 #ifdef KERNEL
-	DTEntry board = NULL;
-	if (SecureDTLookupEntry(NULL, "/chosen/nami-board", &board) != kSuccess || board == NULL)
-		return;
 	const void *prop = NULL;
-	unsigned int sz = 0;
-	if (SecureDTGetProperty(board, "gpu-boot-files", &prop, &sz) == kSuccess && prop && sz > 0) {
+	uint32_t sz = 0;
+	if (nami_kpi_adt_get_prop("/chosen/nami-board", "gpu-boot-files", &prop, &sz) &&
+	    prop != NULL && sz > 0) {
 		const char *p = (const char *)prop;
 		unsigned int pos = 0;
 		while (pos < sz) {
@@ -266,7 +264,8 @@ static void a6_resolve_fw_names(const struct nami_a6xx_profile *chip)
 		{ "gpu-zap-b02", a6_fw_zap_b02, sizeof(a6_fw_zap_b02) },
 	};
 	for (unsigned i = 0; i < sizeof(ov) / sizeof(ov[0]); i++) {
-		if (SecureDTGetProperty(board, ov[i].prop, &prop, &sz) == kSuccess && prop && sz > 1) {
+		if (nami_kpi_adt_get_prop("/chosen/nami-board", ov[i].prop, &prop, &sz) &&
+		    prop != NULL && sz > 1) {
 			char tmp[A6_FW_NAME_MAX];
 			size_t n = sz < sizeof(tmp) ? sz : sizeof(tmp) - 1;
 			memcpy(tmp, prop, n);

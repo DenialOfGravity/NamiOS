@@ -20,7 +20,6 @@
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/errno.h>
-#include <kern/locks.h>
 #include <libkern/libkern.h>
 #include <machine/machine_routines.h>
 #include <pexpert/arm64/nami_board.h>
@@ -29,7 +28,6 @@
 #include "nami_startup.h"
 #include "nami_tlmm.h"
 #include "nami_stall.h"
-extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #include "nami_kpi.h"
 /* Uses nami_kpi_irq_* from core/nami_kpi.h (SYS-43). */
 #else
@@ -720,8 +718,7 @@ nami_tlmm_host_used_fdt_reg_names(void)
 
 #ifdef KERNEL
 
-static LCK_GRP_DECLARE(tlmm_grp, "nami_tlmm");
-static LCK_MTX_DECLARE(tlmm_mtx, &tlmm_grp);
+static nami_kpi_mtx_t tlmm_mtx;
 
 static vm_offset_t tlmm_pin_va[TLMM_MAX_PINS];
 static uint64_t tlmm_pin_pa_cache[TLMM_MAX_PINS];
@@ -748,10 +745,10 @@ nami_tlmm_init(void)
 	if (__atomic_load_n(&tlmm_ready, __ATOMIC_ACQUIRE)) {
 		return true;
 	}
-	lck_mtx_lock(&tlmm_mtx);
+	nami_kpi_mtx_lock(tlmm_mtx);
 	tlmm_probe_locked();
 	bool ok = tlmm_ready;
-	lck_mtx_unlock(&tlmm_mtx);
+	nami_kpi_mtx_unlock(tlmm_mtx);
 	return ok;
 }
 
@@ -768,19 +765,19 @@ tlmm_pin_va_get(unsigned pin, bool may_map)
 	if (!nami_tlmm_init()) {
 		return 0;
 	}
-	lck_mtx_lock(&tlmm_mtx);
+	nami_kpi_mtx_lock(tlmm_mtx);
 	va = tlmm_pin_va[pin];
 	if (va == 0) {
 		uint64_t pa = tlmm_compute_pin_pa(pin);
 		if (pa != 0) {
-			va = ml_io_map((vm_offset_t)pa, TLMM_PIN_STRIDE);
+			va = nami_kpi_io_map(pa, TLMM_PIN_STRIDE, NAMI_IO_MAP_DEVICE);
 			if (va != 0) {
 				tlmm_pin_pa_cache[pin] = pa;
 				__atomic_store_n(&tlmm_pin_va[pin], va, __ATOMIC_RELEASE);
 			}
 		}
 	}
-	lck_mtx_unlock(&tlmm_mtx);
+	nami_kpi_mtx_unlock(tlmm_mtx);
 	return va;
 }
 
@@ -994,11 +991,11 @@ nami_tlmm_irq_register(unsigned pin, nami_tlmm_irq_fn_t fn, void *arg)
 	if (!fn || !nami_tlmm_pin_ready(pin)) {
 		return false;
 	}
-	lck_mtx_lock(&tlmm_mtx);
+	nami_kpi_mtx_lock(tlmm_mtx);
 	for (unsigned i = 0; i < tlmm_handler_n; i++) {
 		if (tlmm_handlers[i].active && tlmm_handlers[i].pin == pin && tlmm_handlers[i].fn == fn) {
 			tlmm_handlers[i].arg = arg;
-			lck_mtx_unlock(&tlmm_mtx);
+			nami_kpi_mtx_unlock(tlmm_mtx);
 			return true;
 		}
 	}
@@ -1010,7 +1007,7 @@ nami_tlmm_irq_register(unsigned pin, nami_tlmm_irq_fn_t fn, void *arg)
 		}
 	}
 	if (idx >= TLMM_MAX_HANDLERS) {
-		lck_mtx_unlock(&tlmm_mtx);
+		nami_kpi_mtx_unlock(tlmm_mtx);
 		printf("NAMI TLMM: IRQ handler table full (%u)\n", TLMM_MAX_HANDLERS);
 		return false;
 	}
@@ -1023,7 +1020,7 @@ nami_tlmm_irq_register(unsigned pin, nami_tlmm_irq_fn_t fn, void *arg)
 	if (idx == tlmm_handler_n) {
 		__atomic_store_n(&tlmm_handler_n, idx + 1u, __ATOMIC_RELEASE);
 	}
-	lck_mtx_unlock(&tlmm_mtx);
+	nami_kpi_mtx_unlock(tlmm_mtx);
 	return true;
 }
 
@@ -1033,7 +1030,7 @@ nami_tlmm_summary_attach(void)
 	if (!nami_tlmm_init()) {
 		return false;
 	}
-	lck_mtx_lock(&tlmm_mtx);
+	nami_kpi_mtx_lock(tlmm_mtx);
 	if (!tlmm_summary_attached) {
 		if (tlmm_summary_intid != 0) {
 			tlmm_summary_attached = (nami_kpi_irq_attach(tlmm_summary_intid, NAMI_IRQ_LEVEL_HIGH,
@@ -1041,7 +1038,7 @@ nami_tlmm_summary_attach(void)
 		}
 	}
 	bool ok = tlmm_summary_attached;
-	lck_mtx_unlock(&tlmm_mtx);
+	nami_kpi_mtx_unlock(tlmm_mtx);
 	return ok;
 }
 
@@ -1114,7 +1111,7 @@ tlmm_bus_irq_attach(__unused void *ctx, uint32_t pin, uint32_t trigger_flags,
 	uint32_t trig = trigger_flags & NAMI_GPIO_IRQ_TRIGGER_MASK;
 	bool start_masked = (trigger_flags & NAMI_GPIO_IRQ_START_MASKED) != 0;
 
-	lck_mtx_lock(&tlmm_mtx);
+	nami_kpi_mtx_lock(tlmm_mtx);
 	unsigned idx = tlmm_handler_n;
 	bool found = false;
 	for (unsigned i = 0; i < tlmm_handler_n; i++) {
@@ -1133,7 +1130,7 @@ tlmm_bus_irq_attach(__unused void *ctx, uint32_t pin, uint32_t trigger_flags,
 		}
 	}
 	if (idx >= TLMM_MAX_HANDLERS) {
-		lck_mtx_unlock(&tlmm_mtx);
+		nami_kpi_mtx_unlock(tlmm_mtx);
 		printf("NAMI TLMM: IRQ handler table full (%u)\n", TLMM_MAX_HANDLERS);
 		return ENOSPC;
 	}
@@ -1156,7 +1153,7 @@ tlmm_bus_irq_attach(__unused void *ctx, uint32_t pin, uint32_t trigger_flags,
 	if (!start_masked) {
 		nami_gpio_irq_enable(pin, true);
 	}
-	lck_mtx_unlock(&tlmm_mtx);
+	nami_kpi_mtx_unlock(tlmm_mtx);
 	return 0;
 }
 
@@ -1166,7 +1163,7 @@ tlmm_bus_irq_detach(__unused void *ctx, uint32_t pin)
 	if (!nami_tlmm_pin_ready(pin)) {
 		return ENODEV;
 	}
-	lck_mtx_lock(&tlmm_mtx);
+	nami_kpi_mtx_lock(tlmm_mtx);
 	bool found = false;
 	for (unsigned i = 0; i < tlmm_handler_n; i++) {
 		if (tlmm_handlers[i].active && tlmm_handlers[i].pin == pin && tlmm_handlers[i].bus_fn != NULL) {
@@ -1186,7 +1183,7 @@ tlmm_bus_irq_detach(__unused void *ctx, uint32_t pin)
 			break;
 		}
 	}
-	lck_mtx_unlock(&tlmm_mtx);
+	nami_kpi_mtx_unlock(tlmm_mtx);
 	return found ? 0 : ENOENT;
 }
 
@@ -1245,6 +1242,7 @@ static const struct nami_gpio_ops qcom_tlmm_gpio_ops = {
 static void
 nami_tlmm_bus_startup(void)
 {
+	tlmm_mtx = nami_kpi_mtx_alloc("nami_tlmm");
 	(void)nami_gpio_register(&qcom_tlmm_gpio_ops);
 }
 NAMI_STARTUP_ENTRY(NAMI_PHASE_BUS, "qcom-tlmm-bus", nami_tlmm_bus_startup);

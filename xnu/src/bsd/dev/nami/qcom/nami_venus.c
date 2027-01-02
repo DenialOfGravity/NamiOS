@@ -23,23 +23,15 @@
 #include <sys/fcntl.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
-#include "nami_sysctl.h"
 #include <sys/uio.h>
 #include <sys/vnode.h>
-#include <sys/vnode_internal.h>
 #include <sys/mount.h>
 #include <kern/clock.h>
-#include <kern/kalloc.h>
-#include <kern/locks.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
-#include <vm/pmap.h>
-#include <vm/vm_kern.h>
-#include <vm/vm_kern_xnu.h>
-#include <arm/caches_internal.h>
 #include "nami_stall.h"
 #include "nami_venus_abi.h"
 #include "nami_fdt.h"
@@ -50,10 +42,10 @@
 /* External XNU / SWEET helpers */
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
-extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 #include "nami_qcom_soc.h"
 #include "nami_iommu.h"
 #include "nami_surface.h"
+#include "nami_kpi.h"
 
 static inline nami_iommu_domain_t *
 sv_iommu_dom(void)
@@ -83,25 +75,7 @@ static uint32_t sv_in_kb       = 1024;  /* decoder input buffer floor in KB */
 static uint32_t sv_tick_ms     = 4;     /* HFI poll tick while session active */
 static uint32_t sv_pc_skip_max = 10;    /* max consecutive PC_PREP skips before full down */
 
-SYSCTL_UINT(_nami_cam, OID_AUTO, venus_pc_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &sv_pc_ms, 0,
-    "KMV-01: Venus power collapse idle delay in ms (0=off, default 1500)");
-SYSCTL_UINT(_nami_cam, OID_AUTO, venus_idle_s, CTLFLAG_RW | CTLFLAG_LOCKED, &sv_idle_s, 0,
-    "KMV-01: Venus full PAS shutdown idle delay in s (0=collapse only)");
-SYSCTL_UINT(_nami_cam, OID_AUTO, venus_debug, CTLFLAG_RW | CTLFLAG_LOCKED, &sv_debug_mask, 0,
-    "KMV-01: Venus firmware HFI debug mask (default 0x18)");
-SYSCTL_INT(_nami_cam, OID_AUTO, venus_verbose, CTLFLAG_RW | CTLFLAG_LOCKED, &sv_verbose, 0,
-    "KMV-01: Venus verbose kernel logging (0/1)");
-SYSCTL_INT(_nami_cam, OID_AUTO, venus_bus, CTLFLAG_RW | CTLFLAG_LOCKED, &sv_bus_on, 0,
-    "KMV-01: Venus RPMh BCM client-4 bus voting (0/1, default 1)");
-SYSCTL_INT(_nami_cam, OID_AUTO, venus_hevc10, CTLFLAG_RW | CTLFLAG_LOCKED, &sv_hevc10_on, 0,
-    "DSP-10: Venus 10-bit HEVC Main10 P010 decode (0/1, default 1)");
-SYSCTL_INT(_nami_cam, OID_AUTO, venus_dec_order, CTLFLAG_RW | CTLFLAG_LOCKED, &sv_dec_order, 0,
-    "SYS-04: Venus HFI_OUTPUT_ORDER_DECODE for low-latency VT/WebKit lockstep (0=display, 1=decode, default 1)");
-SYSCTL_INT(_nami_cam, OID_AUTO, venus_work_mode, CTLFLAG_RW | CTLFLAG_LOCKED, &sv_work_mode, 0,
-    "SYS-04: Venus decode work mode override (0=auto, 1=WORK_MODE_1, 2=WORK_MODE_2)");
-
 /* ---- Hardware addresses & constants (loaded from nami_soc_pa() in sv_map_mmio) ---- */
-#include "nami_kpi.h"
 static uint64_t sv_pa_gcc, sv_pa_efuse, sv_pa_core, sv_pa_vcc;
 static uint64_t sv_pa_smmu, sv_pa_tbu, sv_pa_cmddb, sv_pa_fw;
 static uint64_t sv_pa_qblk, sv_pa_smmu_tbl, sv_pa_np_slot;
@@ -414,8 +388,7 @@ struct sv_hevc_sps {
 	int profile, compat, chroma, depth_y, depth_c;
 };
 
-static LCK_GRP_DECLARE(sv_lck_grp, "sweet_venus");
-static LCK_MTX_DECLARE(sv_lock, &sv_lck_grp);
+static nami_kpi_mtx_t sv_lock;
 
 static struct sv_client sv_cl[SV_MAXCL];
 static int              sv_worker_wq;
@@ -544,7 +517,7 @@ sv_sleep_ms(uint32_t ms)
 	if (!ms) {
 		return;
 	}
-	delay_for_interval(ms, NSEC_PER_MSEC);
+	nami_kpi_sleep_ms(ms);
 }
 
 static uint32_t
@@ -1259,16 +1232,15 @@ sv_hyp_assign_vm(uint64_t pa, uint64_t len, const uint32_t *src, int nsrc,
 		return -EINVAL;
 	}
 	vm_offset_t sva = 0;
-	if (nami_kpi_kmem_alloc_contig(kernel_map, &sva, PAGE_SIZE, PAGE_MASK, 0, 0,
-	    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+	if (nami_kpi_alloc_contig(&sva, PAGE_SIZE, PAGE_MASK, 0,
+	    NAMI_CONTIG_DATA | NAMI_CONTIG_ZERO) != KERN_SUCCESS) {
 		return -ENOMEM;
 	}
-	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)sva);
-	if (!pn) {
-		kmem_free_external(kernel_map, sva, PAGE_SIZE);
+	uint64_t t = nami_kpi_kvtophys(sva);
+	if (!t) {
+		nami_kpi_kmem_free(sva, PAGE_SIZE);
 		return -ENOMEM;
 	}
-	uint64_t t = ptoa_64(pn);
 	uint8_t *vp = (uint8_t *)sva;
 	uint64_t mem[2] = { pa, len };
 	struct { uint32_t vm, perm; uint64_t ctx; uint32_t ctx_size, pad; } d[4];
@@ -1282,10 +1254,10 @@ sv_hyp_assign_vm(uint64_t pa, uint64_t len, const uint32_t *src, int nsrc,
 	memcpy(vp + 64, src, 4ULL * (uint64_t)nsrc);
 	memcpy(vp + 128, d, sizeof(d[0]) * (uint64_t)ndst);
 	memcpy(vp + 512, ext, sizeof(ext));
-	flush_dcache64((addr64_t)t, PAGE_SIZE, TRUE);
+	nami_kpi_dcache_op(t, PAGE_SIZE, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
 	uint64_t x[8] = { SV_SCM_HYP_ASSIGN, 0x1117ULL, t, sizeof(mem), t + 64ULL, t + 512ULL, 0, 0 };
 	nami_qcom_scm_call(x);
-	kmem_free_external(kernel_map, sva, PAGE_SIZE);
+	nami_kpi_kmem_free(sva, PAGE_SIZE);
 	return x[0] == 0 ? 0 : -EIO;
 }
 
@@ -1315,7 +1287,7 @@ sv_np_unassign(void)
 		}
 	}
 	if (sv.np_tbl_va && !sv.np_tbl_assigned) {
-		kmem_free_external(kernel_map, sv.np_tbl_va, PAGE_SIZE);
+		nami_kpi_kmem_free(sv.np_tbl_va, PAGE_SIZE);
 		sv.np_tbl_va = 0;
 		sv.np_tbl_pa = 0;
 	}
@@ -1353,18 +1325,17 @@ sv_np_persist(uint32_t size, uint32_t iova)
 	sv.np_assigned = true;
 
 	vm_offset_t tva = 0;
-	if (nami_kpi_kmem_alloc_contig(kernel_map, &tva, PAGE_SIZE, PAGE_MASK, 0, 0,
-	    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+	if (nami_kpi_alloc_contig(&tva, PAGE_SIZE, PAGE_MASK, 0,
+	    NAMI_CONTIG_DATA | NAMI_CONTIG_ZERO) != KERN_SUCCESS) {
 		sv_np_unassign();
 		return 0;
 	}
-	ppnum_t pn = pmap_find_phys(kernel_pmap, (addr64_t)tva);
-	if (!pn) {
-		kmem_free_external(kernel_map, tva, PAGE_SIZE);
+	uint64_t tpa = nami_kpi_kvtophys(tva);
+	if (!tpa) {
+		nami_kpi_kmem_free(tva, PAGE_SIZE);
 		sv_np_unassign();
 		return 0;
 	}
-	uint64_t tpa = ptoa_64(pn);
 	uint64_t *l1 = (uint64_t *)(tva);
 	uint64_t *l2 = (uint64_t *)(tva + 0x1000);
 	uint64_t *l3 = (uint64_t *)(tva + 0x2000);
@@ -1373,7 +1344,7 @@ sv_np_persist(uint32_t size, uint32_t iova)
 	for (uint64_t o = 0; o < len; o += 0x1000ULL) {
 		l3[((iova + o) >> 12) & 0x1ffu] = (pa + o) | SV_R_PAGE;
 	}
-	flush_dcache64((addr64_t)tpa, 3 * 0x1000u, TRUE);
+	nami_kpi_dcache_op(tpa, 3 * 0x1000u, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
 	sv.np_tbl_va = tva;
 	sv.np_tbl_pa = tpa;
 
@@ -1521,7 +1492,7 @@ sv_branch_off(uint32_t pa, const char *name, int voted)
 {
 	(void)sv_upd(pa, SV_CBCR_EN, 0, name);
 	if (voted) {
-		delay(10);
+		nami_kpi_delay_us(10);
 	} else {
 		(void)sv_poll_reg(pa, SV_CLK_OFF, SV_CLK_OFF, 100);
 	}
@@ -1761,10 +1732,10 @@ sv_video_set_state(int st)
 static uint8_t *
 sv_vfs_read_all(const char *path, size_t max_len, size_t *len_out)
 {
-	if (rootvnode == NULLVP) {
+	if (!nami_kpi_rootfs_ready()) {
 		return NULL;
 	}
-	vfs_context_t ctx = vfs_context_kernel();
+	vfs_context_t ctx = nami_kpi_vfs_context_kernel();
 	vnode_t vp = NULLVP;
 	if (vnode_lookup(path, 0, &vp, ctx) != 0) {
 		return NULL;
@@ -1777,7 +1748,7 @@ sv_vfs_read_all(const char *path, size_t max_len, size_t *len_out)
 		return NULL;
 	}
 	size_t sz = (size_t)va.va_data_size;
-	uint8_t *buf = kalloc_data(sz, Z_WAITOK);
+	uint8_t *buf = nami_kpi_alloc(sz);
 	if (!buf) {
 		vnode_put(vp);
 		return NULL;
@@ -1787,7 +1758,7 @@ sv_vfs_read_all(const char *path, size_t max_len, size_t *len_out)
 	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
 	vnode_put(vp);
 	if (err != 0 || resid != 0) {
-		kfree_data(buf, sz);
+		nami_kpi_free(buf, sz);
 		return NULL;
 	}
 	*len_out = sz;
@@ -1797,10 +1768,10 @@ sv_vfs_read_all(const char *path, size_t max_len, size_t *len_out)
 static bool
 sv_vfs_exists(const char *path)
 {
-	if (rootvnode == NULLVP) {
+	if (!nami_kpi_rootfs_ready()) {
 		return false;
 	}
-	vfs_context_t ctx = vfs_context_kernel();
+	vfs_context_t ctx = nami_kpi_vfs_context_kernel();
 	vnode_t vp = NULLVP;
 	if (vnode_lookup(path, 0, &vp, ctx) != 0) {
 		return false;
@@ -1851,13 +1822,13 @@ sv_fw_boot(void)
 	uint8_t *mdt = sv_vfs_read_all(path, 256 * 1024, &mdt_len);
 	if (!mdt || mdt_len < 52 || memcmp(mdt, "\x7f""ELF\x01\x01\x01", 7) != 0) {
 		SV_SAY("bad %s\n", path);
-		if (mdt) kfree_data(mdt, mdt_len);
+		if (mdt) nami_kpi_free(mdt, mdt_len);
 		return -EINVAL;
 	}
 	uint32_t phoff = sv_u32(mdt + 28);
 	uint16_t phent = sv_u16(mdt + 42), phnum = sv_u16(mdt + 44);
 	if (phent != 32 || phnum == 0 || phnum > 32 || phoff + 32u * phnum > mdt_len) {
-		kfree_data(mdt, mdt_len);
+		nami_kpi_free(mdt, mdt_len);
 		return -EINVAL;
 	}
 	struct sv_elf32_ph ph[32];
@@ -1884,7 +1855,7 @@ sv_fw_boot(void)
 	}
 	if (hash_idx < 0 || lo >= hi || hi - lo > SV_FW_SZ) {
 		SV_SAY("bad venus.mdt phdrs (hash=%d span=0x%llx)\n", hash_idx, hi > lo ? hi - lo : 0ULL);
-		kfree_data(mdt, mdt_len);
+		nami_kpi_free(mdt, mdt_len);
 		return -EINVAL;
 	}
 
@@ -1901,8 +1872,8 @@ sv_fw_boot(void)
 		hseg = sv_vfs_read_all(path, 256 * 1024, &hseg_len);
 		if (!hseg || hseg_len < hash_sz) {
 			SV_SAY("missing hash segment %s\n", path);
-			if (hseg) kfree_data(hseg, hseg_len);
-			kfree_data(mdt, mdt_len);
+			if (hseg) nami_kpi_free(hseg, hseg_len);
+			nami_kpi_free(mdt, mdt_len);
 			return -ENOENT;
 		}
 		hash_ptr = hseg;
@@ -1910,36 +1881,35 @@ sv_fw_boot(void)
 	size_t meta_len = hdr_sz + hash_sz;
 	size_t meta_alloc = (meta_len + PAGE_MASK) & ~(size_t)PAGE_MASK;
 	vm_offset_t meta_va = 0;
-	if (nami_kpi_kmem_alloc_contig(kernel_map, &meta_va, meta_alloc, PAGE_MASK, 0, 0,
-	    KMA_DATA | KMA_ZERO, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
-		if (hseg) kfree_data(hseg, hseg_len);
-		kfree_data(mdt, mdt_len);
+	if (nami_kpi_alloc_contig(&meta_va, meta_alloc, PAGE_MASK, 0,
+	    NAMI_CONTIG_DATA | NAMI_CONTIG_ZERO) != KERN_SUCCESS) {
+		if (hseg) nami_kpi_free(hseg, hseg_len);
+		nami_kpi_free(mdt, mdt_len);
 		return -ENOMEM;
 	}
 	memcpy((void *)meta_va, mdt, hdr_sz);
 	memcpy((uint8_t *)meta_va + hdr_sz, hash_ptr, hash_sz);
-	ppnum_t meta_pn = pmap_find_phys(kernel_pmap, (addr64_t)meta_va);
-	uint64_t meta_pa = ptoa_64(meta_pn);
-	flush_dcache64((addr64_t)meta_pa, (unsigned)meta_alloc, TRUE);
-	if (hseg) kfree_data(hseg, hseg_len);
-	kfree_data(mdt, mdt_len);
+	uint64_t meta_pa = nami_kpi_kvtophys(meta_va);
+	nami_kpi_dcache_op(meta_pa, meta_alloc, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
+	if (hseg) nami_kpi_free(hseg, hseg_len);
+	nami_kpi_free(mdt, mdt_len);
 
 	/* SMMU window bank before auth_and_reset */
 	if (sv_smmu_window_setup() != 0) {
-		kmem_free_external(kernel_map, meta_va, meta_alloc);
+		nami_kpi_kmem_free(meta_va, meta_alloc);
 		return -EIO;
 	}
 	/* clock_config_on_enable_vpu5 */
 	if (sv_wr(SV_WRAP_CGCDIS, 0, "CPU_CGC_DIS") != 0 ||
 	    sv_wr(SV_WRAP_CLKCFG, 0, "CPU_CLOCK_CONFIG") != 0) {
-		kmem_free_external(kernel_map, meta_va, meta_alloc);
+		nami_kpi_kmem_free(meta_va, meta_alloc);
 		return -EIO;
 	}
 
 	uint64_t r1 = 0;
 	(void)sv_scm_pil(7, 1, SV_PAS_VENUS, 0, 0, &r1);
 	int64_t rc = sv_scm_pil(1, 2 | (2ULL << 6), SV_PAS_VENUS, meta_pa, 0, &r1);
-	kmem_free_external(kernel_map, meta_va, meta_alloc);
+	nami_kpi_kmem_free(meta_va, meta_alloc);
 	if (rc || r1) {
 		SV_SAY("PAS init_image failed (%lld/0x%llx)\n", (long long)rc, r1);
 		return -EIO;
@@ -1972,7 +1942,7 @@ sv_fw_boot(void)
 			uint8_t *seg = sv_vfs_read_all(path, SV_FW_SZ, &sl);
 			if (!seg || sl < ph[i].filesz) {
 				SV_SAY("missing/short segment %s\n", path);
-				if (seg) kfree_data(seg, sl);
+				if (seg) nami_kpi_free(seg, sl);
 				return -ENOENT;
 			}
 			uint32_t words = ph[i].filesz / 4u;
@@ -1986,7 +1956,7 @@ sv_fw_boot(void)
 				memcpy(&tail, seg + words * 4u, ph[i].filesz & 3u);
 				dst[words] = tail;
 			}
-			kfree_data(seg, sl);
+			nami_kpi_free(seg, sl);
 			total += ph[i].filesz;
 		}
 		uint32_t z0 = (ph[i].filesz + 3u) / 4u;
@@ -2474,11 +2444,11 @@ sv_send_msg(int cid, struct sweet_venus_msg *m, uint8_t *owned_payload, uint32_t
 	m->magic = SV_MAGIC;
 	m->version = SV_PROTO_VERSION;
 	m->len = payload_len;
-	lck_mtx_lock(&sv_lock);
+	nami_kpi_mtx_lock(sv_lock);
 	if (cid < 0 || cid >= SV_MAXCL || !sv_cl[cid].used || sv_cl[cid].closing) {
-		lck_mtx_unlock(&sv_lock);
+		nami_kpi_mtx_unlock(sv_lock);
 		if (owned_payload && payload_len) {
-			kfree_data(owned_payload, payload_len);
+			nami_kpi_free(owned_payload, payload_len);
 		}
 		return;
 	}
@@ -2491,9 +2461,9 @@ sv_send_msg(int cid, struct sweet_venus_msg *m, uint8_t *owned_payload, uint32_t
 		}
 		wakeup(&c->rxq);
 		wakeup(&c->tx_pending);
-		lck_mtx_unlock(&sv_lock);
+		nami_kpi_mtx_unlock(sv_lock);
 		if (owned_payload && payload_len) {
-			kfree_data(owned_payload, payload_len);
+			nami_kpi_free(owned_payload, payload_len);
 		}
 		return;
 	}
@@ -2503,7 +2473,7 @@ sv_send_msg(int cid, struct sweet_venus_msg *m, uint8_t *owned_payload, uint32_t
 	c->rxq[tail].data_len = payload_len;
 	c->rx_count++;
 	wakeup(&c->rxq);
-	lck_mtx_unlock(&sv_lock);
+	nami_kpi_mtx_unlock(sv_lock);
 }
 
 static void
@@ -3099,7 +3069,7 @@ sv_dec_frame_out(struct sv_vbuf *b, const uint32_t *f)
 		if (need > b->size || nami_iommu_sync(sv_iommu_dom(), b->iova, 0ULL, need, NAMI_IOMMU_SYNC_FROM_DEVICE) != 0) {
 			return;
 		}
-		payload = kalloc_data(need, Z_WAITOK);
+		payload = nami_kpi_alloc(need);
 		if (!payload) {
 			return;
 		}
@@ -3478,7 +3448,7 @@ sv_enc_pkt(int n)
 		if (len && b && (uint64_t)off + len <= b->size) {
 			uint32_t need = sv_align_up(off + len, 4u);
 			if (nami_iommu_sync(sv_iommu_dom(), b->iova, 0ULL, need, NAMI_IOMMU_SYNC_FROM_DEVICE) == 0) {
-				uint8_t *out = kalloc_data(len, Z_WAITOK);
+				uint8_t *out = nami_kpi_alloc(len);
 				if (out) {
 					memcpy(out, b->kva + off, len);
 					struct sweet_venus_msg m;
@@ -3851,7 +3821,7 @@ sv_sess_end(const char *why)
 	nami_iommu_reset(sv_iommu_dom(), "session end");
 	sv.nin = sv.ndpb = sv.nopb = sv.nintl = 0;
 	sv.n_placed = 0;
-	lck_mtx_lock(&sv_lock);
+	nami_kpi_mtx_lock(sv_lock);
 	sv.owner = -1;
 	sv.sess = SV_S_NONE;
 	sv.sess_enc = false;
@@ -3861,7 +3831,7 @@ sv_sess_end(const char *why)
 		sv_cl[old_owner].owner_drop_pending = false;
 		wakeup(&sv_cl[old_owner].owner_drop_pending);
 	}
-	lck_mtx_unlock(&sv_lock);
+	nami_kpi_mtx_unlock(sv_lock);
 	if (down_needed || sv.fw_dead || sv.gate_failed) {
 		sv_hw_down(sv.fw_dead ? "firmware dead" : sv.gate_failed ? "clock/GDSC stop" : "session close failed");
 	}
@@ -4195,7 +4165,7 @@ sv_worker_thread(__unused void *param, __unused wait_result_t wr)
 		uint8_t *cmd_data = NULL;
 		uint32_t cmd_data_len = 0;
 
-		lck_mtx_lock(&sv_lock);
+		nami_kpi_mtx_lock(sv_lock);
 		for (int i = 0; i < SV_MAXCL; i++) {
 			if (!sv_cl[i].owner_drop_pending) continue;
 			if (sv.owner == i) {
@@ -4228,20 +4198,20 @@ sv_worker_thread(__unused void *param, __unused wait_result_t wr)
 				}
 			}
 		}
-		lck_mtx_unlock(&sv_lock);
+		nami_kpi_mtx_unlock(sv_lock);
 
 		if (drop_cid >= 0) {
 			sv_sess_end("client closed");
-			lck_mtx_lock(&sv_lock);
+			nami_kpi_mtx_lock(sv_lock);
 			sv_cl[drop_cid].owner_drop_pending = false;
 			wakeup(&sv_cl[drop_cid].owner_drop_pending);
-			lck_mtx_unlock(&sv_lock);
+			nami_kpi_mtx_unlock(sv_lock);
 			continue;
 		}
 		if (cmd_cid >= 0) {
 			sv_handle_cmd(cmd_cid, &cmd_msg, cmd_data);
 			if (cmd_data && cmd_data_len) {
-				kfree_data(cmd_data, cmd_data_len);
+				nami_kpi_free(cmd_data, cmd_data_len);
 			}
 		}
 
@@ -4283,7 +4253,7 @@ sv_worker_thread(__unused void *param, __unused wait_result_t wr)
 		}
 
 		/* 4. Sleep until work arrives or next poll deadline */
-		lck_mtx_lock(&sv_lock);
+		nami_kpi_mtx_lock(sv_lock);
 		bool has_work = false;
 		for (int i = 0; i < SV_MAXCL; i++) {
 			if (sv_cl[i].owner_drop_pending) {
@@ -4304,21 +4274,21 @@ sv_worker_thread(__unused void *param, __unused wait_result_t wr)
 			if (active) {
 				uint64_t dl = 0;
 				clock_interval_to_deadline(sv_tick_ms ? sv_tick_ms : 4u, NSEC_PER_MSEC, &dl);
-				(void)lck_mtx_sleep_deadline(&sv_lock, LCK_SLEEP_DEFAULT, &sv_worker_wq, THREAD_UNINT, dl);
+				(void)nami_kpi_mtx_sleep_deadline(sv_lock, &sv_worker_wq, THREAD_UNINT, dl);
 			} else if (sv.hw_up && !sv.pc_down && !sv.fault) {
 				uint64_t dl = 0;
 				clock_interval_to_deadline(200, NSEC_PER_MSEC, &dl);
-				(void)lck_mtx_sleep_deadline(&sv_lock, LCK_SLEEP_DEFAULT, &sv_worker_wq, THREAD_UNINT, dl);
+				(void)nami_kpi_mtx_sleep_deadline(sv_lock, &sv_worker_wq, THREAD_UNINT, dl);
 			} else if (sv.hw_up && sv_idle_s > 0 && !sv.fault) {
 				uint64_t dl = 0;
 				clock_interval_to_deadline(1000, NSEC_PER_MSEC, &dl);
-				(void)lck_mtx_sleep_deadline(&sv_lock, LCK_SLEEP_DEFAULT, &sv_worker_wq, THREAD_UNINT, dl);
+				(void)nami_kpi_mtx_sleep_deadline(sv_lock, &sv_worker_wq, THREAD_UNINT, dl);
 			} else {
 				/* Zero wakeups when off or collapsed */
-				(void)lck_mtx_sleep(&sv_lock, LCK_SLEEP_DEFAULT, &sv_worker_wq, THREAD_UNINT);
+				(void)nami_kpi_mtx_sleep(sv_lock, &sv_worker_wq, THREAD_UNINT);
 			}
 		}
-		lck_mtx_unlock(&sv_lock);
+		nami_kpi_mtx_unlock(sv_lock);
 	}
 }
 
@@ -4342,14 +4312,14 @@ sweet_venus_uc_open(int *cid_out)
 	if (!sv_kernel_on || !cid_out) {
 		return ENODEV;
 	}
-	lck_mtx_lock(&sv_lock);
+	nami_kpi_mtx_lock(sv_lock);
 	if (!sv_kernel_on) {
-		lck_mtx_unlock(&sv_lock);
+		nami_kpi_mtx_unlock(sv_lock);
 		return ENODEV;
 	}
 	int err = sv_ensure_worker_locked();
 	if (err) {
-		lck_mtx_unlock(&sv_lock);
+		nami_kpi_mtx_unlock(sv_lock);
 		return err;
 	}
 	int cid = -1;
@@ -4362,7 +4332,7 @@ sweet_venus_uc_open(int *cid_out)
 			break;
 		}
 	}
-	lck_mtx_unlock(&sv_lock);
+	nami_kpi_mtx_unlock(sv_lock);
 	if (cid < 0) return EBUSY;
 	*cid_out = cid;
 	return 0;
@@ -4372,30 +4342,30 @@ static void
 sweet_venus_uc_shutdown(int cid)
 {
 	if (cid < 0 || cid >= SV_MAXCL) return;
-	lck_mtx_lock(&sv_lock);
+	nami_kpi_mtx_lock(sv_lock);
 	if (sv_cl[cid].used) {
 		sv_cl[cid].closing = true;
 		wakeup(&sv_cl[cid].rxq);
 		wakeup(&sv_cl[cid].tx_pending);
 		wakeup(&sv_worker_wq);
 	}
-	lck_mtx_unlock(&sv_lock);
+	nami_kpi_mtx_unlock(sv_lock);
 }
 
 static void
 sweet_venus_uc_close(int cid)
 {
 	if (cid < 0 || cid >= SV_MAXCL) return;
-	lck_mtx_lock(&sv_lock);
+	nami_kpi_mtx_lock(sv_lock);
 	struct sv_client *c = &sv_cl[cid];
 	if (!c->used) {
-		lck_mtx_unlock(&sv_lock);
+		nami_kpi_mtx_unlock(sv_lock);
 		return;
 	}
 	c->closing = true;
 	if (c->tx_pending) {
 		if (c->tx_data && c->tx_data_len) {
-			kfree_data(c->tx_data, c->tx_data_len);
+			nami_kpi_free(c->tx_data, c->tx_data_len);
 		}
 		c->tx_data = NULL;
 		c->tx_data_len = 0;
@@ -4410,18 +4380,18 @@ sweet_venus_uc_close(int cid)
 	while (c->active_calls > 0 || c->owner_drop_pending) {
 		uint64_t dl = 0;
 		clock_interval_to_deadline(50, NSEC_PER_MSEC, &dl);
-		(void)lck_mtx_sleep_deadline(&sv_lock, LCK_SLEEP_DEFAULT, &c->owner_drop_pending, THREAD_UNINT, dl);
+		(void)nami_kpi_mtx_sleep_deadline(sv_lock, &c->owner_drop_pending, THREAD_UNINT, dl);
 	}
 	while (c->rx_count > 0) {
 		struct sv_rx_item *it = &c->rxq[c->rx_head];
 		if (it->data && it->data_len) {
-			kfree_data(it->data, it->data_len);
+			nami_kpi_free(it->data, it->data_len);
 		}
 		c->rx_head = (c->rx_head + 1u) % SV_RXQ_MAX;
 		c->rx_count--;
 	}
 	c->used = false;
-	lck_mtx_unlock(&sv_lock);
+	nami_kpi_mtx_unlock(sv_lock);
 }
 
 static int
@@ -4434,16 +4404,16 @@ sv_uc_send_internal(int cid, const struct sweet_venus_msg *msg,
 	}
 	uint8_t *kbuf = NULL;
 	if (payload_len > 0) {
-		kbuf = kalloc_data(payload_len, Z_WAITOK);
+		kbuf = nami_kpi_alloc(payload_len);
 		if (!kbuf) return ENOMEM;
 		if (is_user) {
 			if (copyin((user_addr_t)payload_uaddr, kbuf, payload_len) != 0) {
-				kfree_data(kbuf, payload_len);
+				nami_kpi_free(kbuf, payload_len);
 				return EFAULT;
 			}
 		} else {
 			if (payload_kptr == NULL) {
-				kfree_data(kbuf, payload_len);
+				nami_kpi_free(kbuf, payload_len);
 				return EINVAL;
 			}
 			memcpy(kbuf, payload_kptr, payload_len);
@@ -4452,11 +4422,11 @@ sv_uc_send_internal(int cid, const struct sweet_venus_msg *msg,
 	uint64_t t0 = sv_now_ms();
 	uint32_t lim = timeout_ms ? timeout_ms : 2000u;
 
-	lck_mtx_lock(&sv_lock);
+	nami_kpi_mtx_lock(sv_lock);
 	struct sv_client *c = &sv_cl[cid];
 	if (!c->used || c->closing) {
-		lck_mtx_unlock(&sv_lock);
-		if (kbuf) kfree_data(kbuf, payload_len);
+		nami_kpi_mtx_unlock(sv_lock);
+		if (kbuf) nami_kpi_free(kbuf, payload_len);
 		return EPIPE;
 	}
 	c->active_calls++;
@@ -4468,15 +4438,15 @@ sv_uc_send_internal(int cid, const struct sweet_venus_msg *msg,
 		if (el >= lim) { err = ETIMEDOUT; break; }
 		uint64_t dl = 0;
 		clock_interval_to_deadline((uint32_t)(lim - el), NSEC_PER_MSEC, &dl);
-		wait_result_t wr = lck_mtx_sleep_deadline(&sv_lock, LCK_SLEEP_DEFAULT, &c->tx_pending, THREAD_ABORTSAFE, dl);
+		wait_result_t wr = nami_kpi_mtx_sleep_deadline(sv_lock, &c->tx_pending, THREAD_ABORTSAFE, dl);
 		if (wr == THREAD_INTERRUPTED) { err = EINTR; break; }
 	}
 	if (!err && c->closing) err = EPIPE;
 	if (err) {
 		c->active_calls--;
 		if (c->active_calls == 0) wakeup(&c->owner_drop_pending);
-		lck_mtx_unlock(&sv_lock);
-		if (kbuf) kfree_data(kbuf, payload_len);
+		nami_kpi_mtx_unlock(sv_lock);
+		if (kbuf) nami_kpi_free(kbuf, payload_len);
 		return err;
 	}
 
@@ -4494,7 +4464,7 @@ sv_uc_send_internal(int cid, const struct sweet_venus_msg *msg,
 		if (el >= lim) {
 			/* Cancel still-queued command on timeout */
 			if (c->tx_data && c->tx_data_len) {
-				kfree_data(c->tx_data, c->tx_data_len);
+				nami_kpi_free(c->tx_data, c->tx_data_len);
 			}
 			c->tx_data = NULL;
 			c->tx_data_len = 0;
@@ -4504,10 +4474,10 @@ sv_uc_send_internal(int cid, const struct sweet_venus_msg *msg,
 		}
 		uint64_t dl = 0;
 		clock_interval_to_deadline((uint32_t)(lim - el), NSEC_PER_MSEC, &dl);
-		wait_result_t wr = lck_mtx_sleep_deadline(&sv_lock, LCK_SLEEP_DEFAULT, &c->tx_pending, THREAD_ABORTSAFE, dl);
+		wait_result_t wr = nami_kpi_mtx_sleep_deadline(sv_lock, &c->tx_pending, THREAD_ABORTSAFE, dl);
 		if (wr == THREAD_INTERRUPTED) {
 			if (c->tx_pending) {
-				if (c->tx_data && c->tx_data_len) kfree_data(c->tx_data, c->tx_data_len);
+				if (c->tx_data && c->tx_data_len) nami_kpi_free(c->tx_data, c->tx_data_len);
 				c->tx_data = NULL;
 				c->tx_data_len = 0;
 				c->tx_pending = false;
@@ -4519,7 +4489,7 @@ sv_uc_send_internal(int cid, const struct sweet_venus_msg *msg,
 	if (!err && c->closing) err = EPIPE;
 	c->active_calls--;
 	if (c->active_calls == 0) wakeup(&c->owner_drop_pending);
-	lck_mtx_unlock(&sv_lock);
+	nami_kpi_mtx_unlock(sv_lock);
 	return err;
 }
 
@@ -4534,10 +4504,10 @@ sv_uc_recv_internal(int cid, struct sweet_venus_msg *msg_out,
 	if (needed_len_out) *needed_len_out = 0;
 	uint64_t t0 = sv_now_ms();
 
-	lck_mtx_lock(&sv_lock);
+	nami_kpi_mtx_lock(sv_lock);
 	struct sv_client *c = &sv_cl[cid];
 	if (!c->used || (c->closing && c->rx_count == 0)) {
-		lck_mtx_unlock(&sv_lock);
+		nami_kpi_mtx_unlock(sv_lock);
 		return EPIPE;
 	}
 	c->active_calls++;
@@ -4551,7 +4521,7 @@ sv_uc_recv_internal(int cid, struct sweet_venus_msg *msg_out,
 		}
 		uint64_t dl = 0;
 		clock_interval_to_deadline((uint32_t)(timeout_ms - el), NSEC_PER_MSEC, &dl);
-		wait_result_t wr = lck_mtx_sleep_deadline(&sv_lock, LCK_SLEEP_DEFAULT, &c->rxq, THREAD_ABORTSAFE, dl);
+		wait_result_t wr = nami_kpi_mtx_sleep_deadline(sv_lock, &c->rxq, THREAD_ABORTSAFE, dl);
 		if (wr == THREAD_INTERRUPTED) {
 			err = EINTR;
 			break;
@@ -4560,13 +4530,13 @@ sv_uc_recv_internal(int cid, struct sweet_venus_msg *msg_out,
 	if (err) {
 		c->active_calls--;
 		if (c->active_calls == 0) wakeup(&c->owner_drop_pending);
-		lck_mtx_unlock(&sv_lock);
+		nami_kpi_mtx_unlock(sv_lock);
 		return err;
 	}
 	if (c->rx_count == 0) {
 		c->active_calls--;
 		if (c->active_calls == 0) wakeup(&c->owner_drop_pending);
-		lck_mtx_unlock(&sv_lock);
+		nami_kpi_mtx_unlock(sv_lock);
 		return EPIPE;
 	}
 
@@ -4575,7 +4545,7 @@ sv_uc_recv_internal(int cid, struct sweet_venus_msg *msg_out,
 		if (needed_len_out) *needed_len_out = head->data_len;
 		c->active_calls--;
 		if (c->active_calls == 0) wakeup(&c->owner_drop_pending);
-		lck_mtx_unlock(&sv_lock);
+		nami_kpi_mtx_unlock(sv_lock);
 		return ENOSPC;
 	}
 	struct sv_rx_item item = *head;
@@ -4583,7 +4553,7 @@ sv_uc_recv_internal(int cid, struct sweet_venus_msg *msg_out,
 	head->data_len = 0;
 	c->rx_head = (c->rx_head + 1u) % SV_RXQ_MAX;
 	c->rx_count--;
-	lck_mtx_unlock(&sv_lock);
+	nami_kpi_mtx_unlock(sv_lock);
 
 	*msg_out = item.msg;
 	if (item.data && item.data_len) {
@@ -4598,13 +4568,13 @@ sv_uc_recv_internal(int cid, struct sweet_venus_msg *msg_out,
 				memcpy(payload_kptr, item.data, item.data_len);
 			}
 		}
-		kfree_data(item.data, item.data_len);
+		nami_kpi_free(item.data, item.data_len);
 	}
 
-	lck_mtx_lock(&sv_lock);
+	nami_kpi_mtx_lock(sv_lock);
 	c->active_calls--;
 	if (c->active_calls == 0) wakeup(&c->owner_drop_pending);
-	lck_mtx_unlock(&sv_lock);
+	nami_kpi_mtx_unlock(sv_lock);
 	return err;
 }
 
@@ -4612,7 +4582,7 @@ static void
 sweet_venus_uc_info(struct sweet_venus_info *info)
 {
 	bzero(info, sizeof(*info));
-	lck_mtx_lock(&sv_lock);
+	nami_kpi_mtx_lock(sv_lock);
 	uint32_t cl_n = 0;
 	for (int i = 0; i < SV_MAXCL; i++) {
 		if (sv_cl[i].used && !sv_cl[i].closing) cl_n++;
@@ -4632,12 +4602,12 @@ sweet_venus_uc_info(struct sweet_venus_info *info)
 	info->last_err       = sv.last_err;
 	info->width          = (uint32_t)sv.w;
 	info->height         = (uint32_t)sv.h;
-	lck_mtx_unlock(&sv_lock);
+	nami_kpi_mtx_unlock(sv_lock);
 }
 
 /* ---- Sysctls: kern.sweet_venus_kernel & kern.sweet_venus_state ---- */
 static int
-sysctl_sweet_venus_kernel SYSCTL_HANDLER_ARGS
+sysctl_sweet_venus_kernel(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
 #pragma unused(oidp, arg1, arg2)
 	int val = 0, changed = 0;
@@ -4645,24 +4615,16 @@ sysctl_sweet_venus_kernel SYSCTL_HANDLER_ARGS
 	if (err || !changed) return err;
 	if (sv_venus_profile() == NULL) return ENOTSUP;
 	if (val < 0 || val > 1) return EINVAL;
-	lck_mtx_lock(&sv_lock);
+	nami_kpi_mtx_lock(sv_lock);
 	sv_kernel_on = val;
 	wakeup(&sv_worker_wq);
-	lck_mtx_unlock(&sv_lock);
+	nami_kpi_mtx_unlock(sv_lock);
 	SV_SAY("kern.sweet_venus_kernel=%d\n", val);
 	return 0;
 }
-SYSCTL_PROC(_nami_cam, OID_AUTO, venus_kernel, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_venus_kernel, "I",
-    "KMV-01: in-kernel Venus video codec driver (0=userland venusd, 1=kernel SweetVenus)");
-/* SYS-10: old names the SYS-04 VideoToolbox plug-ins still read (with sweet_venus_on / _hevc in core/sweet_flags.c) */
-SYSCTL_PROC(_kern, OID_AUTO, sweet_venus_kernel, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_venus_kernel, "I", "old name of nami.cam.venus_kernel (SYS-04 VideoToolbox plug-ins)");
-SYSCTL_INT(_kern, OID_AUTO, sweet_venus_hevc10, CTLFLAG_RW | CTLFLAG_LOCKED, &sv_hevc10_on, 0,
-    "old name of nami.cam.venus_hevc10 (SYS-04 VideoToolbox plug-ins)");
 
 static int
-sysctl_sweet_venus_state SYSCTL_HANDLER_ARGS
+sysctl_sweet_venus_state(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
 #pragma unused(oidp, arg1, arg2)
 	struct sweet_venus_info info;
@@ -4684,8 +4646,6 @@ sysctl_sweet_venus_state SYSCTL_HANDLER_ARGS
 	    info.frames_total, info.last_err, vmaps, vbytes >> 10, fsr);
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
-SYSCTL_PROC(_nami_cam, OID_AUTO, venus_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_venus_state, "A", "KMV-01: kernel Venus driver state");
 
 /* ---- SYS-27: core/nami_video backend registration ---- */
 static uint32_t
@@ -5064,12 +5024,44 @@ static const struct nami_video_ops sv_video_ops = {
 	.query_status     = sv_video_query_status,
 };
 
+static void
+sv_register_sysctls(void)
+{
+	(void)nami_kpi_sysctl_add_uint("cam", "venus_pc_ms", NAMI_SYSCTL_RW, &sv_pc_ms,
+	    "KMV-01: Venus power collapse idle delay in ms (0=off, default 1500)");
+	(void)nami_kpi_sysctl_add_uint("cam", "venus_idle_s", NAMI_SYSCTL_RW, &sv_idle_s,
+	    "KMV-01: Venus full PAS shutdown idle delay in s (0=collapse only)");
+	(void)nami_kpi_sysctl_add_uint("cam", "venus_debug", NAMI_SYSCTL_RW, &sv_debug_mask,
+	    "KMV-01: Venus firmware HFI debug mask (default 0x18)");
+	(void)nami_kpi_sysctl_add_int("cam", "venus_verbose", NAMI_SYSCTL_RW, &sv_verbose,
+	    "KMV-01: Venus verbose kernel logging (0/1)");
+	(void)nami_kpi_sysctl_add_int("cam", "venus_bus", NAMI_SYSCTL_RW, &sv_bus_on,
+	    "KMV-01: Venus RPMh BCM client-4 bus voting (0/1, default 1)");
+	(void)nami_kpi_sysctl_add_int("cam", "venus_hevc10", NAMI_SYSCTL_RW, &sv_hevc10_on,
+	    "DSP-10: Venus 10-bit HEVC Main10 P010 decode (0/1, default 1)");
+	(void)nami_kpi_sysctl_add_int("cam", "venus_dec_order", NAMI_SYSCTL_RW, &sv_dec_order,
+	    "SYS-04: Venus HFI_OUTPUT_ORDER_DECODE for low-latency VT/WebKit lockstep (0=display, 1=decode, default 1)");
+	(void)nami_kpi_sysctl_add_int("cam", "venus_work_mode", NAMI_SYSCTL_RW, &sv_work_mode,
+	    "SYS-04: Venus decode work mode override (0=auto, 1=WORK_MODE_1, 2=WORK_MODE_2)");
+	(void)nami_kpi_sysctl_add_proc("cam", "venus_kernel", NAMI_SYSCTL_RW, "I", NULL, 0,
+	    sysctl_sweet_venus_kernel, "KMV-01: in-kernel Venus video codec driver (0=userland venusd, 1=kernel SweetVenus)");
+	/* SYS-10: old names the SYS-04 VideoToolbox plug-ins still read (with sweet_venus_on / _hevc in core/nami_flags.c) */
+	(void)nami_kpi_sysctl_add_proc("kern", "sweet_venus_kernel", NAMI_SYSCTL_RW, "I", NULL, 0,
+	    sysctl_sweet_venus_kernel, "old name of nami.cam.venus_kernel (SYS-04 VideoToolbox plug-ins)");
+	(void)nami_kpi_sysctl_add_int("kern", "sweet_venus_hevc10", NAMI_SYSCTL_RW, &sv_hevc10_on,
+	    "old name of nami.cam.venus_hevc10 (SYS-04 VideoToolbox plug-ins)");
+	(void)nami_kpi_sysctl_add_proc("cam", "venus_state", NAMI_SYSCTL_RD, "A", NULL, 0,
+	    sysctl_sweet_venus_state, "KMV-01: kernel Venus driver state");
+}
+
 void sweet_venus_init(void);
 
 void
 sweet_venus_init(void)
 {
 	if (sv_initialized) return;
+	sv_lock = nami_kpi_mtx_alloc("sweet_venus");
+	sv_register_sysctls();
 	bzero(&sv, sizeof(sv));
 	sv.owner = -1;
 	sv.win_cb = -1;

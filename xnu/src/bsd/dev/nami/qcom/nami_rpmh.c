@@ -11,10 +11,8 @@
 #include <kern/clock.h>
 #include <machine/machine_routines.h>
 #include <sys/sysctl.h>
-#include "nami_sysctl.h"  /* 1131 */
+#include "nami_kpi.h"
 #include "nami_qcom_soc.h"
-
-extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 
 /* Live FDT (qcom,rpmh-rsc, qcom,cmd-db) supplies DRV, TCS layout, offset, and cmd-db region. */
 #include <pexpert/arm64/nami_board.h>
@@ -142,7 +140,7 @@ rh_last_note(uint32_t addr, uint32_t val)      /* under rh_lock */
 }
 
 static int
-sysctl_sweet_rpmh_votes SYSCTL_HANDLER_ARGS
+sysctl_sweet_rpmh_votes(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
 #pragma unused(oidp, arg1, arg2)
 	struct {
@@ -153,7 +151,7 @@ sysctl_sweet_rpmh_votes SYSCTL_HANDLER_ARGS
 	for (unsigned tries = 0; tries < 64; tries++) {
 		unsigned s = __atomic_load_n(&rh_votes_seq, __ATOMIC_ACQUIRE);
 		if (s & 1u) {
-			delay(1);
+			nami_kpi_delay_us(1);
 			continue;
 		}
 		n = rh_last_n;
@@ -182,8 +180,6 @@ sysctl_sweet_rpmh_votes SYSCTL_HANDLER_ARGS
 	}
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
-SYSCTL_PROC(_nami_power, OID_AUTO, rpmh_votes, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
-    sysctl_sweet_rpmh_votes, "A", "1131: last ACTIVE value per RPMh address sent by XNU (hex ADDR=VAL)");
 
 int sweet_rpmh_last_vote(uint32_t addr, uint32_t *val_out);
 int
@@ -195,7 +191,7 @@ sweet_rpmh_last_vote(uint32_t addr, uint32_t *val_out)
 	for (unsigned tries = 0; tries < 64; tries++) {
 		unsigned s = __atomic_load_n(&rh_votes_seq, __ATOMIC_ACQUIRE);
 		if (s & 1u) {
-			delay(1);
+			nami_kpi_delay_us(1);
 			continue;
 		}
 		unsigned n = rh_last_n;
@@ -246,8 +242,6 @@ static int rh_q_tcs = -1;               /* the TCS quarantined by a clean timeou
 static bool rh_q_hard;                  /* a state bit 1 must not bypass (uncertain write, second timeout) */
 static unsigned rh_q_n;
 static uint32_t rh_q_addr, rh_q_off[4], rh_q_val[4], rh_q_irqbit;
-SYSCTL_UINT(_nami_power, OID_AUTO, rpmh_recover, CTLFLAG_RW | CTLFLAG_LOCKED, &rh_recover, 0,
-    "1135: RPMh TCS timeout handling: 0 quarantine for the boot | 1 reclaim on late completion | 2 use the other ACTIVE TCS");
 
 static uint32_t
 rh_read(vm_offset_t base, uint32_t off)
@@ -277,7 +271,7 @@ rh_sync(uint32_t off, uint32_t value)
 		if (rh_read(rh_tcs, off) == value) {
 			return true;
 		}
-		delay(1);
+		nami_kpi_delay_us(1);
 	}
 	printf("SWEET RPMH: readback timeout off=%#x want=%#x got=%#x\n",
 	    off, value, rh_read(rh_tcs, off));
@@ -448,10 +442,10 @@ rh_map(void)
 		tcs_map_sz = RH_TCS_SIZE_MIN;
 	}
 	if (!rh_rsc) {
-		rh_rsc = ml_io_map((vm_offset_t)rsc_pa, 0x100);
+		rh_rsc = nami_kpi_io_map(rsc_pa, 0x100, NAMI_IO_MAP_DEVICE);
 	}
 	if (!rh_tcs) {
-		rh_tcs = ml_io_map((vm_offset_t)tcs_pa, tcs_map_sz);
+		rh_tcs = nami_kpi_io_map(tcs_pa, tcs_map_sz, NAMI_IO_MAP_DEVICE);
 	}
 	if (!rh_rsc || !rh_tcs) {
 		printf("SWEET RPMH: RSC/TCS mapping failed\n");
@@ -485,7 +479,7 @@ rh_map(void)
 			src = "fdt";
 		} else if (nami_soc_pa(NAMI_PA_RPMH_DICT, &dict_pa)) {
 			if (!rh_dict) {
-				rh_dict = ml_io_map((vm_offset_t)dict_pa, 8);
+				rh_dict = nami_kpi_io_map(dict_pa, 8, NAMI_IO_MAP_DEVICE);
 			}
 			if (rh_dict) {
 				uint32_t lpa = rh_read(rh_dict, 0);
@@ -510,7 +504,7 @@ rh_map(void)
 			size = RH_DB_SIZE_DEF;
 			src = "board";
 		}
-		rh_db = ml_io_map((vm_offset_t)pa, size);
+		rh_db = nami_kpi_io_map(pa, size, NAMI_IO_MAP_DEVICE);
 		if (!rh_db) {
 			return ENOMEM;
 		}
@@ -605,13 +599,9 @@ rh_lookup(const char *res, uint32_t *address)
 static unsigned rh_tcsmode = 3, rh_tcstest;
 static unsigned rh_tcs_votes, rh_tcs_fastseen, rh_tcs_ambig, rh_tcs_retrig, rh_tcs_accept, rh_tcs_tmo, rh_tcs_gapmax;
 static uint64_t rh_fast_abs;
-SYSCTL_UINT(_nami_power, OID_AUTO, rpmh_tcs, CTLFLAG_RW | CTLFLAG_LOCKED, &rh_tcsmode, 0,
-    "1277: AMC completion: 1 trigger+first polls with IRQs off | 2 re-trigger an ambiguous end state | 4 then accept it");
-SYSCTL_UINT(_nami_power, OID_AUTO, rpmh_tcs_test, CTLFLAG_RW | CTLFLAG_LOCKED, &rh_tcstest, 0,
-    "1277 test: busy-wait N us between the trigger and the first poll (not with kern.sweet_rpmh_tcs bit 0)");
 
 static int
-sysctl_sweet_rpmh_tcs_stats SYSCTL_HANDLER_ARGS
+sysctl_sweet_rpmh_tcs_stats(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
 #pragma unused(oidp, arg1, arg2)
 	char buf[192];
@@ -628,8 +618,6 @@ sysctl_sweet_rpmh_tcs_stats SYSCTL_HANDLER_ARGS
 	    __atomic_load_n(&rh_tcs_gapmax, __ATOMIC_RELAXED));
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
-SYSCTL_PROC(_nami_power, OID_AUTO, rpmh_tcs_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
-    sysctl_sweet_rpmh_tcs_stats, "A", "1277: AMC completion counters");
 
 static unsigned
 rh_abs_us(uint64_t abs)
@@ -759,7 +747,7 @@ trigger:
 			rh_write(rh_tcs, b + RH_CONTROL, RH_AMC_EN | RH_TRIGGER);
 			t0 = mach_absolute_time();
 			if (rh_tcstest && !retrig && (address >> 16) == RH_BCM) {  /* 1277 test: the window, BCMs only */
-				delay(rh_tcstest > 5000u ? 5000u : rh_tcstest);
+				nami_kpi_delay_us(rh_tcstest > 5000u ? 5000u : rh_tcstest);
 			}
 		}
 		unsigned still = 0;
@@ -791,7 +779,7 @@ trigger:
 				ambiguous = true;
 				break;
 			}
-			delay(1);
+			nami_kpi_delay_us(1);
 		}
 		if (mode & 1u) {
 			gap_us = rh_abs_us(t1 - t0);
@@ -951,8 +939,6 @@ sweet_rpmh_agg_get(void)
 {
 	return rh_agg;
 }
-SYSCTL_UINT(_nami_power, OID_AUTO, rpmh_agg, CTLFLAG_RW | CTLFLAG_LOCKED, &rh_agg, 0,
-    "1269: BCM votes: 0 last write wins | 1 per-client aggregate (sum x, max y) | 3 also skip unchanged sends");
 static struct {
 	uint32_t addr, sent;
 	bool sent_ok;
@@ -1015,7 +1001,7 @@ rh_bcm_aggregate(unsigned s, uint32_t commit)   /* under rh_lock */
 }
 
 static int
-sysctl_sweet_rpmh_agg_state SYSCTL_HANDLER_ARGS
+sysctl_sweet_rpmh_agg_state(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
 #pragma unused(oidp, arg1, arg2)
 	char buf[2048];
@@ -1024,7 +1010,7 @@ sysctl_sweet_rpmh_agg_state SYSCTL_HANDLER_ARGS
 	for (unsigned tries = 0; tries < 64; tries++) {
 		unsigned s = __atomic_load_n(&rh_agg_seq, __ATOMIC_ACQUIRE);
 		if (s & 1u) {
-			delay(1);
+			nami_kpi_delay_us(1);
 			continue;
 		}
 		int w = snprintf(buf, sizeof(buf), "agg=%u skips=%u",
@@ -1066,8 +1052,6 @@ sysctl_sweet_rpmh_agg_state SYSCTL_HANDLER_ARGS
 	}
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
-SYSCTL_PROC(_nami_power, OID_AUTO, rpmh_agg_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
-    sysctl_sweet_rpmh_agg_state, "A", "1269: per-client BCM shares and the last value sent per BCM");
 
 /* rh_send_cmds with the 1269 bookkeeping/aggregation of BCM commands. Under rh_lock, after rh_lookup. */
 static int
@@ -1569,20 +1553,20 @@ sweet_rpmh_sw_flags(void)
 }
 
 static int
-sysctl_sweet_rpmh_sw SYSCTL_HANDLER_ARGS
+sysctl_sweet_rpmh_sw(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
 #pragma unused(oidp, arg1, arg2)
-	unsigned val = rh_sw_mode;
-	int err = sysctl_handle_int(oidp, &val, 0, req);
-	if (err || req->newptr == USER_ADDR_NULL) {
+	int val = (int)rh_sw_mode, changed = 0;
+	int err = nami_kpi_sysctl_io_number(req, val, sizeof(val), &val, &changed);
+	if (err || !changed) {
 		return err;
 	}
-	rh_sw_mode = val;
+	rh_sw_mode = (unsigned)val;
 	sweet_rpmh_sw_tick();
 	return 0;
 }
 static int
-sysctl_sweet_rpmh_sw_state SYSCTL_HANDLER_ARGS
+sysctl_sweet_rpmh_sw_state(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
 #pragma unused(oidp, arg1, arg2)
 	char buf[384];
@@ -1598,10 +1582,6 @@ sysctl_sweet_rpmh_sw_state SYSCTL_HANDLER_ARGS
 	}
 	return SYSCTL_OUT(req, buf, (size_t)n + 1);
 }
-SYSCTL_PROC(_nami_power, OID_AUTO, rpmh_sw, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
-    sysctl_sweet_rpmh_sw, "I", "1620 (PWR-02): RPMh sleep/wake TCS mode (0=off, 1=program SLEEP/WAKE TCS 2..7, +2=drop MC0/SH0 on screen-off)");
-SYSCTL_PROC(_nami_power, OID_AUTO, rpmh_sw_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
-    sysctl_sweet_rpmh_sw_state, "A", "1620 (PWR-02): RPMh sleep/wake TCS programming status");
 
 #if CONFIG_NAMI_BRINGUP_DEBUG
 #include "nami_pmem.h"
@@ -1637,6 +1617,24 @@ sweet_rpmh_startup(void)
 #if CONFIG_NAMI_BRINGUP_DEBUG
 	nami_pmem_register_rpmh(sweet_rpmh_vote);
 #endif
+	(void)nami_kpi_sysctl_add_proc("power", "rpmh_votes", NAMI_SYSCTL_RD, "A", NULL, 0,
+	    sysctl_sweet_rpmh_votes, "1131: last ACTIVE value per RPMh address sent by XNU (hex ADDR=VAL)");
+	(void)nami_kpi_sysctl_add_uint("power", "rpmh_recover", NAMI_SYSCTL_RW, &rh_recover,
+	    "1135: RPMh TCS timeout handling: 0 quarantine for the boot | 1 reclaim on late completion | 2 use the other ACTIVE TCS");
+	(void)nami_kpi_sysctl_add_uint("power", "rpmh_tcs", NAMI_SYSCTL_RW, &rh_tcsmode,
+	    "1277: AMC completion: 1 trigger+first polls with IRQs off | 2 re-trigger an ambiguous end state | 4 then accept it");
+	(void)nami_kpi_sysctl_add_uint("power", "rpmh_tcs_test", NAMI_SYSCTL_RW, &rh_tcstest,
+	    "1277 test: busy-wait N us between the trigger and the first poll (not with kern.sweet_rpmh_tcs bit 0)");
+	(void)nami_kpi_sysctl_add_proc("power", "rpmh_tcs_stats", NAMI_SYSCTL_RD, "A", NULL, 0,
+	    sysctl_sweet_rpmh_tcs_stats, "1277: AMC completion counters");
+	(void)nami_kpi_sysctl_add_uint("power", "rpmh_agg", NAMI_SYSCTL_RW, &rh_agg,
+	    "1269: BCM votes: 0 last write wins | 1 per-client aggregate (sum x, max y) | 3 also skip unchanged sends");
+	(void)nami_kpi_sysctl_add_proc("power", "rpmh_agg_state", NAMI_SYSCTL_RD, "A", NULL, 0,
+	    sysctl_sweet_rpmh_agg_state, "1269: per-client BCM shares and the last value sent per BCM");
+	(void)nami_kpi_sysctl_add_proc("power", "rpmh_sw", NAMI_SYSCTL_RW, "I", NULL, 0,
+	    sysctl_sweet_rpmh_sw, "1620 (PWR-02): RPMh sleep/wake TCS mode (0=off, 1=program SLEEP/WAKE TCS 2..7, +2=drop MC0/SH0 on screen-off)");
+	(void)nami_kpi_sysctl_add_proc("power", "rpmh_sw_state", NAMI_SYSCTL_RD, "A", NULL, 0,
+	    sysctl_sweet_rpmh_sw_state, "1620 (PWR-02): RPMh sleep/wake TCS programming status");
 }
 NAMI_STARTUP_ENTRY(NAMI_PHASE_PLATFORM, "rpmh_hooks", sweet_rpmh_startup);
 

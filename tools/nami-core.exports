@@ -292,14 +292,18 @@ _nami_kpi_kvtophys
 _nami_kpi_mtx_alloc
 _nami_kpi_mtx_free
 _nami_kpi_mtx_lock
+_nami_kpi_mtx_sleep
+_nami_kpi_mtx_sleep_deadline
 _nami_kpi_mtx_trylock
 _nami_kpi_mtx_unlock
+_nami_kpi_panic_active
 _nami_kpi_pe_current_console
 _nami_kpi_phystokv
 _nami_kpi_pmap_valid_address
 _nami_kpi_preemption_level
 _nami_kpi_proc_responsible_pid
 _nami_kpi_proto_plumb
+_nami_kpi_rootfs_ready
 _nami_kpi_rw_alloc
 _nami_kpi_rw_free
 _nami_kpi_rw_lock_exclusive
@@ -314,6 +318,7 @@ _nami_kpi_spin_free
 _nami_kpi_spin_lock
 _nami_kpi_spin_trylock
 _nami_kpi_spin_unlock
+_nami_kpi_strnstr
 _nami_kpi_sysctl_add_int
 _nami_kpi_sysctl_add_proc
 _nami_kpi_sysctl_add_quad

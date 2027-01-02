@@ -4,8 +4,6 @@
  */
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 #include "nami_gpu_internal.h"
-#include "nami_sysctl.h"
-#include <kern/kalloc.h>
 #include <libkern/libkern.h>
 #include "nami_kpi.h"
 
@@ -176,24 +174,21 @@ gperf_parse(const char *s, struct gperf_ent *out, int *nout)
 }
 
 static int
-sysctl_sweet_gpuperf_sel SYSCTL_HANDLER_ARGS
+sysctl_sweet_gpuperf_sel(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
 #pragma unused(oidp, arg1, arg2)
 	char s[256];
 	int o = 0, changed = 0;
 	s[0] = 0;
-	lck_mtx_lock(&sweet_gpu_lock);
+	nami_kpi_mtx_lock(sweet_gpu_lock);
 	for (int i = 0; i < gperf_n && o < (int)sizeof(s) - 16; i++) {
 		o += snprintf(s + o, sizeof(s) - (size_t)o, "%s%s:%u", i ? "," : "", gperf_groups[gperf_sel[i].grp].name,
 		    gperf_sel[i].countable);
 	}
-	lck_mtx_unlock(&sweet_gpu_lock);
+	nami_kpi_mtx_unlock(sweet_gpu_lock);
 	int e = nami_kpi_sysctl_io_string(req, s, sizeof(s), 0, &changed);
 	if (e || !changed) {
 		return e;
-	}
-	if (proc_suser(req->p) != 0) {
-		return EPERM;
 	}
 	struct gperf_ent ne[GPERF_MAX];
 	int nn = 0;
@@ -201,31 +196,29 @@ sysctl_sweet_gpuperf_sel SYSCTL_HANDLER_ARGS
 	if (e) {
 		return e;
 	}
-	lck_mtx_lock(&sweet_gpu_lock);
+	nami_kpi_mtx_lock(sweet_gpu_lock);
 	memcpy(gperf_sel, ne, sizeof(ne[0]) * (size_t)nn);
 	gperf_n = nn;
 	gpuperf_program_locked("sysctl");
-	lck_mtx_unlock(&sweet_gpu_lock);
+	nami_kpi_mtx_unlock(sweet_gpu_lock);
 	if (!nn) {
 		printf("SWEET GPU 1160: perf counters off (selects left as they were)\n");
 	}
 	return 0;
 }
-SYSCTL_PROC(_nami_gpu, OID_AUTO, gpuperf_sel, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
-    sysctl_sweet_gpuperf_sel, "A", "redfin 1160: Adreno perf counters, GROUP:COUNTABLE,... (max 16; empty = off)");
 
 static int
-sysctl_sweet_gpuperf SYSCTL_HANDLER_ARGS
+sysctl_sweet_gpuperf(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
 #pragma unused(oidp, arg1, arg2)
 	size_t cap = 1024;
-	char *s = kalloc_data(cap, Z_WAITOK | Z_ZERO);
+	char *s = nami_kpi_alloc(cap);
 	if (s == NULL) {
 		return ENOMEM;
 	}
 	uint64_t v[GPERF_MAX], aon = 0;
 	struct gperf_ent ent[GPERF_MAX];
-	lck_mtx_lock(&sweet_gpu_lock);
+	nami_kpi_mtx_lock(sweet_gpu_lock);
 	bool on = sweet_gpu_is_ready && a6_gx_up();
 	int n = gperf_n;
 	memcpy(ent, gperf_sel, sizeof(ent[0]) * (size_t)n);
@@ -235,7 +228,7 @@ sysctl_sweet_gpuperf SYSCTL_HANDLER_ARGS
 	for (int i = 0; i < n; i++) {
 		v[i] = on ? gperf_rd64(gperf_groups[ent[i].grp].ctr + 2u * ent[i].slot) : 0;
 	}
-	lck_mtx_unlock(&sweet_gpu_lock);
+	nami_kpi_mtx_unlock(sweet_gpu_lock);
 	int o = snprintf(s, cap, "aon=%llu%s", aon, on ? "" : " gpu=off");
 	for (int i = 0; i < n && o < (int)cap - 48; i++) {
 		s[o++] = ' ';
@@ -243,20 +236,18 @@ sysctl_sweet_gpuperf SYSCTL_HANDLER_ARGS
 		o += snprintf(s + o, cap - (size_t)o, "=%llu", v[i]);
 	}
 	int e = SYSCTL_OUT(req, s, strlen(s) + 1);
-	kfree_data(s, cap);
+	nami_kpi_free(s, cap);
 	return e;
 }
-SYSCTL_PROC(_nami_gpu, OID_AUTO, gpuperf, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_sweet_gpuperf,
-    "A", "redfin 1160: aon=<CP_ALWAYS_ON_COUNTER> GROUP:COUNTABLE@slot=<value> ... (gpu=off: all 0)");
 
 static int
-sysctl_sweet_gpuperf_regs SYSCTL_HANDLER_ARGS
+sysctl_sweet_gpuperf_regs(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
 #pragma unused(oidp, arg1, arg2)
 	char s[512];
 	int o = 0;
 	s[0] = 0;
-	lck_mtx_lock(&sweet_gpu_lock);
+	nami_kpi_mtx_lock(sweet_gpu_lock);
 	for (int i = 0; i < gperf_n && o < (int)sizeof(s) - 32; i++) {
 		if (i) {
 			s[o++] = ' ';
@@ -265,11 +256,9 @@ sysctl_sweet_gpuperf_regs SYSCTL_HANDLER_ARGS
 		o += snprintf(s + o, sizeof(s) - (size_t)o, "=0x%x",
 		    gperf_groups[gperf_sel[i].grp].ctr + 2u * gperf_sel[i].slot);
 	}
-	lck_mtx_unlock(&sweet_gpu_lock);
+	nami_kpi_mtx_unlock(sweet_gpu_lock);
 	return SYSCTL_OUT(req, s, strlen(s) + 1);
 }
-SYSCTL_PROC(_nami_gpu, OID_AUTO, gpuperf_regs, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
-    sysctl_sweet_gpuperf_regs, "A", "redfin 1160: GROUP:COUNTABLE@slot=0x<LO dword offset> ... (HI = LO + 1)");
 
 /*
  * ---- redfin 1161: GPU hang dump ----
@@ -391,7 +380,7 @@ gpuhang_dump_locked(const char *why)
 }
 
 static int
-sysctl_sweet_gpuhang_dump SYSCTL_HANDLER_ARGS
+sysctl_sweet_gpuhang_dump(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
 {
 #pragma unused(oidp, arg1, arg2)
 	int value = 0, changed = 0;
@@ -406,7 +395,18 @@ sysctl_sweet_gpuhang_dump SYSCTL_HANDLER_ARGS
 	printf("SWEET GPU 1161: hang dump %s\n", value ? "on" : "off");
 	return 0;
 }
-SYSCTL_PROC(_nami_gpu, OID_AUTO, gpuhang_dump, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0,
-    sysctl_sweet_gpuhang_dump, "I", "redfin 1161: 1 = klog CP state, ring and IB1 dwords at every GPU recovery");
+
+void
+nami_gpu_perf_register_sysctls(void)
+{
+	(void)nami_kpi_sysctl_add_proc("gpu", "gpuperf_sel", NAMI_SYSCTL_RW, "A", NULL, 0,
+	    sysctl_sweet_gpuperf_sel, "redfin 1160: Adreno perf counters, GROUP:COUNTABLE,... (max 16; empty = off)");
+	(void)nami_kpi_sysctl_add_proc("gpu", "gpuperf", NAMI_SYSCTL_RD, "A", NULL, 0,
+	    sysctl_sweet_gpuperf, "redfin 1160: aon=<CP_ALWAYS_ON_COUNTER> GROUP:COUNTABLE@slot=<value> ... (gpu=off: all 0)");
+	(void)nami_kpi_sysctl_add_proc("gpu", "gpuperf_regs", NAMI_SYSCTL_RD, "A", NULL, 0,
+	    sysctl_sweet_gpuperf_regs, "redfin 1160: GROUP:COUNTABLE@slot=0x<LO dword offset> ... (HI = LO + 1)");
+	(void)nami_kpi_sysctl_add_proc("gpu", "gpuhang_dump", NAMI_SYSCTL_RW, "I", NULL, 0,
+	    sysctl_sweet_gpuhang_dump, "redfin 1161: 1 = klog CP state, ring and IB1 dwords at every GPU recovery");
+}
 
 #endif /* ARM64_BOARD_CONFIG_NAMI */

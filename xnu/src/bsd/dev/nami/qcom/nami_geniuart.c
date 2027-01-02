@@ -37,14 +37,12 @@
 #include <sys/vnode.h>
 #include <miscfs/devfs/devfs.h>
 #include <kern/clock.h>
-#include <kern/locks.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <machine/machine_routines.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 
-extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
 /* Uses nami_kpi_irq_* from core/nami_kpi.h (SYS-43). */
 void sweet_geniuart_init(void);
 int sweet_geniuart_cmd(unsigned what);
@@ -179,9 +177,8 @@ static const struct {
 	{ 120000000, 6, 4, 0, 0 }, { 128000000, 1, 1, 16, 75 },
 };
 
-static LCK_GRP_DECLARE(gu_grp, "sweet-geniuart");
-static LCK_SPIN_DECLARE(gu_spin, &gu_grp);
-static LCK_MTX_DECLARE(gu_mtx, &gu_grp);
+static nami_kpi_spin_t gu_spin;
+static nami_kpi_mtx_t  gu_mtx;
 
 static struct {
 	vm_offset_t se, wrap, gcc;
@@ -204,14 +201,14 @@ static boolean_t
 gu_lock(void)
 {
 	boolean_t s = ml_set_interrupts_enabled(FALSE);
-	lck_spin_lock(&gu_spin);
+	nami_kpi_spin_lock(gu_spin);
 	return s;
 }
 
 static void
 gu_unlock(boolean_t s)
 {
-	lck_spin_unlock(&gu_spin);
+	nami_kpi_spin_unlock(gu_spin);
 	(void)ml_set_interrupts_enabled(s);
 }
 
@@ -238,9 +235,9 @@ gu_map(void)
 		printf("SWEET BTUART: missing board address, skipping\n");
 		return false;
 	}
-	gu.se = ml_io_map((vm_offset_t)se_pa, 0x1000);
-	gu.wrap = ml_io_map((vm_offset_t)wrap_pa, 0x1000);
-	gu.gcc = ml_io_map((vm_offset_t)(gcc_pa + GU_GCC17_OFF), 0x1000);
+	gu.se = nami_kpi_io_map(se_pa, 0x1000, NAMI_IO_MAP_DEVICE);
+	gu.wrap = nami_kpi_io_map(wrap_pa, 0x1000, NAMI_IO_MAP_DEVICE);
+	gu.gcc = nami_kpi_io_map(gcc_pa + GU_GCC17_OFF, 0x1000, NAMI_IO_MAP_DEVICE);
 	bool pins_ok = true;
 	for (unsigned i = 0; i < 4; i++) {
 		pins_ok = pins_ok && nami_tlmm_pin_ready(GU_PIN_FIRST + i);
@@ -342,7 +339,7 @@ gu_set_clock(uint32_t baud)
 		gu_wr(gu.gcc, GU_RCG + 4, cfg);
 		gu_wr(gu.gcc, GU_RCG, gu_rd(gu.gcc, GU_RCG) | 1u);
 		for (unsigned t = 0; t < 500 && (gu_rd(gu.gcc, GU_RCG) & 1u); t++) {
-			delay(10);
+			nami_kpi_delay_us(10);
 		}
 		SE_WR(CLK_SEL, 0);
 	}
@@ -386,7 +383,7 @@ gu_drain_locked(void)
 static void
 gu_isr(__unused void *arg)
 {
-	lck_spin_lock(&gu_spin);
+	nami_kpi_spin_lock(gu_spin);
 	gu.st.irqs++;
 	uint32_t m = SE_RD(M_IRQ_STATUS), s = SE_RD(S_IRQ_STATUS);
 	uint32_t dt = SE_RD(DMA_TX_IRQ_STAT), dr = SE_RD(DMA_RX_IRQ_STAT);
@@ -411,7 +408,7 @@ gu_isr(__unused void *arg)
 		nami_kpi_irq_set_mask(gu_intid, true);                         /* storm with nothing to show: polling only */
 		gu.irq_attached = false;
 	}
-	lck_spin_unlock(&gu_spin);
+	nami_kpi_spin_unlock(gu_spin);
 	if (got) {
 		thread_wakeup(&gu.rx_chan);
 	}
@@ -723,27 +720,27 @@ gu_drain_tx(unsigned ms)
 static int
 gu_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
 {
-	lck_mtx_lock(&gu_mtx);
+	nami_kpi_mtx_lock(gu_mtx);
 	if (gu.open) {
-		lck_mtx_unlock(&gu_mtx);
+		nami_kpi_mtx_unlock(gu_mtx);
 		return EBUSY;
 	}
 	gu.hw_ok = gu_hw_init();
 	if (!gu.hw_ok) {
-		lck_mtx_unlock(&gu_mtx);
+		nami_kpi_mtx_unlock(gu_mtx);
 		return ENXIO;
 	}
 	gu_irq_on(true);
 	gu.open = true;
 	gu.timeout_ms = 100;
-	lck_mtx_unlock(&gu_mtx);
+	nami_kpi_mtx_unlock(gu_mtx);
 	return 0;
 }
 
 static int
 gu_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
 {
-	lck_mtx_lock(&gu_mtx);
+	nami_kpi_mtx_lock(gu_mtx);
 	if (gu.hw_ok) {
 		gu_irq_on(false);
 	}
@@ -751,7 +748,7 @@ gu_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused 
 	printf("SWEET BTUART: closed: %u Bd, %u irqs, rx %llu tx %llu bytes, overruns %u, parity/break %u, ring full %u, "
 	    "tx timeouts %u\n", gu.st.baud, gu.st.irqs, gu.st.rx_bytes, gu.st.tx_bytes, gu.st.rx_overruns,
 	    gu.st.rx_parity_break, gu.st.ring_full, gu.st.tx_timeouts);
-	lck_mtx_unlock(&gu_mtx);
+	nami_kpi_mtx_unlock(gu_mtx);
 	return 0;
 }
 
@@ -772,7 +769,7 @@ gu_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
 	uint8_t buf[256];
 	int e = 0;
-	lck_mtx_lock(&gu_mtx);
+	nami_kpi_mtx_lock(gu_mtx);
 	while (!e && uio_resid(uio) > 0) {
 		int n = (int)MIN(uio_resid(uio), (user_ssize_t)sizeof(buf));
 		e = uiomove((caddr_t)buf, n, uio);
@@ -780,7 +777,7 @@ gu_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			e = gu_tx(buf, (unsigned)n);
 		}
 	}
-	lck_mtx_unlock(&gu_mtx);
+	nami_kpi_mtx_unlock(gu_mtx);
 	return e;
 }
 
@@ -788,7 +785,7 @@ static int
 gu_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc_t p)
 {
 	int e = 0;
-	lck_mtx_lock(&gu_mtx);
+	nami_kpi_mtx_lock(gu_mtx);
 	switch (cmd) {
 	case BTUART_SET_BAUD: {
 		uint32_t b = *(uint32_t *)data;
@@ -841,7 +838,7 @@ gu_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unu
 	default:
 		e = ENOTTY;
 	}
-	lck_mtx_unlock(&gu_mtx);
+	nami_kpi_mtx_unlock(gu_mtx);
 	return e;
 }
 
@@ -872,7 +869,7 @@ sweet_geniuart_cmd(unsigned what)
 		printf("SWEET BTUART: off (boot-arg btuart=1)\n");
 		return ENODEV;
 	}
-	lck_mtx_lock(&gu_mtx);
+	nami_kpi_mtx_lock(gu_mtx);
 	if (what == 0) {
 		if (gu.mapped && gu.hw_ok) {
 			printf("SWEET BTUART: %s, fw %#x, %u Bd, flow %u, status %#x, IOS %#x (CTS %s), M irq %#x S irq %#x, "
@@ -885,11 +882,11 @@ sweet_geniuart_cmd(unsigned what)
 		} else {
 			printf("SWEET BTUART: not opened yet\n");
 		}
-		lck_mtx_unlock(&gu_mtx);
+		nami_kpi_mtx_unlock(gu_mtx);
 		return 0;
 	}
 	if (gu.open) {
-		lck_mtx_unlock(&gu_mtx);
+		nami_kpi_mtx_unlock(gu_mtx);
 		printf("SWEET BTUART: busy (btd has it open)\n");
 		return EBUSY;
 	}
@@ -897,14 +894,14 @@ sweet_geniuart_cmd(unsigned what)
 	const uint8_t *cmd = what == 1 ? rlv : edl;
 	unsigned len = what == 1 ? sizeof(rlv) : sizeof(edl);
 	if (what > 2) {
-		lck_mtx_unlock(&gu_mtx);
+		nami_kpi_mtx_unlock(gu_mtx);
 		return EINVAL;
 	}
 	if (!gu.hw_ok) {
 		gu.hw_ok = gu_hw_init();
 	}
 	if (!gu.hw_ok) {
-		lck_mtx_unlock(&gu_mtx);
+		nami_kpi_mtx_unlock(gu_mtx);
 		return ENXIO;
 	}
 	gu_irq_on(true);
@@ -929,7 +926,7 @@ sweet_geniuart_cmd(unsigned what)
 	gu_irq_on(false);
 	printf("SWEET BTUART: b %u: sent %u bytes at %u Bd (%d), got %u in 300 ms: %s(irqs %u)\n", what, len,
 	    gu.st.baud, e, total, line, gu.st.irqs);
-	lck_mtx_unlock(&gu_mtx);
+	nami_kpi_mtx_unlock(gu_mtx);
 	return e ? e : (int)total;
 }
 
@@ -938,6 +935,12 @@ sweet_geniuart_cmd(unsigned what)
 void
 sweet_geniuart_init(void)
 {
+	if (gu_spin == NULL) {
+		gu_spin = nami_kpi_spin_alloc("sweet-geniuart");
+	}
+	if (gu_mtx == NULL) {
+		gu_mtx = nami_kpi_mtx_alloc("sweet-geniuart");
+	}
 	(void)nami_nub_ctl(NAMI_NUB_BT_START, false, NULL);      /* 0982: stand-in "bluetooth" / "marconi-bt" nubs (sweetbtnub=1|2|3) */
 	uint32_t on = 0;
 	PE_parse_boot_argn("btuart", &on, sizeof(on));
@@ -957,27 +960,27 @@ sweet_geniuart_init(void)
 int
 sweet_btuart_open_k(void)
 {
-	lck_mtx_lock(&gu_mtx);
+	nami_kpi_mtx_lock(gu_mtx);
 	if (gu.open) {
-		lck_mtx_unlock(&gu_mtx);
+		nami_kpi_mtx_unlock(gu_mtx);
 		return EBUSY;
 	}
 	gu.hw_ok = gu_hw_init();
 	if (!gu.hw_ok) {
-		lck_mtx_unlock(&gu_mtx);
+		nami_kpi_mtx_unlock(gu_mtx);
 		return ENXIO;
 	}
 	gu_irq_on(true);
 	gu.open = true;
 	gu.timeout_ms = 100;
-	lck_mtx_unlock(&gu_mtx);
+	nami_kpi_mtx_unlock(gu_mtx);
 	return 0;
 }
 
 void
 sweet_btuart_close_k(void)
 {
-	lck_mtx_lock(&gu_mtx);
+	nami_kpi_mtx_lock(gu_mtx);
 	boolean_t st = gu_lock();
 	gu.abort_rx = true;
 	gu_unlock(st);
@@ -989,18 +992,18 @@ sweet_btuart_close_k(void)
 		}
 		gu.open = false;
 	}
-	lck_mtx_unlock(&gu_mtx);
+	nami_kpi_mtx_unlock(gu_mtx);
 }
 
 int
 sweet_btuart_set_baud_k(uint32_t baud)
 {
-	lck_mtx_lock(&gu_mtx);
+	nami_kpi_mtx_lock(gu_mtx);
 	(void)gu_drain_tx(100);
 	gu_stop_rx();
 	int e = gu_set_clock(baud);
 	SE_WR(S_CMD0, UART_START);
-	lck_mtx_unlock(&gu_mtx);
+	nami_kpi_mtx_unlock(gu_mtx);
 	return e;
 }
 
@@ -1010,38 +1013,38 @@ sweet_btuart_set_os_k(uint32_t os)
 	if (os != 16 && os != 32) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&gu_mtx);
+	nami_kpi_mtx_lock(gu_mtx);
 	(void)gu_drain_tx(100);
 	gu_stop_rx();
 	gu.os = os;
 	gu.st.oversampling = os;
 	int e = gu_set_clock(gu.st.baud);
 	SE_WR(S_CMD0, UART_START);
-	lck_mtx_unlock(&gu_mtx);
+	nami_kpi_mtx_unlock(gu_mtx);
 	return e;
 }
 
 void
 sweet_btuart_set_flow_k(bool on)
 {
-	lck_mtx_lock(&gu_mtx);
+	nami_kpi_mtx_lock(gu_mtx);
 	gu_set_flow(on);
-	lck_mtx_unlock(&gu_mtx);
+	nami_kpi_mtx_unlock(gu_mtx);
 }
 
 int
 sweet_btuart_drain_k(uint32_t ms)
 {
-	lck_mtx_lock(&gu_mtx);
+	nami_kpi_mtx_lock(gu_mtx);
 	int e = gu_drain_tx(ms);
-	lck_mtx_unlock(&gu_mtx);
+	nami_kpi_mtx_unlock(gu_mtx);
 	return e;
 }
 
 void
 sweet_btuart_flush_k(void)
 {
-	lck_mtx_lock(&gu_mtx);
+	nami_kpi_mtx_lock(gu_mtx);
 	boolean_t st = gu_lock();
 	(void)gu_drain_locked();
 	gu.ring_tail = gu.ring_head;
@@ -1050,7 +1053,7 @@ sweet_btuart_flush_k(void)
 		gu.rx_masked = false;
 	}
 	gu_unlock(st);
-	lck_mtx_unlock(&gu_mtx);
+	nami_kpi_mtx_unlock(gu_mtx);
 }
 
 int
@@ -1062,9 +1065,9 @@ sweet_btuart_read_k(uint8_t *buf, unsigned cap, unsigned *n, unsigned ms, bool n
 int
 sweet_btuart_write_k(const uint8_t *buf, unsigned n)
 {
-	lck_mtx_lock(&gu_mtx);
+	nami_kpi_mtx_lock(gu_mtx);
 	int e = gu_tx(buf, n);
-	lck_mtx_unlock(&gu_mtx);
+	nami_kpi_mtx_unlock(gu_mtx);
 	return e;
 }
 

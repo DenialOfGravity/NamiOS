@@ -28,9 +28,8 @@
 #include <pexpert/pexpert.h>
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
+#include "nami_kpi.h"
 #include "nami_a6xx.h"
-
-extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 #define LLCC_ACT_CTRL(n)        (0x1000ULL * (n))
 #define LLCC_STATUS(n)          (4 + 0x1000ULL * (n))
@@ -212,8 +211,8 @@ llcc_map(void)
 			map_llcc = llcc_sz;
 		}
 		uint64_t map_bcast = bcast_sz >= cfg->bcast_size ? bcast_sz : cfg->bcast_size;
-		llcc_va = ml_io_map((vm_offset_t)llcc_pa, (vm_size_t)map_llcc);
-		llcc_bva = ml_io_map((vm_offset_t)bcast_pa, (vm_size_t)map_bcast);
+		llcc_va = nami_kpi_io_map(llcc_pa, (vm_size_t)map_llcc, NAMI_IO_MAP_DEVICE);
+		llcc_bva = nami_kpi_io_map(bcast_pa, (vm_size_t)map_bcast, NAMI_IO_MAP_DEVICE);
 		if (llcc_va != 0) {
 			llcc_banks = llcc_rd(llcc_va, LLCC_COMMON_STATUS0) >> 28;
 			if (llcc_banks == 0 || llcc_banks > cfg->max_banks) {
@@ -234,7 +233,7 @@ llcc_act(uint32_t sid, uint32_t op, uint32_t gone)
 	for (uint32_t b = 0; b < llcc_banks; b++) {
 		unsigned i = 0;
 		while ((llcc_rd(llcc_va + b * llcc_cfg->bank_stride, LLCC_STATUS(sid)) & gone) != 0 && i++ < 100) {
-			delay(10);
+			nami_kpi_delay_us(10);
 		}
 		if (i > 100) {
 			return -1;

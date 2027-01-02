@@ -150,11 +150,27 @@ struct nami_a7xx_profile {
 	uint32_t    highest_bank_bit;  /* 16 on SM8450/SM8550/SM8650 */
 	uint32_t    ubwc_swizzle;      /* 0x6 (LVL2 | LVL3) */
 	uint32_t    macrotile_mode;    /* 1 (8-channel) */
-	uint32_t    ubwc_enc_version;  /* 4 (UBWC 4.0) */
+	uint32_t    ubwc_enc_version;  /* 4 (UBWC 4.0) or 43 (UBWC 4.3 on SM8650) */
 	uint32_t    ubwc_dec_version;  /* 4 (UBWC 4.0 on SM8450; 43 for 4.3 on SM8550+) */
 	bool        ubwc_bank_spread;  /* true on SM8450+ */
 	uint8_t     reserved1[3];
+
+	/*
+	 * SYS-77 Stage 3B additive tail (zero-initialized in Stage 3A structs;
+	 * checked via nami_a7xx_profile_has_ext() so Stage 3A binary profiles
+	 * remain ABI v1 compatible).
+	 */
+	uint32_t    tpl1_dbg_eco_cntl1;   /* REG_A6XX_TPL1_DBG_ECO_CNTL1 (0xc0700 on A750, 0 else) */
+	uint32_t    acv_perfmode_bit;     /* ACV BCM perfmode bit (BIT(3) A730/A740, BIT(2) A750) */
+	uint32_t    acv_perfmode_bw_kbps; /* BW threshold (kB/s) to assert ACV perfmode (0 = always/static) */
+	uint32_t    bcm_sh_buswidth;      /* SH0 buswidth divisor (16 on A730/A740/A750; 0 -> default 16) */
+	uint32_t    bcm_mc_buswidth;      /* MC0 buswidth divisor (4 on A730/A740/A750; 0 -> default 4) */
+	uint32_t    rscc_tcs3_val;        /* RSCC_HIDDEN_TCS_CMD0_DATA+4 (0x80000000 A730, 0x80000021 A740+) */
+	uint64_t    address_space_size;   /* per-process GPU VA size (16 GiB on A730/A740/A750) */
 };
+
+/* Stage 3A ABI v1 minimum size so older binary profile kexts remain accepted. */
+#define NAMI_A7XX_PROFILE_V1_MIN_SIZE   offsetof(struct nami_a7xx_profile, tpl1_dbg_eco_cntl1)
 
 /* Adreno A7xx hardware capability flags (translated to NAMI_GPU_CAP_* in QcomAdrenoA7xx) */
 #define A7_HW_CAP_UBWC           (1u << 0)
@@ -172,6 +188,9 @@ struct nami_a7xx_profile {
 
 /* RPMh ARC voltage corner levels (Linux dt-bindings/power/qcom-rpmpd.h) */
 #define A7_LVL_MIN_SVS           48u
+#define A7_LVL_LOW_SVS_D2        52u
+#define A7_LVL_LOW_SVS_D1        56u
+#define A7_LVL_LOW_SVS_D0        60u
 #define A7_LVL_LOW_SVS           64u
 #define A7_LVL_LOW_SVS_L1        80u
 #define A7_LVL_SVS               128u
@@ -185,7 +204,7 @@ struct nami_a7xx_profile {
 static inline bool
 nami_a7xx_profile_valid(const struct nami_a7xx_profile *p)
 {
-	if (p == NULL) {
+	if (p == NULL || p->struct_size < (uint32_t)NAMI_A7XX_PROFILE_V1_MIN_SIZE) {
 		return false;
 	}
 	return nami_abi_valid(p, p->abi_version, p->struct_size,
@@ -193,12 +212,19 @@ nami_a7xx_profile_valid(const struct nami_a7xx_profile *p)
 	    (uint32_t)__alignof__(struct nami_a7xx_profile));
 }
 
+static inline bool
+nami_a7xx_profile_has_ext(const struct nami_a7xx_profile *p)
+{
+	return nami_a7xx_profile_valid(p) &&
+	    p->struct_size >= (uint32_t)sizeof(struct nami_a7xx_profile);
+}
+
 static inline const struct nami_a7xx_profile *
 nami_a7xx_profile_lookup(const char *key, struct nami_profile_info *info_out)
 {
 	const struct nami_a7xx_profile *p = (const struct nami_a7xx_profile *)nami_profile_find_ex(
 	    NAMI_A7XX_PROFILE_DOMAIN, key,
-	    NAMI_A7XX_PROFILE_ABI_VERSION, sizeof(struct nami_a7xx_profile), info_out);
+	    NAMI_A7XX_PROFILE_ABI_VERSION, NAMI_A7XX_PROFILE_V1_MIN_SIZE, info_out);
 	if (!nami_a7xx_profile_valid(p)) {
 		return NULL;
 	}

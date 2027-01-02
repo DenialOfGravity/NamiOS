@@ -15,6 +15,9 @@
 #include <unordered_map>
 #include <vector>
 
+#include "compiler_internal.hpp"
+#include "hakios-metal/a6xx.hpp"
+
 #ifndef HAKIOS_METAL_CACHE_FORMAT
 #define HAKIOS_METAL_CACHE_FORMAT 12  // 2: hm-int3; 3: hm-int4; 4: GPU-18 (dense UBO compaction); 5: DSP-14 (KernelTexture::lutBuffer + GammaLUTs TP R16Uint lowering); 6: GPU-21 (FS varyingNames for by-name [[user(...)]]/generated(...) linkage); 7: GPU-26 (native in-place YCbCr format 500 + P010 NIR lowering); 8: GPU-03 (A620 reg_size_vec4=64 + Kernel::hasBarrier); 9: GPU-33 (Resource::reads + attributeReaches); 10: GPU-50 (checksum, AIR front end, fine derivatives, padded colour outputs) + GPU-47 (HM_SCALAR_ALU by default); 11: GPU-55 Stage 2a (Kernel::threadgroupBasesUbo, numThreadgroupArgs, image/FP32 atomics, simd rotate/fill); 12: GPU-55 Stage 2b (Kernel::bindlessTex/Samp/bindlessArrays, dual TEX+IBO)
 #endif
@@ -57,6 +60,35 @@ size_t cacheSealedSize(const char* data, size_t size) {
 }
 size_t cacheSealedSize(const std::string& blob) {
     return cacheSealedSize(blob.data(), blob.size());
+}
+
+// What the compiler is, for the cache's key (shared across MESA=1 and non-Mesa builds).
+const char* const kCacheFormat = "hm-stage-format " HM_STR(HAKIOS_METAL_CACHE_FORMAT) " mesa " HAKIOS_METAL_MESA_ID;
+#ifdef HAKIOS_METAL_CACHE_BUILD
+const char* const kCacheBuild = HAKIOS_METAL_CACHE_BUILD;
+#else
+const char* const kCacheBuild = __DATE__ " " __TIME__;
+#endif
+const char* cacheKeyText() {
+    static const char* key = [] {
+        const char* e = getenv("HM_CACHE_KEY");
+        return e != nullptr && strcmp(e, "build") == 0 ? kCacheBuild : kCacheFormat;
+    }();
+    return key;
+}
+
+// Mixes Stage/Kernel sizes, iboBase, chipId, codegenFlags, and (for A7xx) explicit (chipGen, gen)
+// into a stage/kernel cache key hash. Preserves A6xx (chipGen == 6, including Pixel 5 A620) hashes
+// 100% bit-for-bit while guaranteeing A6xx and A7xx binaries never collide in shared caches.
+void mixChipIntoStageKey(Hash128& h, uint32_t iboBase, uint32_t flags, const a6xx::ChipInfo& c) {
+    const uint32_t layout[5] = {uint32_t(sizeof(Stage)), uint32_t(sizeof(Kernel)), iboBase, c.chipId, flags};
+    h.mix(layout, sizeof(layout));
+    if (a6xx::isA7xx(c)) {
+        static const char kA7GenTag[5] = {'a', '7', 'g', 'e', 'n'};
+        const uint32_t genPair[2] = {c.chipGen, c.gen};
+        h.mix(kA7GenTag, sizeof(kA7GenTag));
+        h.mix(genPair, sizeof(genPair));
+    }
 }
 
 // --- (GPU-55) Davinci stitched-library disk cache & thin MTLB builder (outside MESA guard) ---------------
@@ -530,9 +562,19 @@ size_t hakios_metal_stitch_build_mtlb(const struct hakios_metal_stitch_fn* fns, 
 
 }  // extern "C"
 
-#ifdef HAKIOS_METAL_MESA
+namespace hakios::metal {
+std::string stageCacheBaseKeyForChip(const a6xx::ChipInfo& chip, const void* bitcode, size_t size,
+                                     uint32_t iboBase, uint32_t codegenFlags) {
+    comp::Hash128 h;
+    const char* key = comp::cacheKeyText();
+    h.mix(key, strlen(key));
+    comp::mixChipIntoStageKey(h, iboBase, codegenFlags, chip);
+    if (bitcode != nullptr && size > 0) h.mix(bitcode, size);
+    return "/" + h.hex() + ".stage";
+}
+}  // namespace hakios::metal
 
-#include "compiler_internal.hpp"
+#ifdef HAKIOS_METAL_MESA
 
 #include <condition_variable>
 #include <dirent.h>
@@ -542,43 +584,21 @@ size_t hakios_metal_stitch_build_mtlb(const struct hakios_metal_stitch_fn* fns, 
 #include <sys/mman.h>
 #include <thread>
 
-#include "hakios-metal/a6xx.hpp"
 #include "hakios-metal/trace.hpp"
 
 namespace hakios::metal {
 
 namespace comp {
 constexpr uint32_t kCacheMagic = 0x53434d48;   // "HMCS"
-// What the compiler is, for the cache's key.
-// (redfin hm-cache) HM_CACHE_KEY=format (default): the stage format's version below, BUMPED BY HAND whenever what a
-// compile produces or what Stage/Kernel hold changes (codegen, a lowering, the AIR front end's output, the layout this
-// file writes), plus the Mesa this is linked against (its version and a hash of our Mesa patches and AIR front end:
-// HAKIOS_METAL_MESA_ID, build.sh). A rebuild of the plug-in or a change elsewhere in the core then keeps the cache, so a
-// bundle swap no longer empties it. A forgotten bump is what HM_CACHE_VERIFY=N is for. HM_CACHE_KEY=build: the old
-// key, the hash of this file, the headers and the Mesa archives (HAKIOS_METAL_CACHE_BUILD), empty after any core change.
-const char* const kCacheFormat = "hm-stage-format " HM_STR(HAKIOS_METAL_CACHE_FORMAT) " mesa " HAKIOS_METAL_MESA_ID;
-#ifdef HAKIOS_METAL_CACHE_BUILD
-const char* const kCacheBuild = HAKIOS_METAL_CACHE_BUILD;
-#else
-const char* const kCacheBuild = __DATE__ " " __TIME__;
-#endif
-const char* cacheKeyText() {
-    static const char* key = [] {
-        const char* e = getenv("HM_CACHE_KEY");
-        return e != nullptr && strcmp(e, "build") == 0 ? kCacheBuild : kCacheFormat;
-    }();
-    return key;
-}
 
 // The 128-bit hash the cache names files by (unconditional key helper used by both disk cache and BinaryArchive)
 
 std::string stageCacheKey(const void* bitcode, size_t size, const FunctionConstants& constants, uint32_t iboBase, const KnownBuffer* known, uint8_t rotation, const YcbcrLowering* ycbcr, bool msaaFbRead) {
     Hash128 h;
     // (redfin hm-cache) and the chip: the host's hm-seed compiles for the phone's (--chip), the tests for two
-    const uint32_t layout[5] = {uint32_t(sizeof(Stage)), uint32_t(sizeof(Kernel)), iboBase, a6xx::chip().chipId, stageCodegenFlags()};
     const char* key = cacheKeyText();
     h.mix(key, strlen(key));
-    h.mix(layout, sizeof(layout));
+    mixChipIntoStageKey(h, iboBase, stageCodegenFlags(), a6xx::chip());
     h.mix(bitcode, size);
     for (const FunctionConstant& c : constants) {
         h.mix(&c.index, sizeof(c.index));

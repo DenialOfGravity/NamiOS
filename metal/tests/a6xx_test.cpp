@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "hakios-metal/a6xx.hpp"
+#include "hakios-metal/compiler.hpp"
 #include "hakios-metal/pm4.hpp"
 #include "test.hpp"
 
@@ -1073,4 +1074,93 @@ TEST(a640_chip_row_is_mesas_fd640) {
         else if (w.reg == REG_A6XX_RB_UNKNOWN_8E01) CHECK_EQ(v, 1u);
         else CHECK_EQ(v, w.value);
     }
+}
+
+// --- (SYS-77 Stage 3B) Adreno 730/740/750 chip catalog & shader cache key discrimination --------------------------------
+TEST(a7xx_chip_rows_and_cache_key_discrimination) {
+    // 1. Verify A6xx rows remain chipGen == 6 (Pixel 5 A620 & SM8250 A650 untouched)
+    CHECK(chipFor(0x06020000u) == &kChipA620);
+    CHECK_EQ(kChipA620.chipGen, 6u);
+    CHECK_EQ(kChipA620.gen, 1u);
+    CHECK(!isA7xx(kChipA620));
+
+    CHECK(chipFor(0x06050002u) == &kChipA650);
+    CHECK_EQ(kChipA650.chipGen, 6u);
+    CHECK_EQ(kChipA650.gen, 3u);
+    CHECK(!isA7xx(kChipA650));
+
+    // 2. Verify A730 / A740 / A750 lookup and Mesa 25.0.7 geometry (__info19/__info21/__info25)
+    CHECK(chipFor(0x07030001u) == &kChipA730);
+    CHECK(chipFor(0x43050a01u) == &kChipA740);
+    CHECK(chipFor(0x43051401u) == &kChipA750);
+    CHECK(chipFor(0x07000200u) == nullptr);   // A702 is A6xx gen1, not A7xx
+    CHECK(chipFor(0x07030002u) == nullptr);   // FD725 distinct from FD730
+    CHECK(chipFor(0x43050a00u) == nullptr);   // FDA32 distinct from FD740
+
+    CHECK_EQ(kChipA730.chipGen, 7u);
+    CHECK_EQ(kChipA730.gen, 1u);
+    CHECK(isA7xx(kChipA730));
+    CHECK_EQ(kChipA730.numCcu, 4u);
+    CHECK_EQ(kChipA730.numSpCores, 4u);
+    CHECK_EQ(kChipA730.gmemBytes, 2u * 1024u * 1024u);
+    CHECK_EQ(kChipA730.tileAlignW, 64u);
+    CHECK_EQ(kChipA730.tileAlignH, 32u);
+    CHECK_EQ(kChipA730.highestBankBit, 16u);
+    CHECK_EQ(kChipA730.ubwcSwizzle, 6u);
+    CHECK_EQ(kChipA730.macrotileMode, 1u);
+    CHECK_EQ(gmemCcuColorOffset(kChipA730), 0x1f8000u);
+
+    CHECK_EQ(kChipA740.chipGen, 7u);
+    CHECK_EQ(kChipA740.gen, 2u);
+    CHECK(isA7xx(kChipA740));
+    CHECK_EQ(kChipA740.numCcu, 6u);
+    CHECK_EQ(kChipA740.numSpCores, 6u);
+    CHECK_EQ(kChipA740.gmemBytes, 3u * 1024u * 1024u);
+    CHECK_EQ(kChipA740.tileAlignW, 96u);
+    CHECK_EQ(kChipA740.tileAlignH, 32u);
+    CHECK_EQ(kChipA740.highestBankBit, 16u);
+    CHECK_EQ(gmemCcuColorOffset(kChipA740), 0x2f4000u);
+
+    CHECK_EQ(kChipA750.chipGen, 7u);
+    CHECK_EQ(kChipA750.gen, 3u);
+    CHECK(isA7xx(kChipA750));
+    CHECK_EQ(kChipA750.numCcu, 6u);
+    CHECK_EQ(kChipA750.numSpCores, 6u);
+    CHECK_EQ(kChipA750.gmemBytes, 3u * 1024u * 1024u);
+    CHECK_EQ(kChipA750.magic.pcModeCntl, 0x00003f1fu);
+    CHECK_EQ(kChipA750.magic.ucheUnknown0E12, 0x40000000u);
+    CHECK_EQ(gmemCcuColorOffset(kChipA750), 0x2f4000u);
+
+    // 3. Stage/shader cache key discrimination across A620, A650, A730, A740, A750
+    static const uint8_t sampleAir[] = {'B', 'C', 0xc0, 0xde, 0x01, 0x02, 0x03, 0x04};
+    const std::string k620 = hakios::metal::stageCacheBaseKeyForChip(kChipA620, sampleAir, sizeof(sampleAir), 0u, 0u);
+    const std::string k650 = hakios::metal::stageCacheBaseKeyForChip(kChipA650, sampleAir, sizeof(sampleAir), 0u, 0u);
+    const std::string k730 = hakios::metal::stageCacheBaseKeyForChip(kChipA730, sampleAir, sizeof(sampleAir), 0u, 0u);
+    const std::string k740 = hakios::metal::stageCacheBaseKeyForChip(kChipA740, sampleAir, sizeof(sampleAir), 0u, 0u);
+    const std::string k750 = hakios::metal::stageCacheBaseKeyForChip(kChipA750, sampleAir, sizeof(sampleAir), 0u, 0u);
+
+    CHECK(!k620.empty() && k620[0] == '/' && k620.size() == 1 + 32 + 6);
+    CHECK(k620 != k650);
+    CHECK(k620 != k730);
+    CHECK(k620 != k740);
+    CHECK(k620 != k750);
+    CHECK(k650 != k730);
+    CHECK(k650 != k740);
+    CHECK(k650 != k750);
+    CHECK(k730 != k740);
+    CHECK(k730 != k750);
+    CHECK(k740 != k750);
+
+    // Even with an identical chipId, chipGen=6 vs chipGen=7 must never collide.
+    ChipInfo synthA6 = kChipA620;
+    ChipInfo synthA7 = kChipA620;
+    synthA7.chipGen = 7u;
+    CHECK(hakios::metal::stageCacheBaseKeyForChip(synthA6, sampleAir, sizeof(sampleAir), 0u, 0u) !=
+          hakios::metal::stageCacheBaseKeyForChip(synthA7, sampleAir, sizeof(sampleAir), 0u, 0u));
+
+    // Distinct A7xx sub-generations with identical chipId must also differ.
+    ChipInfo synthA7Gen2 = synthA7;
+    synthA7Gen2.gen = 2u;
+    CHECK(hakios::metal::stageCacheBaseKeyForChip(synthA7, sampleAir, sizeof(sampleAir), 0u, 0u) !=
+          hakios::metal::stageCacheBaseKeyForChip(synthA7Gen2, sampleAir, sizeof(sampleAir), 0u, 0u));
 }

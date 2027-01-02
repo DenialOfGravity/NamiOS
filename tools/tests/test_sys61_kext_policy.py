@@ -84,6 +84,7 @@ class TestSys61Contracts(unittest.TestCase):
             sorted([
                 "QcomSM7150Profile", "QcomSM8150Profile", "QcomSM7250Profile",
                 "QcomSM8250Profile", "QcomSM8350Profile", "QcomSM8450Profile",
+                "QcomSM8550Profile", "QcomSM8650Profile",
                 "QcomAdrenoA7xx", "QcomPCIeDWC", "QcomMHI",
                 "QcomSMMU", "QcomThermal", "QcomQSEE",
                 "QcomPMU", "QcomStorageUFS", "QcomUSB", "QcomDisplayMDSS",

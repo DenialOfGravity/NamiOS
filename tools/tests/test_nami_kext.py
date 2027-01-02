@@ -1114,12 +1114,12 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
             self.assertEqual(summary["prelink_check"]["count"], 26)
 
     def test_central_kext_registry_and_all_devices_sync(self):
-        """SYS-38/SYS-53/SYS-60/SYS-72/SYS-77/SYS-78: Verify central kexts/ registry (39 canonical kexts) and --all-devices --check-sync across all 6 packs."""
+        """SYS-38/SYS-53/SYS-60/SYS-72/SYS-77/SYS-78: Verify central kexts/ registry (41 canonical kexts) and --all-devices --check-sync across all 6 packs."""
         import tomllib
 
         bdk = _load_module("build_device_kexts", TOOLS_DIR / "build-device-kexts.py")
         reg = bdk.load_kext_registry(REPO_ROOT)
-        self.assertEqual(len(reg), 39, f"expected 39 canonical registry kexts, got {sorted(reg)}")
+        self.assertEqual(len(reg), 41, f"expected 41 canonical registry kexts, got {sorted(reg)}")
         self.assertEqual(
             sorted(k for k, v in reg.items() if v.get("category") == "base"),
             ["NamiAMFI", "NamiCoreCrypto"],
@@ -1129,6 +1129,7 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
             [
                 "QcomSM7150Profile", "QcomSM7250Profile", "QcomSM8150Profile",
                 "QcomSM8250Profile", "QcomSM8350Profile", "QcomSM8450Profile",
+                "QcomSM8550Profile", "QcomSM8650Profile",
             ],
         )
         self.assertEqual(
@@ -1147,7 +1148,7 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
         # Verify all 6 device packs are thin name-only manifests with zero inline [[kext]] blocks
         expected_devices = {"redfin": 26, "bramble": 24, "barbet": 23, "sunfish": 22, "flame": 18, "cheetah": 7}
         sync = bdk.check_all_devices_kexts_sync(repo_root=REPO_ROOT)
-        self.assertEqual(sync["registry_count"], 39)
+        self.assertEqual(sync["registry_count"], 41)
         by_dev = {d["device"]: d for d in sync["devices"]}
         self.assertTrue(set(expected_devices).issubset(by_dev), f"missing expected devices: {set(expected_devices) - set(by_dev)}")
         for dev, count in expected_devices.items():

@@ -202,8 +202,99 @@ extern "C" {
 #define A7_CP_THREAD_CONCURRENT_BIN_DISABLE   (1u << 27)
 #define A7_CP_THREAD_SYNC_THREADS             (1u << 31)
 
+/* CP_EVENT_WRITE7 event types & flags (Linux adreno_pm4.xml / a6xx_gpu.c) */
+#define A7_EVENT_CACHE_FLUSH_TS               4u
+#define A7_EV7_WRITE_SRC_EV                   (0u << 8)
+#define A7_EV7_WRITE_DST_MEM                  (0u << 11)
+#define A7_EV7_WRITE_ENABLED                  (1u << 12)
+#define A7_EV7_WRITE_SAMPLE_COUNT             (0u << 13)
+
+/* ---- HFI v2 message protocol (Linux v6.14 drivers/gpu/drm/msm/adreno/a6xx_hfi.{h,c}) ---- */
+#define A7_HFI_MSG_CMD                        0u
+#define A7_HFI_MSG_ACK                        1u
+#define A7_HFI_H2F_MSG_INIT                   0u
+#define A7_HFI_H2F_MSG_FW_VERSION             1u
+#define A7_HFI_H2F_MSG_BW_TABLE               3u
+#define A7_HFI_H2F_MSG_PERF_TABLE             4u
+#define A7_HFI_H2F_MSG_TEST                   5u
+#define A7_HFI_H2F_MSG_START                  10u
+#define A7_HFI_H2F_MSG_CORE_FW_START          14u
+#define A7_HFI_H2F_MSG_GX_BW_PERF_VOTE        30u
+#define A7_HFI_H2F_MSG_PREPARE_SLUMBER        33u
+
+#define A7_HFI_FW_VERSION_1_10                ((1u << 28) | (1u << 19) | (1u << 17))
+#define A7_HFI_BOOT_COLD                      1u
+#define A7_HFI_BOOT_WARM                      2u
+
+#define A7_HFI_BW_MAX_LEVELS                  16u
+#define A7_HFI_DDR_MAX_CMDS                   8u
+#define A7_HFI_CNOC_MAX_CMDS                  6u
+
+#define A7_BCM_TCS_COMMIT_BIT                 (1u << 30)
+#define A7_BCM_TCS_VALID_BIT                  (1u << 29)
+#define A7_BCM_TCS_VOTE_MASK                  0x3fffu
+
+struct nami_a7xx_hfi_gmu_init_cmd {
+	uint32_t header;
+	uint32_t seg_id;
+	uint32_t dbg_buffer_addr;
+	uint32_t dbg_buffer_size;
+	uint32_t boot_state;
+};
+
+struct nami_a7xx_hfi_fw_version_cmd {
+	uint32_t header;
+	uint32_t supported_version;
+};
+
+/* Binary wire format of HFI_H2F_MSG_BW_TABLE (160 dwords = 640 bytes). */
+struct nami_a7xx_hfi_bw_table_msg {
+	uint32_t header;
+	uint32_t bw_level_num;
+	uint32_t cnoc_cmds_num;
+	uint32_t ddr_cmds_num;
+	uint32_t cnoc_wait_bitmask;
+	uint32_t ddr_wait_bitmask;
+	uint32_t cnoc_cmds_addrs[A7_HFI_CNOC_MAX_CMDS];
+	uint32_t cnoc_cmds_data[2][A7_HFI_CNOC_MAX_CMDS];
+	uint32_t ddr_cmds_addrs[A7_HFI_DDR_MAX_CMDS];
+	uint32_t ddr_cmds_data[A7_HFI_BW_MAX_LEVELS][A7_HFI_DDR_MAX_CMDS];
+};
+
+struct nami_a7xx_hfi_gx_bw_perf_vote_cmd {
+	uint32_t header;
+	uint32_t ack_type;
+	uint32_t freq;
+	uint32_t bw;
+};
+
+struct nami_a7xx_bcm_addrs {
+	uint32_t sh0;
+	uint32_t mc0;
+	uint32_t acv;
+	uint32_t cn0;
+};
+
+struct nami_a7xx_bcm_aux {
+	uint32_t unit;  /* cmd-db BCM unit (bytes/s per vote unit) */
+	uint16_t width; /* cmd-db BCM bus width */
+	uint8_t  vcd;   /* cmd-db VCD clock domain index */
+	uint8_t  reserved;
+};
+
 /* ---- Shared CPU/GMU pwrup_reglist binary layout (Linux a6xx_gpu.h cpu_gpu_lock) ---- */
 #define A7_PWRUP_MAX_PAIRS                    62u
+#define A7_PWRUP_F_INCLUDE_PROTECT            (1u << 0) /* prepend CP_PROTECT_CNTL + slots to ifpc_list */
+#define A7_PWRUP_F_INCLUDE_UBWC_NC            (1u << 1) /* append missing UBWC NC_MODE regs to preemption_list */
+
+struct nami_a7xx_pwrup_hdr {
+	uint32_t gpu_req;
+	uint32_t cpu_req;
+	uint32_t turn;
+	uint8_t  ifpc_list_len;
+	uint8_t  preemption_list_len;
+	uint16_t dynamic_list_len;
+};
 
 struct nami_a7xx_cpu_gpu_lock {
 	uint32_t gpu_req;
@@ -213,6 +304,16 @@ struct nami_a7xx_cpu_gpu_lock {
 	uint8_t  preemption_list_len;
 	uint16_t dynamic_list_len;
 	uint64_t regs[A7_PWRUP_MAX_PAIRS]; /* pairs of (reg_off_lo32 | reg_val_hi32) */
+};
+
+/* Circular BR-only PM4 ringbuffer builder (power-of-two size_dwords). */
+#define A7_RING_MAX_IBS                       64u
+
+struct nami_a7xx_ring {
+	uint32_t *buf;
+	uint32_t  size_dwords;
+	uint32_t  mask;
+	uint32_t  wptr;
 };
 
 /* Computed UBWC NC_MODE register bundle */
@@ -275,6 +376,39 @@ uint32_t nami_a7xx_emit_br_submit(uint32_t *dst, uint32_t max_dwords,
              uint64_t ib_iova, uint32_t ib_dwords,
              uint64_t fence_iova, uint32_t fence_seq);
 
+/* Build HFI v2 message header dword ((seq << 20) | (CMD << 16) | (dwords << 8) | id). */
+uint32_t nami_a7xx_hfi_header(uint32_t msg_id, uint32_t dwords, uint32_t seqnum);
+
+/* Encode an RPMh BCM TCS command word (A7xx votes on both x and y for DDR BCMs). */
+uint32_t nami_a7xx_bcm_tcs_cmd(bool commit, bool valid, uint32_t vote_x, uint32_t vote_y);
+
+/*
+ * Build HFI_H2F_MSG_INIT packet and return the GMU chip ID for GMU_GENERAL_10
+ * (honoring profile->gmu_chipid on A740/A750). Returns true on success.
+ */
+bool     nami_a7xx_hfi_build_gmu_init(const struct nami_a7xx_profile *prof,
+             uint32_t dbg_iova, uint32_t dbg_size, uint32_t boot_state, uint32_t seqnum,
+             struct nami_a7xx_hfi_gmu_init_cmd *out_msg, uint32_t *out_gmu_chipid);
+
+/*
+ * Build HFI_H2F_MSG_BW_TABLE (A7XX_HFI_BW_TABLE) packet for A730/A740/A750.
+ * When `bw_kbps != NULL && bw_count > 0 && sh_aux != NULL && mc_aux != NULL`,
+ * dynamically computes A7xx x+y BCM TCS votes for SH0/MC0 + ACV perfmode.
+ * Otherwise emits the Linux static A730 12-level table (GEN1) or single-off
+ * fallback table (GEN2/GEN3). Returns true on success.
+ */
+bool     nami_a7xx_hfi_build_bw_table(const struct nami_a7xx_profile *prof,
+             const struct nami_a7xx_bcm_addrs *addrs,
+             const uint32_t *bw_kbps, uint32_t bw_count,
+             const struct nami_a7xx_bcm_aux *sh_aux,
+             const struct nami_a7xx_bcm_aux *mc_aux,
+             uint32_t seqnum, struct nami_a7xx_hfi_bw_table_msg *out_msg);
+
+/* Build HFI_H2F_MSG_GX_BW_PERF_VOTE packet. */
+bool     nami_a7xx_hfi_build_gx_bw_perf_vote(uint32_t freq_idx, uint32_t bw_idx,
+             uint32_t ab_vote, uint32_t seqnum,
+             struct nami_a7xx_hfi_gx_bw_perf_vote_cmd *out_msg);
+
 /*
  * Populate the shared GMU/IFPC pwrup_reglist buffer (`struct nami_a7xx_cpu_gpu_lock`)
  * by reading current register values via `io->gpu_rd32`.
@@ -285,10 +419,30 @@ uint32_t nami_a7xx_build_pwrup_reglist(const struct nami_a7xx_profile *prof,
              struct nami_a7xx_cpu_gpu_lock *out);
 
 /*
- * Program A7xx core registers (HWCG, GBIF QoS, UCHE trap/ways/CMDQ, UBWC NC_MODE,
- * CP_PROTECT 48-slot table, BR/BV/LPAC APRIV, RBBM_INT_0_MASK, SQE/RB/BV RPTR,
- * and GMU v3 TCM retention + log/chipid + AHB fence range) via `io`.
- * Returns 0 on success, -1 on invalid arguments.
+ * Dynamic pwrup_reglist memory-image builder supporting arbitrary page-sized buffers,
+ * optional CP_PROTECT_CNTL + CP_PROTECT slots in ifpc_list (`A7_PWRUP_F_INCLUDE_PROTECT`),
+ * and deduplicated non-cached UBWC registers in preemption_list (`A7_PWRUP_F_INCLUDE_UBWC_NC`).
+ * Works both with live MMIO (`io != NULL`) and offline/computed UBWC values (`io == NULL`).
+ * Returns total (reg, val) pairs written, or 0 on invalid arguments / insufficient buffer.
+ */
+uint32_t nami_a7xx_build_pwrup_image(const struct nami_a7xx_profile *prof,
+             const struct nami_a7xx_io_ops *io, void *io_ctx,
+             uint32_t flags, void *out_buf, size_t out_bytes);
+
+/* Circular BR-only PM4 ringbuffer helpers (wrap-safe, power-of-two ring). */
+bool     nami_a7xx_ring_init(struct nami_a7xx_ring *r, uint32_t *buf, uint32_t size_dwords);
+uint32_t nami_a7xx_ring_free_dwords(const struct nami_a7xx_ring *r, uint32_t rptr);
+uint32_t nami_a7xx_ring_emit_cp_init(struct nami_a7xx_ring *r, uint32_t rptr,
+             uint64_t pwrup_reglist_iova);
+uint32_t nami_a7xx_ring_emit_br_submit(struct nami_a7xx_ring *r, uint32_t rptr,
+             const uint64_t *ib_iovas, const uint32_t *ib_dwords, uint32_t ib_count,
+             uint64_t fence_iova, uint32_t fence_seq, bool emit_cache_flush_ts);
+
+/*
+ * Program A7xx core registers (HWCG / global CGC on A750, GBIF QoS, UCHE trap/ways/CMDQ,
+ * UBWC NC_MODE, CP_PROTECT 48-slot table, BR/BV/LPAC APRIV, TPL1 ECO on A750,
+ * RBBM_INT_0_MASK, SQE/RB/BV RPTR, and GMU v3 TCM retention + log/chipid + AHB fence)
+ * via `io`. Returns 0 on success, -1 on invalid arguments.
  */
 int      nami_a7xx_hw_program_init(const struct nami_a7xx_profile *prof,
              const struct nami_a7xx_io_ops *io, void *io_ctx,

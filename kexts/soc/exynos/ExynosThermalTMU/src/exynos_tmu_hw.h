@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include "nami_fdt.h"
+#include "nami_mbox.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -310,7 +311,7 @@ exynos_tmu_decode_intstat(uint32_t intstat, uint8_t *rise_mask_out, uint8_t *fal
 }
 
 /* ==========================================================================
- * 4. ACPM TMU IPC Packet Framing & Bounds-Checked Mailbox Ring Transport
+ * 4. ACPM TMU IPC Packet Framing (over core/nami_mbox, SYS-85)
  * ========================================================================== */
 
 /* GS101 / GS201 ACPM TMU IPC protocol message types (channel 9). */
@@ -329,26 +330,9 @@ exynos_tmu_decode_intstat(uint32_t intstat, uint8_t *rise_mask_out, uint8_t *fal
 #define EXYNOS_ACPM_TMU_IPC_CHANGE_HYSTERESIS  0x0Du
 #define EXYNOS_ACPM_TMU_IPC_THRESHOLD_TRIP     0x10u
 
-/* ACPM mailbox & shared SRAM descriptor offsets (verified on GS201). */
-#define EXYNOS_ACPM_SRAM_DEFAULT_SIZE          0x48000u
-#define EXYNOS_ACPM_INITDATA_DEFAULT_OFF       0x0A000u
-#define EXYNOS_ACPM_MBOX_INTCR0                0x0024u
-#define EXYNOS_ACPM_MBOX_INTGR1                0x0040u
-#define EXYNOS_ACPM_INIT_CH_TAB_OFF            0x0008u
-#define EXYNOS_ACPM_INIT_AP_MAX_OFF            0x0018u
-#define EXYNOS_ACPM_DESC_STRIDE                0x0048u
-#define EXYNOS_ACPM_DESC_ID_OFF                0x0000u
-#define EXYNOS_ACPM_DESC_TYPE_OFF              0x000Cu
-#define EXYNOS_ACPM_DESC_RX_REAR_OFF           0x0010u
-#define EXYNOS_ACPM_DESC_RX_FRONT_OFF          0x0014u
-#define EXYNOS_ACPM_DESC_RX_BASE_OFF           0x0018u
-#define EXYNOS_ACPM_DESC_TX_REAR_OFF           0x0028u
-#define EXYNOS_ACPM_DESC_TX_FRONT_OFF          0x002Cu
-#define EXYNOS_ACPM_DESC_TX_BASE_OFF           0x0030u
-#define EXYNOS_ACPM_DESC_Q_LEN_OFF             0x0034u
-#define EXYNOS_ACPM_DESC_Q_ELEM_OFF            0x0038u
-#define EXYNOS_ACPM_SEQ_SHIFT                  16u
-#define EXYNOS_ACPM_SEQ_MASK                   0x3Fu
+#define EXYNOS_TMU_ACPM_SRAM_DEFAULT_SIZE      0x48000u
+#define EXYNOS_TMU_ACPM_INITDATA_DEFAULT_OFF   0x0A000u
+#define EXYNOS_TMU_ACPM_TIMEOUT_MS             20u
 
 struct exynos_acpm_tmu_resp {
 	uint8_t  type;
@@ -416,11 +400,9 @@ exynos_acpm_tmu_decode_resp(const uint32_t cmd[4], struct exynos_acpm_tmu_resp *
 	return true;
 }
 
-/* Mockable MMIO/SRAM accessors shared between host ASan+UBSan tests and kernel kext. */
+/* Mockable direct TMU bank MMIO accessors shared between host tests and kernel kext. */
 enum exynos_tmu_io_space {
 	EXYNOS_TMU_SPACE_BANK = 0,
-	EXYNOS_TMU_SPACE_MBOX = 1,
-	EXYNOS_TMU_SPACE_SRAM = 2,
 };
 
 struct exynos_tmu_io_ops {
@@ -429,144 +411,38 @@ struct exynos_tmu_io_ops {
 	void     (*delay_us)(void *ctx, uint32_t us);
 };
 
-struct exynos_tmu_acpm_ctx {
-	uint32_t sram_size;
-	uint32_t initdata_off;
-	uint32_t channel;
-	uint32_t seq;
-	uint32_t max_poll_us;
-};
-
 /*
- * Single polled 4-word ACPM IPC transaction on `acpm->channel` (default 9 for TMU).
- * Strictly validates SRAM descriptor table bounds, alignment, queue lengths, and
- * ring indices before writing a single word. Safe to run in parallel with ExynosSoC's
- * channel 2 because INTGR1/INTCR0 are W1S/W1C per-channel bits and each channel
- * owns disjoint RX/TX ring buffers in ACPM SRAM.
+ * Send a 4-word ACPM TMU IPC request through `core/nami_mbox` and return the
+ * matching 4-word reply in `rep_out` (if non-NULL). The unified ACPM mailbox
+ * provider owns SRAM ring validation, per-channel locking, seq stamping in
+ * cmd[0][21:16], stale TX drain, and doorbell handling (kernel.md L69, SYS-85).
  */
 static inline bool
-exynos_tmu_acpm_xfer(const struct exynos_tmu_io_ops *ops, void *io_ctx,
-    struct exynos_tmu_acpm_ctx *acpm, uint32_t cmd[4])
+exynos_tmu_mbox_xfer(nami_mbox_chan_t *chan, const uint32_t req[4],
+    uint32_t rep_out[4], uint32_t timeout_ms)
 {
-	if (ops == NULL || ops->rd32 == NULL || ops->wr32 == NULL ||
-	    acpm == NULL || cmd == NULL) {
+	if (chan == NULL || req == NULL) {
 		return false;
 	}
-	if (acpm->channel >= 32u || acpm->sram_size < acpm->initdata_off + 0x20u) {
+	uint32_t rep[4] = { 0u, 0u, 0u, 0u };
+	size_t rlen = 0u;
+	if (nami_mbox_xfer(chan, req, 4u * sizeof(uint32_t), rep, sizeof(rep), &rlen,
+	    timeout_ms ? timeout_ms : EXYNOS_TMU_ACPM_TIMEOUT_MS) != 0 ||
+	    rlen < sizeof(rep)) {
 		return false;
 	}
+	if (rep_out != NULL) {
+		memcpy(rep_out, rep, sizeof(rep));
+	}
+	return true;
+}
 
-	uint32_t ch_tab = ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u,
-	    acpm->initdata_off + EXYNOS_ACPM_INIT_CH_TAB_OFF);
-	uint32_t ap_max = ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u,
-	    acpm->initdata_off + EXYNOS_ACPM_INIT_AP_MAX_OFF);
-	if (ap_max == 0u || ap_max > 32u || (ch_tab & 3u) != 0u ||
-	    (uint64_t)ch_tab + (uint64_t)ap_max * EXYNOS_ACPM_DESC_STRIDE > acpm->sram_size) {
-		return false;
-	}
-
-	uint32_t desc = 0u;
-	bool found = false;
-	for (uint32_t i = 0u; i < ap_max; i++) {
-		uint32_t cand = ch_tab + i * EXYNOS_ACPM_DESC_STRIDE;
-		if (ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, cand + EXYNOS_ACPM_DESC_ID_OFF) ==
-		    acpm->channel) {
-			desc = cand;
-			found = true;
-			break;
-		}
-	}
-	if (!found) {
-		return false;
-	}
-
-	uint32_t dtype  = ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, desc + EXYNOS_ACPM_DESC_TYPE_OFF);
-	uint32_t q_len  = ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, desc + EXYNOS_ACPM_DESC_Q_LEN_OFF);
-	uint32_t q_elem = ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, desc + EXYNOS_ACPM_DESC_Q_ELEM_OFF);
-	if (dtype != 1u || q_len < 3u || q_len > 256u || (q_elem != 4u && q_elem != 16u)) {
-		return false;
-	}
-
-	uint32_t rx_rear_off  = ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, desc + EXYNOS_ACPM_DESC_RX_REAR_OFF);
-	uint32_t rx_front_off = ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, desc + EXYNOS_ACPM_DESC_RX_FRONT_OFF);
-	uint32_t rx_base      = ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, desc + EXYNOS_ACPM_DESC_RX_BASE_OFF);
-	uint32_t tx_rear_off  = ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, desc + EXYNOS_ACPM_DESC_TX_REAR_OFF);
-	uint32_t tx_front_off = ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, desc + EXYNOS_ACPM_DESC_TX_FRONT_OFF);
-	uint32_t tx_base      = ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, desc + EXYNOS_ACPM_DESC_TX_BASE_OFF);
-
-	uint64_t q_bytes = (uint64_t)q_len * 16u;
-	if ((rx_rear_off & 3u) != 0u || (rx_front_off & 3u) != 0u ||
-	    (tx_rear_off & 3u) != 0u || (tx_front_off & 3u) != 0u ||
-	    (rx_base & 3u) != 0u || (tx_base & 3u) != 0u ||
-	    (uint64_t)rx_rear_off + 4u > acpm->sram_size ||
-	    (uint64_t)rx_front_off + 4u > acpm->sram_size ||
-	    (uint64_t)tx_rear_off + 4u > acpm->sram_size ||
-	    (uint64_t)tx_front_off + 4u > acpm->sram_size ||
-	    (uint64_t)rx_base + q_bytes > acpm->sram_size ||
-	    (uint64_t)tx_base + q_bytes > acpm->sram_size) {
-		return false;
-	}
-
-	uint32_t rx_rear  = ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, rx_rear_off);
-	uint32_t rx_front = ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, rx_front_off);
-	uint32_t tx_rear  = ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, tx_rear_off);
-	uint32_t tx_front = ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, tx_front_off);
-	if (rx_rear >= q_len || rx_front >= q_len || tx_rear >= q_len || tx_front >= q_len) {
-		return false;
-	}
-	/* Drain any stale unread bootloader replies in the TX ring before issuing a new request. */
-	if (tx_front != tx_rear) {
-		tx_rear = tx_front;
-		ops->wr32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, tx_rear_off, tx_rear);
-		ops->wr32(io_ctx, EXYNOS_TMU_SPACE_MBOX, 0u, EXYNOS_ACPM_MBOX_INTCR0,
-		    1u << acpm->channel);
-	}
-	uint32_t next_front = (rx_front + 1u) % q_len;
-	if (next_front == rx_rear) {
-		return false;
-	}
-
-	uint32_t seq = (acpm->seq++ & EXYNOS_ACPM_SEQ_MASK);
-	if (seq == 0u) {
-		seq = 1u;
-		acpm->seq = 2u;
-	}
-	cmd[0] = (cmd[0] & ~(EXYNOS_ACPM_SEQ_MASK << EXYNOS_ACPM_SEQ_SHIFT)) |
-	    (seq << EXYNOS_ACPM_SEQ_SHIFT);
-
-	for (uint32_t i = 0u; i < 4u; i++) {
-		ops->wr32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, rx_base + rx_front * 16u + i * 4u, cmd[i]);
-	}
-	ops->wr32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, rx_front_off, next_front);
-	ops->wr32(io_ctx, EXYNOS_TMU_SPACE_MBOX, 0u, EXYNOS_ACPM_MBOX_INTGR1, 1u << acpm->channel);
-
-	uint32_t limit = acpm->max_poll_us ? acpm->max_poll_us : 50000u;
-	for (uint32_t tries = 0u; tries < limit; tries++) {
-		uint32_t cur_front = ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, tx_front_off);
-		while (cur_front < q_len && cur_front != tx_rear) {
-			uint32_t slot = tx_rear;
-			uint32_t rep[4];
-			for (uint32_t i = 0u; i < 4u; i++) {
-				rep[i] = ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u,
-				    tx_base + slot * 16u + i * 4u);
-			}
-			tx_rear = (slot + 1u) % q_len;
-			ops->wr32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, tx_rear_off, tx_rear);
-			ops->wr32(io_ctx, EXYNOS_TMU_SPACE_MBOX, 0u, EXYNOS_ACPM_MBOX_INTCR0,
-			    1u << acpm->channel);
-			uint32_t rseq = (rep[0] >> EXYNOS_ACPM_SEQ_SHIFT) & EXYNOS_ACPM_SEQ_MASK;
-			if (rseq == seq || rseq == 0u) {
-				for (uint32_t i = 0u; i < 4u; i++) {
-					cmd[i] = rep[i];
-				}
-				return true;
-			}
-		}
-		if (ops->delay_us != NULL) {
-			ops->delay_us(io_ctx, 1u);
-		}
-	}
-	return false;
+static inline bool
+exynos_tmu_mbox_init(nami_mbox_chan_t *chan, uint32_t timeout_ms, uint32_t rep_out[4])
+{
+	uint32_t req[4];
+	exynos_acpm_tmu_encode_req(EXYNOS_ACPM_TMU_IPC_INIT, 0u, 0u, 0u, 0u, 0u, req);
+	return exynos_tmu_mbox_xfer(chan, req, rep_out, timeout_ms);
 }
 
 /* ==========================================================================
@@ -1031,7 +907,7 @@ exynos_tmu_discover_fdt(struct exynos_tmu_fdt_info *out)
 	}
 	if (acpm_ipc != NAMI_FDT_NODE_INVALID && nami_fdt_node_enabled(acpm_ipc)) {
 		uint64_t mbox_pa = 0u, sram_pa = 0u, sram_sz = 0u;
-		uint32_t init_off = EXYNOS_ACPM_INITDATA_DEFAULT_OFF;
+		uint32_t init_off = EXYNOS_TMU_ACPM_INITDATA_DEFAULT_OFF;
 		(void)nami_fdt_get_reg(acpm_ipc, 0u, &mbox_pa, NULL);
 		(void)nami_fdt_get_reg(acpm_ipc, 1u, &sram_pa, &sram_sz);
 		(void)nami_fdt_get_u32(acpm_ipc, "initdata-base", &init_off);
@@ -1042,7 +918,7 @@ exynos_tmu_discover_fdt(struct exynos_tmu_fdt_info *out)
 			out->acpm_mbox_pa      = mbox_pa;
 			out->acpm_sram_pa      = sram_pa;
 			out->acpm_sram_size    = (sram_sz >= init_off + 0x100u && sram_sz <= (1u << 20))
-			    ? (uint32_t)sram_sz : EXYNOS_ACPM_SRAM_DEFAULT_SIZE;
+			    ? (uint32_t)sram_sz : EXYNOS_TMU_ACPM_SRAM_DEFAULT_SIZE;
 			out->acpm_initdata_off = init_off;
 		}
 	}

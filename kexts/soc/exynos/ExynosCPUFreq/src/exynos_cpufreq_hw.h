@@ -29,6 +29,7 @@
 #include <string.h>
 
 #include "nami_fdt.h"
+#include "nami_mbox.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -64,29 +65,13 @@ extern "C" {
 #define EXYNOS_ACPM_DVFS_FLAG_SYNC        (1u << 0)
 #define EXYNOS_ACPM_DVFS_FLAG_FAST        (1u << 1)
 
-/* ACPM mailbox & SRAM offsets (matching GS201 acpm_ipc hardware). */
+/* ACPM DVFS defaults (transport owned by core/nami_mbox provider, SYS-85). */
 #define EXYNOS_CF_ACPM_SRAM_DEFAULT_SIZE  0x48000u
 #define EXYNOS_CF_ACPM_INIT_DEFAULT_OFF   0x0A000u
-#define EXYNOS_CF_ACPM_MBOX_INTCR0        0x0024u
-#define EXYNOS_CF_ACPM_MBOX_INTGR1        0x0040u
-#define EXYNOS_CF_ACPM_INIT_CH_TAB_OFF    0x0008u
-#define EXYNOS_CF_ACPM_INIT_AP_MAX_OFF    0x0018u
-#define EXYNOS_CF_ACPM_DESC_STRIDE        0x0048u
-#define EXYNOS_CF_ACPM_DESC_ID_OFF        0x0000u
-#define EXYNOS_CF_ACPM_DESC_TYPE_OFF      0x000Cu
-#define EXYNOS_CF_ACPM_DESC_RX_REAR_OFF   0x0010u
-#define EXYNOS_CF_ACPM_DESC_RX_FRONT_OFF  0x0014u
-#define EXYNOS_CF_ACPM_DESC_RX_BASE_OFF   0x0018u
-#define EXYNOS_CF_ACPM_DESC_TX_REAR_OFF   0x0028u
-#define EXYNOS_CF_ACPM_DESC_TX_FRONT_OFF  0x002Cu
-#define EXYNOS_CF_ACPM_DESC_TX_BASE_OFF   0x0030u
-#define EXYNOS_CF_ACPM_DESC_Q_LEN_OFF     0x0034u
-#define EXYNOS_CF_ACPM_DESC_Q_ELEM_OFF    0x0038u
-#define EXYNOS_CF_ACPM_SEQ_SHIFT          16u
-#define EXYNOS_CF_ACPM_SEQ_MASK           0x3Fu
+#define EXYNOS_CF_ACPM_TIMEOUT_MS         20u
 
 /* ==========================================================================
- * 2. ACPM DVFS IPC Request/Response Framing & Mailbox Ring Transport
+ * 2. ACPM DVFS IPC Request/Response Framing (over core/nami_mbox)
  * ========================================================================== */
 
 static inline uint8_t
@@ -156,151 +141,33 @@ exynos_acpm_dvfs_decode_resp(const uint32_t cmd[4], uint32_t *freq_khz_out, uint
 	return st == 0u;
 }
 
+/* Read-only SRAM accessor for optional FVMAP OPP table discovery. */
 enum exynos_cpufreq_io_space {
-	EXYNOS_CF_SPACE_MBOX = 0,
 	EXYNOS_CF_SPACE_SRAM = 1,
 };
 
 struct exynos_cpufreq_io_ops {
 	uint32_t (*rd32)(void *ctx, uint32_t space, uint32_t off);
-	void     (*wr32)(void *ctx, uint32_t space, uint32_t off, uint32_t val);
-	void     (*delay_us)(void *ctx, uint32_t us);
 };
 
-struct exynos_cpufreq_acpm_ctx {
-	uint32_t sram_size;
-	uint32_t initdata_off;
-	uint32_t fvmap_off;
-	uint32_t channel;
-	uint32_t seq;
-	uint32_t max_poll_us;
-};
-
-/*
- * Bounds-checked polled 4-word ACPM IPC transaction on `acpm->channel`
- * (channel 0 for GS201 cal-if DVFS, channel 1 for exynos-dm).
- */
 static inline bool
-exynos_cpufreq_acpm_xfer(const struct exynos_cpufreq_io_ops *ops, void *io_ctx,
-    struct exynos_cpufreq_acpm_ctx *acpm, uint32_t cmd[4])
+exynos_cpufreq_mbox_set_rate(nami_mbox_chan_t *chan, uint8_t acpm_dom_id,
+    uint32_t target_khz, uint32_t timeout_ms, uint32_t *granted_khz_out)
 {
-	if (ops == NULL || ops->rd32 == NULL || ops->wr32 == NULL ||
-	    acpm == NULL || cmd == NULL) {
+	if (chan == NULL) {
 		return false;
 	}
-	if (acpm->channel >= 32u || acpm->sram_size < acpm->initdata_off + 0x20u) {
-		return false;
-	}
-
-	uint32_t ch_tab = ops->rd32(io_ctx, EXYNOS_CF_SPACE_SRAM,
-	    acpm->initdata_off + EXYNOS_CF_ACPM_INIT_CH_TAB_OFF);
-	uint32_t ap_max = ops->rd32(io_ctx, EXYNOS_CF_SPACE_SRAM,
-	    acpm->initdata_off + EXYNOS_CF_ACPM_INIT_AP_MAX_OFF);
-	if (ap_max == 0u || ap_max > 32u || (ch_tab & 3u) != 0u ||
-	    (uint64_t)ch_tab + (uint64_t)ap_max * EXYNOS_CF_ACPM_DESC_STRIDE > acpm->sram_size) {
-		return false;
-	}
-
-	uint32_t desc = 0u;
-	bool found = false;
-	for (uint32_t i = 0u; i < ap_max; i++) {
-		uint32_t cand = ch_tab + i * EXYNOS_CF_ACPM_DESC_STRIDE;
-		if (ops->rd32(io_ctx, EXYNOS_CF_SPACE_SRAM, cand + EXYNOS_CF_ACPM_DESC_ID_OFF) ==
-		    acpm->channel) {
-			desc = cand;
-			found = true;
-			break;
-		}
-	}
-	if (!found) {
-		return false;
-	}
-
-	uint32_t dtype  = ops->rd32(io_ctx, EXYNOS_CF_SPACE_SRAM, desc + EXYNOS_CF_ACPM_DESC_TYPE_OFF);
-	uint32_t q_len  = ops->rd32(io_ctx, EXYNOS_CF_SPACE_SRAM, desc + EXYNOS_CF_ACPM_DESC_Q_LEN_OFF);
-	uint32_t q_elem = ops->rd32(io_ctx, EXYNOS_CF_SPACE_SRAM, desc + EXYNOS_CF_ACPM_DESC_Q_ELEM_OFF);
-	if (dtype != 1u || q_len < 3u || q_len > 256u || (q_elem != 4u && q_elem != 16u)) {
-		return false;
-	}
-
-	uint32_t rx_rear_off  = ops->rd32(io_ctx, EXYNOS_CF_SPACE_SRAM, desc + EXYNOS_CF_ACPM_DESC_RX_REAR_OFF);
-	uint32_t rx_front_off = ops->rd32(io_ctx, EXYNOS_CF_SPACE_SRAM, desc + EXYNOS_CF_ACPM_DESC_RX_FRONT_OFF);
-	uint32_t rx_base      = ops->rd32(io_ctx, EXYNOS_CF_SPACE_SRAM, desc + EXYNOS_CF_ACPM_DESC_RX_BASE_OFF);
-	uint32_t tx_rear_off  = ops->rd32(io_ctx, EXYNOS_CF_SPACE_SRAM, desc + EXYNOS_CF_ACPM_DESC_TX_REAR_OFF);
-	uint32_t tx_front_off = ops->rd32(io_ctx, EXYNOS_CF_SPACE_SRAM, desc + EXYNOS_CF_ACPM_DESC_TX_FRONT_OFF);
-	uint32_t tx_base      = ops->rd32(io_ctx, EXYNOS_CF_SPACE_SRAM, desc + EXYNOS_CF_ACPM_DESC_TX_BASE_OFF);
-
-	uint64_t q_bytes = (uint64_t)q_len * 16u;
-	if ((rx_rear_off & 3u) != 0u || (rx_front_off & 3u) != 0u ||
-	    (tx_rear_off & 3u) != 0u || (tx_front_off & 3u) != 0u ||
-	    (rx_base & 3u) != 0u || (tx_base & 3u) != 0u ||
-	    (uint64_t)rx_rear_off + 4u > acpm->sram_size ||
-	    (uint64_t)rx_front_off + 4u > acpm->sram_size ||
-	    (uint64_t)tx_rear_off + 4u > acpm->sram_size ||
-	    (uint64_t)tx_front_off + 4u > acpm->sram_size ||
-	    (uint64_t)rx_base + q_bytes > acpm->sram_size ||
-	    (uint64_t)tx_base + q_bytes > acpm->sram_size) {
-		return false;
-	}
-
-	uint32_t rx_rear  = ops->rd32(io_ctx, EXYNOS_CF_SPACE_SRAM, rx_rear_off);
-	uint32_t rx_front = ops->rd32(io_ctx, EXYNOS_CF_SPACE_SRAM, rx_front_off);
-	uint32_t tx_rear  = ops->rd32(io_ctx, EXYNOS_CF_SPACE_SRAM, tx_rear_off);
-	if (rx_rear >= q_len || rx_front >= q_len || tx_rear >= q_len) {
-		return false;
-	}
-	uint32_t next_front = (rx_front + 1u) % q_len;
-	if (next_front == rx_rear) {
-		return false;
-	}
-
-	uint32_t seq = (acpm->seq++ & EXYNOS_CF_ACPM_SEQ_MASK);
-	if (seq == 0u) {
-		seq = 1u;
-		acpm->seq = 2u;
-	}
-	cmd[0] = (cmd[0] & ~(EXYNOS_CF_ACPM_SEQ_MASK << EXYNOS_CF_ACPM_SEQ_SHIFT)) |
-	    (seq << EXYNOS_CF_ACPM_SEQ_SHIFT);
-
-	for (uint32_t i = 0u; i < 4u; i++) {
-		ops->wr32(io_ctx, EXYNOS_CF_SPACE_SRAM, rx_base + rx_front * 16u + i * 4u, cmd[i]);
-	}
-	ops->wr32(io_ctx, EXYNOS_CF_SPACE_SRAM, rx_front_off, next_front);
-	ops->wr32(io_ctx, EXYNOS_CF_SPACE_MBOX, EXYNOS_CF_ACPM_MBOX_INTGR1, 1u << acpm->channel);
-
-	uint32_t limit = acpm->max_poll_us ? acpm->max_poll_us : 50000u;
-	for (uint32_t tries = 0u; tries < limit; tries++) {
-		uint32_t cur_front = ops->rd32(io_ctx, EXYNOS_CF_SPACE_SRAM, tx_front_off);
-		if (cur_front < q_len && cur_front != tx_rear) {
-			uint32_t slot = tx_rear;
-			for (uint32_t i = 0u; i < 4u; i++) {
-				cmd[i] = ops->rd32(io_ctx, EXYNOS_CF_SPACE_SRAM,
-				    tx_base + slot * 16u + i * 4u);
-			}
-			ops->wr32(io_ctx, EXYNOS_CF_SPACE_SRAM, tx_rear_off, (slot + 1u) % q_len);
-			ops->wr32(io_ctx, EXYNOS_CF_SPACE_MBOX, EXYNOS_CF_ACPM_MBOX_INTCR0,
-			    1u << acpm->channel);
-			return true;
-		}
-		if (ops->delay_us != NULL) {
-			ops->delay_us(io_ctx, 1u);
-		}
-	}
-	return false;
-}
-
-static inline bool
-exynos_cpufreq_hw_set_rate(const struct exynos_cpufreq_io_ops *ops, void *io_ctx,
-    struct exynos_cpufreq_acpm_ctx *acpm, uint8_t acpm_dom_id, uint32_t target_khz,
-    uint32_t *granted_khz_out)
-{
-	uint32_t cmd[4];
-	exynos_acpm_dvfs_encode_freq_req(acpm_dom_id, target_khz, EXYNOS_ACPM_DVFS_FLAG_SYNC, cmd);
-	if (!exynos_cpufreq_acpm_xfer(ops, io_ctx, acpm, cmd)) {
+	uint32_t req[4];
+	uint32_t rep[4] = { 0u, 0u, 0u, 0u };
+	size_t rlen = 0u;
+	exynos_acpm_dvfs_encode_freq_req(acpm_dom_id, target_khz, EXYNOS_ACPM_DVFS_FLAG_SYNC, req);
+	if (nami_mbox_xfer(chan, req, sizeof(req), rep, sizeof(rep), &rlen,
+	    timeout_ms ? timeout_ms : EXYNOS_CF_ACPM_TIMEOUT_MS) != 0 ||
+	    rlen < sizeof(rep)) {
 		return false;
 	}
 	uint32_t granted = 0u, status = 0u;
-	if (!exynos_acpm_dvfs_decode_resp(cmd, &granted, &status)) {
+	if (!exynos_acpm_dvfs_decode_resp(rep, &granted, &status)) {
 		return false;
 	}
 	if (granted_khz_out != NULL) {
@@ -310,16 +177,23 @@ exynos_cpufreq_hw_set_rate(const struct exynos_cpufreq_io_ops *ops, void *io_ctx
 }
 
 static inline bool
-exynos_cpufreq_hw_get_rate(const struct exynos_cpufreq_io_ops *ops, void *io_ctx,
-    struct exynos_cpufreq_acpm_ctx *acpm, uint8_t acpm_dom_id, uint32_t *cur_khz_out)
+exynos_cpufreq_mbox_get_rate(nami_mbox_chan_t *chan, uint8_t acpm_dom_id,
+    uint32_t timeout_ms, uint32_t *cur_khz_out)
 {
-	uint32_t cmd[4];
-	exynos_acpm_dvfs_encode_freq_get(acpm_dom_id, cmd);
-	if (!exynos_cpufreq_acpm_xfer(ops, io_ctx, acpm, cmd)) {
+	if (chan == NULL) {
+		return false;
+	}
+	uint32_t req[4];
+	uint32_t rep[4] = { 0u, 0u, 0u, 0u };
+	size_t rlen = 0u;
+	exynos_acpm_dvfs_encode_freq_get(acpm_dom_id, req);
+	if (nami_mbox_xfer(chan, req, sizeof(req), rep, sizeof(rep), &rlen,
+	    timeout_ms ? timeout_ms : EXYNOS_CF_ACPM_TIMEOUT_MS) != 0 ||
+	    rlen < sizeof(rep)) {
 		return false;
 	}
 	uint32_t freq = 0u, status = 0u;
-	if (!exynos_acpm_dvfs_decode_resp(cmd, &freq, &status) || freq == 0u) {
+	if (!exynos_acpm_dvfs_decode_resp(rep, &freq, &status) || freq == 0u) {
 		return false;
 	}
 	if (cur_khz_out != NULL) {

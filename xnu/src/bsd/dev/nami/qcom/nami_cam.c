@@ -4002,7 +4002,7 @@ ios_thread(void *arg __unused, wait_result_t w __unused)
 	while (!ios_broken) {
 		nami_kpi_mtx_lock(ios_lock);
 		while (!ios_broken && !(ios_open && ios_wanted) && ios_switch_to == 0) {
-			(void)msleep(&ios_open, &ios_lock, PZERO, "redwood-camera-idle", NULL);
+			(void)nami_kpi_mtx_sleep(ios_lock, &ios_open, THREAD_UNINT);
 		}
 		unsigned to = ios_switch_to, cls = ios_switch_class;
 		uint32_t want = ios_switch_mode;
@@ -4156,7 +4156,7 @@ sweet_cam_ops_dequeue_frame(void *ctx __unused, struct nami_camera_frame *frame_
 	uint64_t since = ios_ms();
 	uint64_t wait_limit = timeout_ms ? (uint64_t)timeout_ms : READ_WAIT_MS;
 	uint32_t epoch = ios_epoch;
-	int b = -1, error = 0;
+	int b = -1;
 
 	nami_kpi_mtx_lock(ios_lock);
 	ios_last_read = ios_ms();
@@ -4192,11 +4192,13 @@ sweet_cam_ops_dequeue_frame(void *ctx __unused, struct nami_camera_frame *frame_
 			ios_wanted = true;
 			wakeup(&ios_open);
 		}
-		struct timespec ts = { 0, 100 * NSEC_PER_MSEC };
-		error = msleep(&ios_frames_done, &ios_lock, PZERO | PCATCH, "redwood-camera", &ts);
-		if (error != 0 && error != EWOULDBLOCK) {
+		uint64_t dl = 0;
+		clock_interval_to_deadline(100, NSEC_PER_MSEC, &dl);
+		wait_result_t wr = nami_kpi_mtx_sleep_deadline(ios_lock, &ios_frames_done,
+		    THREAD_ABORTSAFE, dl);
+		if (wr == THREAD_INTERRUPTED) {
 			nami_kpi_mtx_unlock(ios_lock);
-			return error;
+			return EINTR;
 		}
 		ios_last_read = ios_ms();
 	}

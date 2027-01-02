@@ -232,6 +232,10 @@ class TestSys82PortableQcomKexts(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix="sys82-arm64-") as td:
             td_path = Path(td)
+            strict_ptr_flags = [
+                "-Werror=incompatible-pointer-types",
+                "-Wno-error=incompatible-pointer-types-discards-qualifiers",
+            ]
             # 1. Build portable platform kext QcomSoC first
             soc_kd = reg["QcomSoC"]
             soc_out = td_path / "QcomSoC.kext"
@@ -242,7 +246,7 @@ class TestSys82PortableQcomKexts(unittest.TestCase):
                 platform=True,
                 kext_class="portable",
                 kernel_uuid=None,
-                extra_cflags=soc_kd.get("extra_cflags"),
+                extra_cflags=list(soc_kd.get("extra_cflags") or []) + strict_ptr_flags,
                 in_tree=True,
                 check_kpi=True,
             )
@@ -262,6 +266,7 @@ class TestSys82PortableQcomKexts(unittest.TestCase):
 
             soc_undef = {s.name for s in soc_syms if s.n_sect == 0 and (s.n_type & 0x0e) == 0}
             self.assertEqual(soc_undef & forbid_macros, set())
+            self.assertNotIn("_msleep", soc_undef)
             self.assertEqual(sorted(s for s in soc_undef if not port_allow(s)), [])
 
             soc_defined = {s.name for s in soc_syms if s.n_sect != 0 and (s.n_type & 0x01)}
@@ -278,7 +283,7 @@ class TestSys82PortableQcomKexts(unittest.TestCase):
                     kext_class="portable",
                     kernel_uuid=None,
                     dep_kexts=[soc_out],
-                    extra_cflags=kd.get("extra_cflags"),
+                    extra_cflags=list(kd.get("extra_cflags") or []) + strict_ptr_flags,
                     in_tree=True,
                     check_kpi=True,
                 )
@@ -295,6 +300,7 @@ class TestSys82PortableQcomKexts(unittest.TestCase):
                 self.assertEqual(xnu_init, 0, f"{name} must have xnu_init == 0 B, got {xnu_init}")
 
                 undef = {s.name for s in syms if s.n_sect == 0 and (s.n_type & 0x0e) == 0}
+                self.assertNotIn("_msleep", undef, f"{name} must use nami_kpi_mtx_sleep*, not msleep()")
                 self.assertEqual(
                     undef & forbid_macros,
                     set(),

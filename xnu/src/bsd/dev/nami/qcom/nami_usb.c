@@ -30,7 +30,6 @@
 #include <net/kpi_protocol.h>
 #include <netinet/in.h>
 #include <net/if_media.h>
-#include <net/dlil.h>
 #include <sys/kern_event.h>
 #include <sys/sysctl.h>
 #include "nami_stall.h"    /* 1311 */
@@ -2519,25 +2518,14 @@ ud_link_event(bool up)
 static errno_t
 ud_if_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
 {
-	switch (cmd) {
-	case SIOCGIFMEDIA32:
-	case SIOCGIFMEDIA64: {
-		struct ifmediareq *ifmr = (struct ifmediareq *)data;
-		user_addr_t list = (cmd == SIOCGIFMEDIA64) ?
-		    ((struct ifmediareq64 *)ifmr)->ifmu_ulist :
-		    CAST_USER_ADDR_T(((struct ifmediareq32 *)ifmr)->ifmu_ulist);
-		int media = IFM_ETHER | IFM_AUTO;
-		ifmr->ifm_current = media;
-		ifmr->ifm_active = ud.configured ? (IFM_ETHER | IFM_1000_T | IFM_FDX) : media;
-		ifmr->ifm_mask = 0;
-		ifmr->ifm_status = IFM_AVALID | (ud.configured ? IFM_ACTIVE : 0);
-		if (list != USER_ADDR_NULL && ifmr->ifm_count > 0) {
-			ifmr->ifm_count = 1;
-			return copyout(&media, list, sizeof(media));
-		}
-		ifmr->ifm_count = 1;
-		return 0;
+	int media = IFM_ETHER | IFM_AUTO;
+	errno_t media_err = nami_kpi_ifnet_ioctl_gifmedia(cmd, data,
+	    media, ud.configured ? (IFM_ETHER | IFM_1000_T | IFM_FDX) : media,
+	    IFM_AVALID | (ud.configured ? IFM_ACTIVE : 0), &media, 1);
+	if (media_err != EOPNOTSUPP) {
+		return media_err;
 	}
+	switch (cmd) {
 	case SIOCSIFADDR:
 	case SIOCAIFADDR:
 		ifnet_set_flags(ifp, IFF_UP, IFF_UP);

@@ -9,7 +9,6 @@
  * Uses RW dynamic slots in the display IOMMU domain via core/nami_iommu.h and polls WB2_DONE
  * (MDP_SSPP_TOP0_INTR bit 4). Compiled into QcomDisplayMDSS.kext (100% pure C).
  */
-#include <pexpert/arm64/board_config.h>
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 
 #include <stdbool.h>

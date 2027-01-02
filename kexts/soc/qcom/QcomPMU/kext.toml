@@ -2,9 +2,9 @@
 
 [kext]
 name = "QcomPMU"
-version = "2.0.1"
+version = "2.0.2"
 kpi_abi_version = 2
-class = "build-bound"
+class = "portable"
 category = "soc/qcom"
 status = "verified"
 verified_on = ["redfin"]

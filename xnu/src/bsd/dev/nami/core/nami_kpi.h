@@ -33,6 +33,13 @@ struct PE_Video;
 struct sysctl_oid;
 struct sysctl_req;
 struct vfs_context;
+#ifdef BSD_KERNEL_PRIVATE
+struct ifnet;
+typedef struct ifnet *nami_ifnet_ptr_t;
+#else
+struct __ifnet;
+typedef struct __ifnet *nami_ifnet_ptr_t;
+#endif
 
 /*
  * Version of the NamiOS kernel KPI bridge (SYS-23, bumped to v2 in SYS-56).
@@ -345,6 +352,38 @@ nami_sysctl_oid_t nami_kpi_sysctl_add_proc(const char *subsys, const char *name,
                       nami_sysctl_handler_t handler, const char *descr);
 void              nami_kpi_sysctl_remove(nami_sysctl_oid_t oid);
 
+/*
+ * Logical CPU index and preemption disable depth (SYS-80).
+ * cpu_number() and get_preemption_level() live in Private.arm64.exports;
+ * portable per-CPU profilers and storage/bus drivers call these wrappers instead.
+ */
+int nami_kpi_cpu_number(void);
+int nami_kpi_preemption_level(void);
+
+/*
+ * Read a property from an Apple Device Tree (ADT) node by path (SYS-80).
+ * SecureDTLookupEntry() and SecureDTGetProperty() live in Private.exports;
+ * portable kexts use this wrapper to read boot-time ADT properties (e.g. /nami-ufs).
+ * Returns true if the node and property exist, storing the raw pointer and byte size.
+ */
+bool nami_kpi_adt_get_prop(const char *path, const char *prop,
+        const void **out_data, uint32_t *out_size);
+
+/*
+ * Portable BSD network interface helpers & pre-reboot VFS sync (SYS-80).
+ * dlil_post_msg(), proto_plumb(), sync(), and SIOCGIFMEDIA{32,64} / struct
+ * ifmediareq{32,64} are private to XNU; portable network interface kexts use
+ * these wrappers alongside public <net/kpi_interface.h> and <sys/kpi_socket.h>.
+ * nami_kpi_ifnet_ioctl_gifmedia() returns EOPNOTSUPP when cmd is not
+ * SIOCGIFMEDIA32/SIOCGIFMEDIA64, or 0 / copyout errno when handled.
+ */
+void nami_kpi_dlil_post_link_event(nami_ifnet_ptr_t ifp, boolean_t up);
+int  nami_kpi_proto_plumb(uint32_t proto_family, nami_ifnet_ptr_t ifp);
+int  nami_kpi_ifnet_ioctl_gifmedia(unsigned long cmd, void *data,
+        int current_media, int active_media, int status,
+        const int *media_list, int media_count);
+void nami_kpi_vfs_sync(void);
+
 /* Shared region slide lookup (vm_shared_region_* are private VM KPIs, not exported). */
 kern_return_t nami_kpi_task_shared_region_start(task_t task, uint64_t *start_out);
 
@@ -373,11 +412,6 @@ kern_return_t nami_kpi_kmem_alloc_contig(vm_map_t map, vm_offset_t *addrp, vm_si
 /* Private VFS directory read helper (vnode_open/vn_rdwr/vnode_getattr/vnode_setattr are exported). */
 errno_t nami_kpi_vnode_readdir64(vnode_t vp, struct uio *uio, int flags,
             int *eofflag, int *numdirent, vfs_context_t ctx);
-
-/* USB Ethernet link-state / IPv4 plumb / pre-reboot VFS sync (not in BSDKernel.exports). */
-void    nami_kpi_dlil_post_link_event(ifnet_t ifp, boolean_t up);
-errno_t nami_kpi_proto_plumb(protocol_family_t proto_family, ifnet_t ifp);
-void    nami_kpi_vfs_sync(void);
 
 /* AMFI/Quarantine MACF policy hooks & private proc/task/cs_blob accessors (not in config/*.exports). */
 struct cs_blob;

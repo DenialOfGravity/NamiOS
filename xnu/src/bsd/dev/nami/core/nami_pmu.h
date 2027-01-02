@@ -9,7 +9,9 @@
 #define _NAMI_PMU_H_
 
 #include <stddef.h>
+#ifdef XNU_KERNEL_PRIVATE
 #include <os/atomic_private.h>
+#endif
 #include "nami_abi.h"
 
 #ifdef __cplusplus
@@ -25,12 +27,13 @@ struct nami_pmu_ops {
 	void (*on_resume)(void);
 };
 
-extern volatile int nami_pmu_active;
-extern const struct nami_pmu_ops *_Atomic nami_pmu_ops_ptr;
-
 int  nami_pmu_register(const struct nami_pmu_ops *ops);
 void nami_pmu_set_active(int v);
 int  nami_pmu_is_active(void);
+
+#ifdef XNU_KERNEL_PRIVATE
+extern volatile int nami_pmu_active;
+extern const struct nami_pmu_ops *_Atomic nami_pmu_ops_ptr;
 
 static inline void
 nami_pmu_switch(int old_pid)
@@ -58,6 +61,7 @@ nami_pmu_resume(void)
 		ops->on_resume();
 	}
 }
+#endif /* XNU_KERNEL_PRIVATE */
 
 #ifdef __cplusplus
 }

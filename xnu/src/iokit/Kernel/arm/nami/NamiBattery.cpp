@@ -244,7 +244,8 @@ NamiBattery::publish(int percent, unsigned mv, int ma, int instantMa, bool exter
 					ad->setObject("Description", text);
 					text->release();
 				}
-				ad->setObject("IsWireless", kOSBooleanFalse);
+				bool isWireless = nami_adapter_family_is_wireless(family);
+				ad->setObject("IsWireless", isWireless ? kOSBooleanTrue : kOSBooleanFalse);
 			}
 			setPSProperty(adKey, ad);
 			ad->release();

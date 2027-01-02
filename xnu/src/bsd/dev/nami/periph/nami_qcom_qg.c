@@ -40,6 +40,7 @@ static struct {
 	unsigned chgr_base;
 	unsigned dcdc_base;
 	unsigned usb_base;
+	unsigned dc_base;
 	bool     has_chg;
 	bool     has_adc;
 	unsigned adc_sid;
@@ -284,14 +285,16 @@ qg_probe(void)
 				qg_hw.dcdc_base = base;
 			} else if (nami_fdt_node_name_has_prefix(ch, "qcom,usb@")) {
 				qg_hw.usb_base = base;
+			} else if (nami_fdt_node_name_has_prefix(ch, "qcom,dc@")) {
+				qg_hw.dc_base = base;
 			}
 		}
 		qg_hw.has_chg = (qg_hw.chgr_base != 0 && qg_hw.dcdc_base != 0 && qg_hw.usb_base != 0);
 	}
 
-	printf("SWEET BATTERY: FDT bound qg=%u:%#x sdam=%#x chg=%u:%#x/%#x/%#x adc=%u:%#x\n",
+	printf("SWEET BATTERY: FDT bound qg=%u:%#x sdam=%#x chg=%u:%#x/%#x/%#x/%#x adc=%u:%#x\n",
 	    qg_hw.batt_sid, qg_hw.qg_base, qg_hw.sdam_base,
-	    qg_hw.chg_sid, qg_hw.chgr_base, qg_hw.dcdc_base, qg_hw.usb_base,
+	    qg_hw.chg_sid, qg_hw.chgr_base, qg_hw.dcdc_base, qg_hw.usb_base, qg_hw.dc_base,
 	    qg_hw.adc_sid, qg_hw.adc_base);
 
 	qg_hw.batt_rm = qg_find_regmap(qg_hw.batt_phandle, qg_hw.batt_sid);
@@ -321,6 +324,10 @@ qg_probe(void)
 		    NAMI_REGMAP_PERM_READ);
 		(void)nami_regmap_allow_range(qg_hw.chg_rm, qg_hw.usb_base, qg_hw.usb_base | 0xffu,
 		    NAMI_REGMAP_PERM_READ);
+		if (qg_hw.dc_base != 0) {
+			(void)nami_regmap_allow_range(qg_hw.chg_rm, qg_hw.dc_base, qg_hw.dc_base | 0xffu,
+			    NAMI_REGMAP_PERM_READ);
+		}
 	}
 	if (qg_hw.has_adc && qg_hw.adc_rm != NULL) {
 		(void)nami_regmap_allow_range(qg_hw.adc_rm, qg_hw.adc_base, qg_hw.adc_base | 0xffu,
@@ -343,7 +350,7 @@ qg_sample(uint64_t interval_ms, struct nami_fuelgauge_sample *out)
 	if (!qg_hw.ready || qg_hw.qg_base == 0 || !qg_hw.has_chg || out == NULL) {
 		return ENODEV;
 	}
-	uint8_t type = 0, sub = 0, present = 0, usb = 0, path = 0, charger = 0, error = 0, zone = 0, icl = 0;
+	uint8_t type = 0, sub = 0, present = 0, usb = 0, dcin = 0, dcin_il = 0, path = 0, charger = 0, error = 0, zone = 0, icl = 0;
 	uint16_t raw_v = 0, raw_i = 0;
 	bool valid =
 	    !qg_rd8(qg_hw.batt_rm, qg_hw.qg_base + 0x04u, &type) && type == 0x0du &&
@@ -357,19 +364,27 @@ qg_sample(uint64_t interval_ms, struct nami_fuelgauge_sample *out)
 	    !qg_rd8(qg_hw.chg_rm, qg_hw.chgr_base + 0x07u, &error) &&
 	    !qg_rd8(qg_hw.chg_rm, qg_hw.usb_base + 0x40u, &icl) &&
 	    !qg_rd8(qg_hw.chg_rm, qg_hw.chgr_base + 0x0du, &zone);
+	if (valid && qg_hw.dc_base != 0) {
+		if (qg_rd8(qg_hw.chg_rm, qg_hw.dc_base + 0x10u, &dcin) != 0) {
+			dcin = 0;
+		}
+		if (qg_rd8(qg_hw.chg_rm, qg_hw.dc_base + 0x40u, &dcin_il) != 0) {
+			dcin_il = 0;
+		}
+	}
 
 	int mv = valid ? (int)(((uint64_t)raw_v * 194637ULL) / 1000000ULL) : 0;
 	if (!valid || mv < 2800 || mv > 4600) {
 		return EIO;
 	}
 
+	struct nami_smb5_power_path pp = nami_smb5_eval_power_path(usb, dcin, icl, dcin_il, path);
 	bzero(out, sizeof(*out));
 	out->mv = mv;
 	out->instant_ua = qg_raw_to_ua((int16_t)raw_i);
-	out->external = (usb & 0x10u) != 0;
-	out->suspended = (icl & 1u) != 0;
-	out->capable = out->external && !out->suspended &&
-	    (path & 0x10u) != 0 && (path & 1u) != 0 && (path & 0x40u) == 0;
+	out->external = pp.external;
+	out->suspended = pp.suspended;
+	out->capable = pp.capable;
 	out->terminated = out->external && !out->suspended &&
 	    (charger & 7u) == 5u && (error & 2u) == 0;
 	out->hw_state = charger & 7u;

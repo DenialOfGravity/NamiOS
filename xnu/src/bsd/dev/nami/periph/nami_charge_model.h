@@ -265,4 +265,166 @@ nami_bcl_format_caps_mhz(int level, unsigned ndom, char *buf, size_t cap)
 	buf[off] = '\0';
 	return off;
 }
+
+/*
+ * PWR-26 Stage 1: Pure read-only SMB5 external-power, adapter-selection, and
+ * power-path decoding helpers (shared by nami_charger.c, nami_qcom_qg.c, and
+ * host ASan/UBSan unit tests).
+ */
+#define SMB5_USBIN_PLUGIN_BIT        0x10u /* USBIN_INT_RT_STS (0x1310) bit 4 */
+#define SMB5_DCIN_PLUGIN_BIT         0x10u /* DCIN_INT_RT_STS  (0x1410) bit 4 */
+#define SMB5_CMD_IL_SUSPEND_BIT      0x01u /* USBIN_CMD_IL (0x1340) / DCIN_CMD_IL (0x1440) bit 0 */
+
+/* DCDC POWER_PATH_STATUS (0x110b) bits (Linux smb5-reg.h) */
+#define SMB5_POWER_PATH_VALID_BIT    0x01u /* bit 0: VALID_INPUT_POWER_SOURCE_STS */
+#define SMB5_POWER_PATH_USE_DCIN     0x08u /* bit 3: USE_DCIN */
+#define SMB5_POWER_PATH_USE_USBIN    0x10u /* bit 4: USE_USBIN */
+#define SMB5_POWER_PATH_DCIN_SUSP    0x20u /* bit 5: DCIN_SUSPEND_STS */
+#define SMB5_POWER_PATH_USBIN_SUSP   0x40u /* bit 6: USBIN_SUSPEND_STS */
+
+/* Autonomous 5W BPP Qi DCIN current-limit reporting bounds (0x1470 * 50 mA). */
+#define SMB5_DCIN_DEFAULT_MA         1000u
+#define SMB5_DCIN_MIN_MA             500u
+#define SMB5_DCIN_MAX_MA             1000u
+
+/* Apple IOPS family codes for SMB5 adapters (IOPM.h kIOPSFamilyCode*). */
+#define SMB5_IOPS_FAMILY_USB_SDP     0xe0004000u /* kIOPSFamilyCodeUSBHost */
+#define SMB5_IOPS_FAMILY_USB_DCP     0xe0004004u /* kIOPSFamilyCodeUSBChargingPortDedicated */
+#define SMB5_IOPS_FAMILY_USB_CDP     0xe0004005u /* kIOPSFamilyCodeUSBChargingPortDownstream */
+#define SMB5_IOPS_FAMILY_USB_UNKNOWN 0xe0004007u /* kIOPSFamilyCodeUSBUnknown */
+#define SMB5_IOPS_FAMILY_USB_TYPEC   0xe0004009u /* kIOPSFamilyCodeUSBCTypeC */
+#define SMB5_IOPS_FAMILY_QI_WIRELESS 0xe0024003u /* kIOPSFamilyCodeExternal3 (Qi inductive) */
+
+enum nami_smb5_ext_source {
+	NAMI_SMB5_EXT_NONE = 0,
+	NAMI_SMB5_EXT_USB  = 1,
+	NAMI_SMB5_EXT_DCIN = 2,
+};
+
+struct nami_smb5_adapter_info {
+	bool        present;
+	bool        is_wireless;
+	unsigned    ma;
+	unsigned    vbus_mv;
+	uint32_t    family;
+	const char *desc;
+};
+
+struct nami_smb5_power_path {
+	enum nami_smb5_ext_source source;
+	bool external;
+	bool suspended;
+	bool capable;
+};
+
+/* USBIN always takes strict precedence over DCIN when both are asserted. */
+static inline enum nami_smb5_ext_source
+nami_smb5_ext_source_from_sts(uint8_t usbin_rt_sts, uint8_t dcin_rt_sts)
+{
+	if ((usbin_rt_sts & SMB5_USBIN_PLUGIN_BIT) != 0u) {
+		return NAMI_SMB5_EXT_USB;
+	}
+	if ((dcin_rt_sts & SMB5_DCIN_PLUGIN_BIT) != 0u) {
+		return NAMI_SMB5_EXT_DCIN;
+	}
+	return NAMI_SMB5_EXT_NONE;
+}
+
+static inline unsigned
+nami_smb5_dcin_ma_from_cfg(uint8_t dcin_icl_cfg)
+{
+	unsigned ma = (unsigned)dcin_icl_cfg * 50u;
+	if (ma == 0u) {
+		return SMB5_DCIN_DEFAULT_MA;
+	}
+	if (ma < SMB5_DCIN_MIN_MA) {
+		return SMB5_DCIN_MIN_MA;
+	}
+	if (ma > SMB5_DCIN_MAX_MA) {
+		return SMB5_DCIN_MAX_MA;
+	}
+	return ma;
+}
+
+static inline int
+nami_smb5_select_adapter(uint8_t usbin_rt_sts, uint8_t dcin_rt_sts,
+    uint8_t apsd_st, uint8_t apsd, uint8_t snk, uint8_t dcin_icl_cfg,
+    struct nami_smb5_adapter_info *out)
+{
+	if (out == NULL) {
+		return -1;
+	}
+	enum nami_smb5_ext_source src = nami_smb5_ext_source_from_sts(usbin_rt_sts, dcin_rt_sts);
+	if (src == NAMI_SMB5_EXT_NONE) {
+		out->present = false;
+		out->is_wireless = false;
+		out->ma = 0u;
+		out->vbus_mv = 0u;
+		out->family = 0u;
+		out->desc = "none";
+		return 0;
+	}
+	out->present = true;
+	out->vbus_mv = 5000u;
+	if (src == NAMI_SMB5_EXT_USB) {
+		out->is_wireless = false;
+		if (snk & 0x06u) {
+			out->ma = (snk & 0x02u) ? 3000u : 1500u;
+			out->family = SMB5_IOPS_FAMILY_USB_TYPEC;
+			out->desc = "usb type-c";
+		} else if (!(apsd_st & 0x01u)) {
+			out->ma = 500u;
+			out->family = SMB5_IOPS_FAMILY_USB_UNKNOWN;
+			out->desc = "usb";
+		} else if (apsd & 0x68u) {
+			out->ma = 1500u;
+			out->family = SMB5_IOPS_FAMILY_USB_DCP;
+			out->desc = "usb charger";
+		} else if (apsd & 0x04u) {
+			out->ma = 1500u;
+			out->family = SMB5_IOPS_FAMILY_USB_CDP;
+			out->desc = "usb charging host";
+		} else if (apsd & 0x01u) {
+			out->ma = 500u;
+			out->family = SMB5_IOPS_FAMILY_USB_SDP;
+			out->desc = "usb host";
+		} else {
+			out->ma = 500u;
+			out->family = SMB5_IOPS_FAMILY_USB_UNKNOWN;
+			out->desc = "usb";
+		}
+		return 1;
+	}
+	out->is_wireless = true;
+	out->ma = nami_smb5_dcin_ma_from_cfg(dcin_icl_cfg);
+	out->family = SMB5_IOPS_FAMILY_QI_WIRELESS;
+	out->desc = "Qi Wireless";
+	return 1;
+}
+
+static inline struct nami_smb5_power_path
+nami_smb5_eval_power_path(uint8_t usbin_rt_sts, uint8_t dcin_rt_sts,
+    uint8_t usbin_cmd_il, uint8_t dcin_cmd_il, uint8_t power_path_sts)
+{
+	struct nami_smb5_power_path pp;
+	pp.source = nami_smb5_ext_source_from_sts(usbin_rt_sts, dcin_rt_sts);
+	pp.external = (pp.source != NAMI_SMB5_EXT_NONE);
+	if (pp.source == NAMI_SMB5_EXT_USB) {
+		pp.suspended = (usbin_cmd_il & SMB5_CMD_IL_SUSPEND_BIT) != 0u;
+		pp.capable = !pp.suspended &&
+		    (power_path_sts & SMB5_POWER_PATH_USE_USBIN) != 0u &&
+		    (power_path_sts & SMB5_POWER_PATH_VALID_BIT) != 0u &&
+		    (power_path_sts & SMB5_POWER_PATH_USBIN_SUSP) == 0u;
+	} else if (pp.source == NAMI_SMB5_EXT_DCIN) {
+		pp.suspended = (dcin_cmd_il & SMB5_CMD_IL_SUSPEND_BIT) != 0u;
+		pp.capable = !pp.suspended &&
+		    (power_path_sts & SMB5_POWER_PATH_USE_DCIN) != 0u &&
+		    (power_path_sts & SMB5_POWER_PATH_VALID_BIT) != 0u &&
+		    (power_path_sts & SMB5_POWER_PATH_DCIN_SUSP) == 0u;
+	} else {
+		pp.suspended = (usbin_cmd_il & SMB5_CMD_IL_SUSPEND_BIT) != 0u;
+		pp.capable = false;
+	}
+	return pp;
+}
 #endif /* SWEET_CHARGE_MODEL_H */

@@ -19,6 +19,26 @@ extern "C" {
 #define NAMI_CHARGER_OPS_ABI_VERSION   1u
 #define NAMI_FUELGAUGE_OPS_ABI_VERSION 1u
 
+/*
+ * Apple IOPS adapter family codes (IOPM.h kIOPSFamilyCode*, sub_iokit_pmu = 0x24000):
+ *   0xe0024003 = kIOPSFamilyCodeExternal3 (Qi / inductive wireless; checked by
+ *                24C69 SpringBoard isConnectedToQiPower and _isConnectedToWirelessCharging)
+ *   0xe0024006..0xe0024008 = internal / accessory wireless chargers
+ */
+#define NAMI_ADAPTER_FAMILY_QI_WIRELESS    0xe0024003u
+#define NAMI_ADAPTER_FAMILY_WIRELESS_INT   0xe0024006u
+#define NAMI_ADAPTER_FAMILY_WIRELESS_ACC   0xe0024007u
+#define NAMI_ADAPTER_FAMILY_WIRELESS_INT2  0xe0024008u
+
+static inline bool
+nami_adapter_family_is_wireless(uint32_t family)
+{
+	return family == NAMI_ADAPTER_FAMILY_QI_WIRELESS ||
+	    family == NAMI_ADAPTER_FAMILY_WIRELESS_INT ||
+	    family == NAMI_ADAPTER_FAMILY_WIRELESS_ACC ||
+	    family == NAMI_ADAPTER_FAMILY_WIRELESS_INT2;
+}
+
 /* Flags in struct nami_fuelgauge_sample.flags */
 #define NAMI_FG_F_ZERO_CAL             (1u << 0) /* Gauge has an idle zero-current offset to track */
 

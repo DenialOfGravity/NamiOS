@@ -83,22 +83,108 @@ espi_rmw(vm_offset_t addr, uint32_t clr, uint32_t set)
 	espi_w32(addr, (espi_r32(addr) & ~clr) | set);
 }
 
+static uint64_t
+espi_fdt_pinctrl_pa_for_child(const char *child_name)
+{
+	if (!nami_fdt_available() || child_name == NULL) {
+		return 0;
+	}
+	for (nami_fdt_node_t n = nami_fdt_root();
+	    n != NAMI_FDT_NODE_INVALID;
+	    n = nami_fdt_next_node(n, NULL)) {
+		if (!nami_fdt_node_enabled(n)) {
+			continue;
+		}
+		if (!nami_fdt_node_is_compatible(n, "google,gs201-pinctrl") &&
+		    !nami_fdt_node_is_compatible(n, "google,gs101-pinctrl") &&
+		    !nami_fdt_node_is_compatible(n, "samsung,exynos-pinctrl")) {
+			continue;
+		}
+		for (nami_fdt_node_t ch = nami_fdt_first_child(n);
+		    ch != NAMI_FDT_NODE_INVALID;
+		    ch = nami_fdt_next_sibling(ch)) {
+			const char *nm = nami_fdt_node_name(ch);
+			if (nm != NULL && strcmp(nm, child_name) == 0) {
+				uint64_t pa = 0;
+				if (nami_fdt_get_reg(n, 0u, &pa, NULL) && pa != 0) {
+					return pa;
+				}
+			}
+		}
+	}
+	return 0;
+}
+
+static uint64_t
+espi_fdt_gpio_parent_pa(nami_fdt_node_t node, const char *prop_name)
+{
+	uint32_t ph = 0u;
+	if (!nami_fdt_get_u32_index(node, prop_name, 0u, &ph) || ph == 0u) {
+		return 0;
+	}
+	nami_fdt_node_t ctrl = nami_fdt_find_phandle(ph);
+	if (ctrl == NAMI_FDT_NODE_INVALID) {
+		return 0;
+	}
+	uint64_t pa = 0;
+	if (nami_fdt_get_reg(ctrl, 0u, &pa, NULL) && pa != 0) {
+		return pa;
+	}
+	nami_fdt_node_t parent = nami_fdt_parent(ctrl);
+	if (parent != NAMI_FDT_NODE_INVALID && nami_fdt_get_reg(parent, 0u, &pa, NULL)) {
+		return pa;
+	}
+	return 0;
+}
+
 /*
  * Configure GS201 PERIC1 USI0 SPI clocks, protocol select, AoC bus mux (`gph1-0`),
  * and `gpp20` SPI pins when opening the touch SPI controller.
  * Exact sequence verified on cheetah hardware in hackios-cheetah-27.2/lynxld/touch_up.c.
+ * Returns false if this is the GS201 touch USI0 bus and CMU_PERIC1 is unavailable
+ * (refusing to touch unclocked USI0 MMIO).
  */
-static void
+static bool
 espi_init_gs201_touch_usi(struct exynos_spi_bus *b)
 {
 	uint64_t touch_spi_pa = 0;
-	if (!nami_board_prop_u64("touch_spi", &touch_spi_pa) || touch_spi_pa != b->pa) {
-		return;
+	nami_fdt_node_t spi_node = NAMI_FDT_NODE_INVALID;
+	if (nami_fdt_available()) {
+		nami_fdt_node_t tn = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "synaptics,tcm-spi");
+		if (tn != NAMI_FDT_NODE_INVALID && nami_fdt_node_enabled(tn)) {
+			nami_fdt_node_t parent = nami_fdt_parent(tn);
+			if (parent != NAMI_FDT_NODE_INVALID &&
+			    nami_fdt_get_reg(parent, 0u, &touch_spi_pa, NULL) && touch_spi_pa != 0) {
+				spi_node = parent;
+			}
+		}
+	}
+	if (touch_spi_pa == 0) {
+		(void)nami_board_prop_u64("touch_spi", &touch_spi_pa);
+	}
+	if (touch_spi_pa == 0 || touch_spi_pa != b->pa) {
+		return true;
+	}
+
+	/*
+	 * CMU_PERIC1 is not exposed as a standalone node in GS201 Android FDT
+	 * (Linux uses cal-if); require board-provided cmu_peric1 before touching
+	 * PERIC1 USI0 SPI MMIO so unclocked accesses can never fault.
+	 */
+	uint64_t cmu_pa = 0;
+	(void)nami_board_prop_u64("cmu_peric1", &cmu_pa);
+	if (cmu_pa == 0) {
+		printf("NAMI EXYNOS SPI: cmu_peric1 missing from board/FDT; skipping unclocked USI0 init at %#llx\n",
+		    (unsigned long long)b->pa);
+		return false;
 	}
 
 	/* Take touch SPI bus ownership from AoC (gph1-0 low output). */
-	uint64_t hsi2_pa = 0;
-	if (nami_board_prop_u64("gpio_hsi2", &hsi2_pa) && hsi2_pa != 0) {
+	uint64_t hsi2_pa = espi_fdt_pinctrl_pa_for_child("gph1");
+	if (hsi2_pa == 0) {
+		(void)nami_board_prop_u64("gpio_hsi2", &hsi2_pa);
+	}
+	if (hsi2_pa != 0) {
 		nami_gpio_ctrl_t *hsi2 = nami_gpio_find_by_pa(hsi2_pa);
 		if (hsi2 != NULL) {
 			(void)nami_gpio_ctrl_config(hsi2, (0x20u << 4) | 0u,
@@ -108,7 +194,16 @@ espi_init_gs201_touch_usi(struct exynos_spi_bus *b)
 
 	/* Configure PERIC1 gpp20[0..2] as SPI alt-func 3, gpp20[3] as GPIO CS high. */
 	uint64_t peric1_pa = 0;
-	if (nami_board_prop_u64("gpio_peric1", &peric1_pa) && peric1_pa != 0) {
+	if (spi_node != NAMI_FDT_NODE_INVALID) {
+		peric1_pa = espi_fdt_gpio_parent_pa(spi_node, "cs-gpios");
+	}
+	if (peric1_pa == 0) {
+		peric1_pa = espi_fdt_pinctrl_pa_for_child("gpp20");
+	}
+	if (peric1_pa == 0) {
+		(void)nami_board_prop_u64("gpio_peric1", &peric1_pa);
+	}
+	if (peric1_pa != 0) {
 		nami_gpio_ctrl_t *peric1 = nami_gpio_find_by_pa(peric1_pa);
 		if (peric1 != NULL) {
 			(void)nami_gpio_ctrl_config(peric1, (0x00u << 4) | 0u, NAMI_GPIO_DIR_IN, NAMI_GPIO_PULL_NONE, 0u, 3u);
@@ -123,22 +218,40 @@ espi_init_gs201_touch_usi(struct exynos_spi_bus *b)
 	}
 
 	/* Enable CMU_PERIC1 USI0 clock (24.576 MHz / 2 / 2 = 6.144 MHz <= 10 MHz) and select SPI mode. */
-	uint64_t cmu_pa = 0, sysreg_pa = 0;
-	if (nami_board_prop_u64("cmu_peric1", &cmu_pa) && cmu_pa != 0) {
-		vm_offset_t cmu = nami_kpi_io_map(cmu_pa, 0x3000u, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
-		if (cmu != 0) {
-			espi_rmw(cmu + 0x0620u, 1u << 4, 0u);
-			espi_rmw(cmu + 0x1808u, 0xfu, 1u);
-			espi_rmw(cmu + 0x2030u, 0u, 3u << 20);
-			espi_rmw(cmu + 0x2034u, 0u, 3u << 20);
-			espi_rmw(cmu + 0x2084u, 0u, 3u << 20);
-			nami_kpi_delay_us(100u);
+	vm_offset_t cmu = nami_kpi_io_map(cmu_pa, 0x3000u, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
+	if (cmu == 0) {
+		printf("NAMI EXYNOS SPI: failed to map cmu_peric1 %#llx\n", (unsigned long long)cmu_pa);
+		return false;
+	}
+	espi_rmw(cmu + 0x0620u, 1u << 4, 0u);
+	espi_rmw(cmu + 0x1808u, 0xfu, 1u);
+	espi_rmw(cmu + 0x2030u, 0u, 3u << 20);
+	espi_rmw(cmu + 0x2034u, 0u, 3u << 20);
+	espi_rmw(cmu + 0x2084u, 0u, 3u << 20);
+	nami_kpi_delay_us(100u);
+
+	uint64_t sysreg_pa = 0;
+	uint32_t usi_off = 0u;
+	if (spi_node != NAMI_FDT_NODE_INVALID) {
+		uint32_t usi_ph = 0u;
+		if (nami_fdt_get_u32(spi_node, "samsung,usi-phandle", &usi_ph) && usi_ph != 0u) {
+			nami_fdt_node_t un = nami_fdt_find_phandle(usi_ph);
+			if (un != NAMI_FDT_NODE_INVALID) {
+				(void)nami_fdt_get_reg(un, 0u, &sysreg_pa, NULL);
+			}
+		}
+		(void)nami_fdt_get_u32(spi_node, "samsung,usi-offset", &usi_off);
+		if (usi_off + 4u > 0x1000u) {
+			usi_off = 0u;
 		}
 	}
-	if (nami_board_prop_u64("sysreg_peric1", &sysreg_pa) && sysreg_pa != 0) {
+	if (sysreg_pa == 0) {
+		(void)nami_board_prop_u64("sysreg_peric1", &sysreg_pa);
+	}
+	if (sysreg_pa != 0) {
 		vm_offset_t sr = nami_kpi_io_map(sysreg_pa, 0x1000u, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 		if (sr != 0) {
-			espi_rmw(sr, 0x7u, 0x2u);
+			espi_rmw(sr + usi_off, 0x7u, 0x2u);
 		}
 	}
 
@@ -160,6 +273,7 @@ espi_init_gs201_touch_usi(struct exynos_spi_bus *b)
 	espi_w32(b->va + SPI_SWAP_CFG, 0u);
 	espi_w32(b->va + SPI_FB_CLK, 0u);
 	espi_w32(b->va + SPI_CH_CFG, ch_cfg);
+	return true;
 }
 
 static void *
@@ -198,7 +312,13 @@ espi_open_by_fdt_pa(uint64_t ctrl_pa, __unused uint32_t cs, uint32_t hz, uint32_
 	if (espi_lck_grp != NULL) {
 		slot->lock = lck_mtx_alloc_init(espi_lck_grp, LCK_ATTR_NULL);
 	}
-	espi_init_gs201_touch_usi(slot);
+	if (!espi_init_gs201_touch_usi(slot)) {
+		if (slot->lock != NULL && espi_lck_grp != NULL) {
+			lck_mtx_free(slot->lock, espi_lck_grp);
+		}
+		memset(slot, 0, sizeof(*slot));
+		return NULL;
+	}
 	printf("NAMI EXYNOS SPI: opened %#llx (hz=%u mode=%#x gpio_cs=%d)\n",
 	    (unsigned long long)ctrl_pa, hz, mode_flags, slot->has_gpio_cs ? 1 : 0);
 	return slot;
@@ -296,7 +416,8 @@ exynos_spi_init_early(void)
 {
 	bool present = false;
 	if (nami_fdt_available()) {
-		if (nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "samsung,exynos5433-spi") != NAMI_FDT_NODE_INVALID ||
+		if (nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "samsung,exynos-spi") != NAMI_FDT_NODE_INVALID ||
+		    nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "samsung,exynos5433-spi") != NAMI_FDT_NODE_INVALID ||
 		    nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "samsung,exynos4210-spi") != NAMI_FDT_NODE_INVALID) {
 			present = true;
 		}

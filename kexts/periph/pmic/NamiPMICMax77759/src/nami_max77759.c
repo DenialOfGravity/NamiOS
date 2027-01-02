@@ -204,8 +204,36 @@ m77_probe(void)
 	}
 
 	uint64_t i2c_pa = 0, gpio_pa = 0;
-	(void)nami_board_prop_u64("chg_i2c", &i2c_pa);
-	(void)nami_board_prop_u64("gpio_peric1", &gpio_pa);
+	if (nami_fdt_available()) {
+		nami_fdt_node_t fn = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "maxim,max77759");
+		if (fn == NAMI_FDT_NODE_INVALID) {
+			fn = nami_fdt_find_compatible(NAMI_FDT_NODE_INVALID, "maxim,max77759chrg");
+		}
+		if (fn != NAMI_FDT_NODE_INVALID && nami_fdt_node_enabled(fn)) {
+			nami_fdt_node_t bus = nami_fdt_parent(fn);
+			if (bus != NAMI_FDT_NODE_INVALID) {
+				(void)nami_fdt_get_reg(bus, 0u, &i2c_pa, NULL);
+				uint32_t pctl_ph = 0u;
+				if (nami_fdt_get_u32_index(bus, "pinctrl-0", 0u, &pctl_ph) && pctl_ph != 0u) {
+					nami_fdt_node_t pn = nami_fdt_find_phandle(pctl_ph);
+					if (pn != NAMI_FDT_NODE_INVALID) {
+						if (!nami_fdt_get_reg(pn, 0u, &gpio_pa, NULL) || gpio_pa == 0) {
+							nami_fdt_node_t gp = nami_fdt_parent(pn);
+							if (gp != NAMI_FDT_NODE_INVALID) {
+								(void)nami_fdt_get_reg(gp, 0u, &gpio_pa, NULL);
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if (i2c_pa == 0) {
+		(void)nami_board_prop_u64("chg_i2c", &i2c_pa);
+	}
+	if (gpio_pa == 0) {
+		(void)nami_board_prop_u64("gpio_peric1", &gpio_pa);
+	}
 
 	if (i2c_pa != 0) {
 		m77.i2c = nami_i2c_open_by_fdt_pa(i2c_pa, 400u, 0u);

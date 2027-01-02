@@ -276,6 +276,28 @@ syna_any_down(void)
 	return false;
 }
 
+static uint64_t
+syna_fdt_gpio_ctrl_pa(nami_fdt_node_t tn, const char *prop_name)
+{
+	uint32_t ph = 0u;
+	if (!nami_fdt_get_u32_index(tn, prop_name, 0u, &ph) || ph == 0u) {
+		return 0;
+	}
+	nami_fdt_node_t ctrl = nami_fdt_find_phandle(ph);
+	if (ctrl == NAMI_FDT_NODE_INVALID) {
+		return 0;
+	}
+	uint64_t pa = 0;
+	if (nami_fdt_get_reg(ctrl, 0u, &pa, NULL) && pa != 0) {
+		return pa;
+	}
+	nami_fdt_node_t parent = nami_fdt_parent(ctrl);
+	if (parent != NAMI_FDT_NODE_INVALID && nami_fdt_get_reg(parent, 0u, &pa, NULL)) {
+		return pa;
+	}
+	return 0;
+}
+
 static void
 syna_touch_thread(__unused void *arg, __unused wait_result_t wr)
 {
@@ -293,13 +315,19 @@ syna_touch_thread(__unused void *arg, __unused wait_result_t wr)
 			if (parent != NAMI_FDT_NODE_INVALID) {
 				(void)nami_fdt_get_reg(parent, 0, &spi_pa, NULL);
 			}
+			peric1_pa = syna_fdt_gpio_ctrl_pa(tn, "synaptics,reset-gpio");
+			alive_pa  = syna_fdt_gpio_ctrl_pa(tn, "synaptics,irq-gpio");
 		}
 	}
 	if (spi_pa == 0) {
 		(void)nami_board_prop_u64("touch_spi", &spi_pa);
 	}
-	(void)nami_board_prop_u64("gpio_peric1", &peric1_pa);
-	(void)nami_board_prop_u64("gpio_alive", &alive_pa);
+	if (peric1_pa == 0) {
+		(void)nami_board_prop_u64("gpio_peric1", &peric1_pa);
+	}
+	if (alive_pa == 0) {
+		(void)nami_board_prop_u64("gpio_alive", &alive_pa);
+	}
 
 	stcm.spi = nami_spi_open_by_fdt_pa(spi_pa, 0u, 10000000u, 0u);
 	if (stcm.spi == NULL) {

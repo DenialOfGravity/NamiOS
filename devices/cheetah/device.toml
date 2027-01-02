@@ -170,6 +170,7 @@ modem_rfc = ""
 fdt_first = true
 board_only_addrs = [
     "splash_fb",
+    "cmu_peric1",
 ]
 
 [soc.addrs]

@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+"""bench-build KEXT...: compile drivers of /work with the real kernel cross-compiler (compile only, no phone link check)."""
+import re
+import subprocess
+import sys
+import tempfile
+
+KERNEL = '/home/bench/redfin27-build/work/xnu-nodrivers/dst/System/Library/Kernels/kernel.release.nami'
+bad = 0
+if len(sys.argv) < 2:
+    sys.exit('usage: bench-build KEXT...   (for example: bench-build QcomSoC)')
+for kext in sys.argv[1:]:
+    with tempfile.TemporaryDirectory() as out:
+        r = subprocess.run([sys.executable, 'tools/build-device-kexts.py', '--device', 'redfin', '--kernel', KERNEL,
+                            '--only', kext, '--out', out], cwd='/work', capture_output=True, text=True)
+    text = r.stdout + r.stderr
+    if re.search(rf'built {re.escape(kext)}@', text):
+        print(f'{kext}: compiled. (Linking against the phone\'s kernel is not checked here.)')
+    else:
+        bad = 1
+        print(f'{kext}: FAILED\n{text[-6000:]}')
+sys.exit(bad)

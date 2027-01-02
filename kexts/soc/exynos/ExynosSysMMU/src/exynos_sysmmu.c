@@ -1082,7 +1082,12 @@ exynos_sysmmu_init_one(nami_fdt_node_t node, const char *compat)
 	snprintf(d->dom_name, sizeof(d->dom_name), "exynos-%s",
 	    info.port_name[0] ? info.port_name : "sysmmu");
 	d->used = true;
-	(void)exynos_sysmmu_hw_probe_version(&d->hw);
+	/*
+	 * Defer MMU_VERSION MMIO probe until a client attaches/activates a stream:
+	 * ABL leaves peripheral power domains (MFC, PCIe, G2D, CSIS, and some DPU
+	 * sub-blocks) clock-gated at handoff, so touching SysMMU MMIO during early
+	 * pre-root boot can stall the AXI bus.
+	 */
 
 	int rc = nami_iommu_register_domain(&g_exynos_sysmmu_ops, d, info.domain_kind,
 	    d->dom_name, info.reg_pa, info.phandle);

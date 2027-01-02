@@ -176,12 +176,14 @@ OUT=${2:-out/shim-boot.img}
 MK_ARGS=(
 	--header_version "$BOOT_HDR_VER"
 	--kernel "$KERNEL_BIN"
-	--ramdisk out/ramdisk.bin
 	--os_version "$BOOT_OS_VER"
 	--os_patch_level "$BOOT_OS_PATCH"
 	--cmdline "$BOOT_CMDLINE"
 	-o "$OUT"
 )
+if [ "$BOOT_HDR_VER" != "4" ] || [ "$BOOT_EMBED_PAYLOAD" != "1" ]; then
+	MK_ARGS+=(--ramdisk out/ramdisk.bin)
+fi
 if [ "$BOOT_HDR_VER" = "0" ] || [ "$BOOT_HDR_VER" = "1" ] || [ "$BOOT_HDR_VER" = "2" ]; then
 	[ -n "$BOOT_BASE" ]        && MK_ARGS+=(--base "$BOOT_BASE")
 	[ -n "$BOOT_PAGESIZE" ]    && MK_ARGS+=(--pagesize "$BOOT_PAGESIZE")

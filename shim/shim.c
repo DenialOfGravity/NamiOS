@@ -276,6 +276,10 @@ static void fdt_discover_hw(uintptr_t dtb)
 		   hw.mdp_base, hw.has_spmi ? hw.spmi.core : 0UL, hw.ufs_base,
 		   hw.wdt_base, hw.imem_reason, hw.pshold_base,
 		   hw.has_gic ? hw.gic.gicd : 0UL);
+	if (hw.decon_base || hw.dpp_base || hw.exynos_wdt0 || hw.exynos_wdt1 || hw.exynos_pmu)
+		log_printf("fdt: exynos decon=%lx dpp=%lx wdt=%lx/%lx pmu=%lx\n",
+			   hw.decon_base, hw.dpp_base, hw.exynos_wdt0, hw.exynos_wdt1,
+			   hw.exynos_pmu);
 	if (hw.has_pon)
 		log_printf("fdt: pon sid=%u base=%x ctl=%x/%x spare=%x\n",
 			   hw.pon.sid, hw.pon.base, hw.pon.pshold_ctl, hw.pon.pshold_ctl2,
@@ -402,13 +406,13 @@ static void wdt_off(void)
 	if (hw.exynos_wdt0) {
 		uintptr_t b0 = (uintptr_t)hw.exynos_wdt0;
 		uint32_t c0 = rd32(b0);
-		wr32(b0, c0 & ~(1U << 5));
+		wr32(b0, c0 & ~0x21U);	/* WTCON: clear ENABLE (bit 5) + RSTEN (bit 0) */
 		log_printf("wdt: exynos0 %lx con %x -> %x\n", hw.exynos_wdt0, c0, rd32(b0));
 	}
 	if (hw.exynos_wdt1) {
 		uintptr_t b1 = (uintptr_t)hw.exynos_wdt1;
 		uint32_t c1 = rd32(b1);
-		wr32(b1, c1 & ~(1U << 5));
+		wr32(b1, c1 & ~0x21U);
 		log_printf("wdt: exynos1 %lx con %x -> %x\n", hw.exynos_wdt1, c1, rd32(b1));
 	}
 	if (!hw.wdt_base) {
@@ -446,6 +450,7 @@ void exc_handler(uint64_t slot, uint64_t *regs)
 		   regs[0], regs[1], regs[31]);
 	save_log("exception");
 	bs_error("the boot shim crashed");
+	decon_trigger();
 	delay_ms(ERROR_SHOW_MS);
 	reset();
 }
@@ -652,6 +657,7 @@ static void save_before_jump(void)
 	if (verbose) {
 		con_clear(0xff000000);
 		con_text(log_buf, log_len, WHITE);
+		decon_trigger();
 	}
 	save_log("jumping to xnu");
 }
@@ -659,12 +665,21 @@ static void save_before_jump(void)
 void shim_main(uintptr_t dtb)
 {
 	ticks_enter = ticks_now();
-	uint64_t pl011_pa = 0, exynos_uart_pa = 0;
+	uint64_t pl011_pa = 0;
 	if (fdt_find_compat_reg(dtb, "arm,pl011", (const char *)0, 0, &pl011_pa, 0) && pl011_pa)
 		log_set_pl011((uintptr_t)pl011_pa);
-	else if (fdt_find_compat_reg(dtb, "samsung,exynos-uart", (const char *)0, 0, &exynos_uart_pa, 0) &&
-		 exynos_uart_pa)
+#ifdef SHIM_EXYNOS_UART
+	/*
+	 * Opt-in only: Exynos/Tensor DTBs mark multiple USI UARTs (e.g. Bluetooth
+	 * HCI serial@181B0000) status="okay" ahead of the debug UART, and retail
+	 * bootloaders leave UART clocks gated; probing an unclocked USI UART stalls
+	 * the APB bus until the early AP watchdog resets the phone.
+	 */
+	uint64_t exynos_uart_pa = 0;
+	if (fdt_find_compat_reg(dtb, "samsung,exynos-uart", (const char *)0, 0, &exynos_uart_pa, 0) &&
+	    exynos_uart_pa)
 		log_set_exynos_uart((uintptr_t)exynos_uart_pa);
+#endif
 	psci_set_hvc(fdt_psci_is_hvc(dtb));
 	log_printf("NamiOS shim v3 (FDT), entered at %lu ms\n", ms_now());
 	log_cpu(dtb);
@@ -720,10 +735,25 @@ void shim_main(uintptr_t dtb)
 	int ramlog_ok = ramlog_init(hw.mem, hw.n_mem, hw.rsv, hw.n_rsv,
 				    extra_excl, n_extra, xnu_base, xnu_size);
 
+#if !defined(SHIM_SHOWLOG) && !defined(SHIM_SMMUPROBE) && !defined(SHIM_GPUPROBE) && !defined(SHIM_DISPTEST)
+	uintptr_t fb = 0;
+	uint32_t stride = 0, fb_w = 0, fb_h = 0;
+	int con_ok = setup_display(&fb, &stride, &fb_w, &fb_h);
+	if (con_ok)
+		bs_start();
+	sde_autorefresh(1);
+	decon_trigger();
+#endif
+
+#ifndef SHIM_SKIP_UFS
 	if (hw.ufs_base)
 		ufs_ok = !ufs_init((uintptr_t)hw.ufs_base);
 	if (ufs_ok && ramlog_ok)
 		ramlog_rescue();
+#else
+	(void)ramlog_ok;
+	log_printf("ufs: skipped (SHIM_SKIP_UFS)\n");
+#endif
 
 #ifdef SHIM_SHOWLOG
 	/* Read-only: the shim log on UFS is the previous run's, keep it. */
@@ -756,13 +786,6 @@ void shim_main(uintptr_t dtb)
 	reset();
 #endif
 
-	uintptr_t fb = 0;
-	uint32_t stride = 0, fb_w = 0, fb_h = 0;
-	int con_ok = setup_display(&fb, &stride, &fb_w, &fb_h);
-	if (con_ok)
-		bs_start();
-	sde_autorefresh(1);
-	decon_trigger();
 	save_log("before loading");
 
 	/* An XNU payload in the ramdisk means: boot it. */
@@ -772,6 +795,7 @@ void shim_main(uintptr_t dtb)
 	const char *why = loader_boot(dtb, &lfb);
 	log_printf("loader: %s\n", why);
 	bs_error(why);
+	decon_trigger();
 
 	log_gic();
 	log_ram();
@@ -798,6 +822,7 @@ void shim_main(uintptr_t dtb)
 			unsigned n = con_text(log_buf + off, log_len - off, WHITE);
 			if (n == 0)
 				break;
+			decon_trigger();
 			off += n;
 			uint64_t t0 = ticks_now();
 			while (ticks_now() - t0 < page_ticks)

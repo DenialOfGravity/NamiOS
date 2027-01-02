@@ -22,18 +22,24 @@
 #include "nami_abi.h"
 #include "nami_display.h"
 #include "nami_fdt.h"
+#include "nami_iface.h"
 #include "nami_kpi.h"
 #include "nami_panel.h"
 #include "nami_startup.h"
 
-/* GS201 DPP0_DMA register offsets. */
+/* GS201 DPP0_DMA register offsets (verified on Pixel 7 Pro hardware: +0x10/+0x18). */
+#define DPP_DMA_SRC_SIZE_GS201  0x10u
+#define DPP_DMA_IMG_SIZE_GS201  0x18u
 #define DPP_DMA_IMG_SIZE        0x20u
 #define DPP_DMA_SRC_SIZE        0x24u
 #define DPP_DMA_BASE_ADDR       0x40u
 
-/* GS201 DECON0 command-mode trigger registers. */
+/* GS201 DECON0 status and command-mode trigger registers. */
+#define DECON_FRAME_COUNT       0x04u
 #define DECON_SW_TRIG           0x30u
 #define DECON_HW_TRIG           0x50u
+#define DECON_HW_TRIG_EN        (1u << 31)
+#define DECON_HW_TRIG_MASK      (1u << 20)
 
 /* GS201 DSIM0 (cal_9845) MIPI DSI command registers. */
 #define DSIM_LINK_STATUS        0x4cu
@@ -61,6 +67,8 @@ static struct {
 	uint64_t    vsync_seq;
 	lck_grp_t  *lck_grp;
 	lck_mtx_t  *dsim_lock;
+	const struct nami_fb_shell_cb *shell_cb;
+	void       *shell_ctx;
 } edisp;
 
 static inline uint32_t
@@ -158,10 +166,25 @@ ed_decon_trigger(void)
 		return;
 	}
 	uint32_t r50 = ed_r32(edisp.decon_va + DECON_HW_TRIG);
-	ed_w32(edisp.decon_va + DECON_HW_TRIG, r50 | (1u << 31) | (1u << 20));
+	ed_w32(edisp.decon_va + DECON_HW_TRIG, r50 | DECON_HW_TRIG_EN | DECON_HW_TRIG_MASK);
 	nami_kpi_sleep_ms(10u);
 	uint32_t r30 = ed_r32(edisp.decon_va + DECON_SW_TRIG);
 	ed_w32(edisp.decon_va + DECON_SW_TRIG, (r30 & ~(1u << 4)) | 1u);
+}
+
+static void
+ed_decon_ensure_triggered(void)
+{
+	if (edisp.decon_va == 0) {
+		return;
+	}
+	uint32_t r50 = ed_r32(edisp.decon_va + DECON_HW_TRIG);
+	if ((r50 & (DECON_HW_TRIG_EN | DECON_HW_TRIG_MASK)) !=
+	    (DECON_HW_TRIG_EN | DECON_HW_TRIG_MASK)) {
+		ed_w32(edisp.decon_va + DECON_HW_TRIG, r50 | DECON_HW_TRIG_EN | DECON_HW_TRIG_MASK);
+		uint32_t r30 = ed_r32(edisp.decon_va + DECON_SW_TRIG);
+		ed_w32(edisp.decon_va + DECON_SW_TRIG, (r30 & ~(1u << 4)) | 1u);
+	}
 }
 
 static int
@@ -193,6 +216,7 @@ ed_dpu_present_surface(__unused void *ctx, const struct nami_dpu_surface *surf)
 		memcpy(dst + (size_t)y * edisp.fb_stride, src + (size_t)y * src_stride, row_bytes);
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
+	ed_decon_ensure_triggered();
 	nami_display_notify_frame_presented();
 	return 0;
 }
@@ -274,6 +298,198 @@ static const struct nami_dpu_ops exynos_decon_dpu_ops = {
 	.get_caps        = ed_dpu_get_caps,
 };
 
+/* --- AppleCLCD hardware framebuffer/DPU backend (`nami_fb_hw_ops`) --- */
+
+static int
+ed_fb_hw_probe(__unused void *ctx, struct nami_fb_hw_info *out)
+{
+	if (edisp.decon_va == 0 || edisp.fb_pa == 0 || edisp.fb_w == 0 || edisp.fb_h == 0) {
+		return ENODEV;
+	}
+	if (out != NULL) {
+		memset(out, 0, sizeof(*out));
+		out->max_scaler_linewidth = edisp.fb_w;
+		out->scanout_align        = 64u;
+		out->scanout_max_pa       = 1ULL << 32;
+		out->scanout_carve_pa     = 0u; /* keep active boot FB dedicated to linear scanout */
+		out->splash_pa            = edisp.fb_pa;
+		out->caps_mods            = NAMI_DISP_MOD_LINEAR;
+		out->has_dest_scaler      = false;
+		out->has_dsi_cmd          = edisp.dsim_ok;
+		out->has_vsync_irq        = false;
+		strlcpy(out->driver_name, "exynos-decon0", sizeof(out->driver_name));
+	}
+	return 0;
+}
+
+static void
+ed_fb_hw_bind_shell(__unused void *ctx, const struct nami_fb_shell_cb *cb, void *shell)
+{
+	edisp.shell_cb  = cb;
+	edisp.shell_ctx = shell;
+}
+
+static bool
+ed_fb_hw_has_flip(__unused void *ctx)
+{
+	return false;
+}
+
+static bool
+ed_fb_hw_dsi_init(__unused void *ctx, uint32_t *ctrl_out, uint32_t *status_out, uint32_t *trig_out)
+{
+	if (!edisp.dsim_ok || edisp.dsim_va == 0) {
+		return false;
+	}
+	if (ctrl_out != NULL) {
+		*ctrl_out = ed_r32(edisp.dsim_va + DSIM_CMD_CONFIG);
+	}
+	if (status_out != NULL) {
+		*status_out = ed_r32(edisp.dsim_va + DSIM_LINK_STATUS);
+	}
+	if (trig_out != NULL) {
+		*trig_out = ed_r32(edisp.dsim_va + DSIM_FIFOCTRL);
+	}
+	return true;
+}
+
+static bool
+ed_fb_hw_dsi_send(__unused void *ctx, const uint8_t *pkt, uint32_t size)
+{
+	if (!edisp.dsim_ok || edisp.dsim_va == 0 || pkt == NULL || size < 4u) {
+		return false;
+	}
+	uint8_t dtype = pkt[2];
+	uint8_t short_buf[2];
+	struct nami_dsi_cmd cmd;
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.dtype = dtype;
+
+	if (dtype == NAMI_DSI_DCS_SHORT_WRITE) {
+		short_buf[0] = pkt[0];
+		cmd.payload  = short_buf;
+		cmd.len      = 1u;
+	} else if (dtype == NAMI_DSI_DCS_SHORT_WRITE_PARAM) {
+		short_buf[0] = pkt[0];
+		short_buf[1] = pkt[1];
+		cmd.payload  = short_buf;
+		cmd.len      = 2u;
+	} else if (dtype == NAMI_DSI_DCS_LONG_WRITE || dtype == 0x29u) {
+		uint16_t len = (uint16_t)((uint16_t)pkt[0] | ((uint16_t)pkt[1] << 8));
+		if (len == 0u || len > 28u || (uint32_t)len + 4u > size) {
+			return false;
+		}
+		cmd.payload = pkt + 4u;
+		cmd.len     = len;
+	} else {
+		return false;
+	}
+	return ed_dsi_host_send(NULL, &cmd);
+}
+
+static void
+ed_fb_hw_dsi_status(__unused void *ctx, uint32_t *ctrl_out, uint32_t *status_out)
+{
+	if (edisp.dsim_va == 0) {
+		return;
+	}
+	if (ctrl_out != NULL) {
+		*ctrl_out = ed_r32(edisp.dsim_va + DSIM_CMD_CONFIG);
+	}
+	if (status_out != NULL) {
+		*status_out = ed_r32(edisp.dsim_va + DSIM_LINK_STATUS);
+	}
+}
+
+static bool
+ed_fb_hw_dsi_busy(__unused void *ctx)
+{
+	if (!edisp.dsim_ok || edisp.dsim_va == 0) {
+		return false;
+	}
+	return (ed_r32(edisp.dsim_va + DSIM_FIFOCTRL) & DSIM_TX_EMPTY) != DSIM_TX_EMPTY;
+}
+
+static uint32_t
+ed_fb_hw_frame_count(__unused void *ctx)
+{
+	if (edisp.decon_va == 0) {
+		return 0u;
+	}
+	return ed_r32(edisp.decon_va + DECON_FRAME_COUNT);
+}
+
+static uint32_t
+ed_fb_hw_autorefresh_get(__unused void *ctx)
+{
+	if (edisp.decon_va == 0) {
+		return 0u;
+	}
+	return ed_r32(edisp.decon_va + DECON_HW_TRIG);
+}
+
+static void
+ed_fb_hw_autorefresh_set(__unused void *ctx, bool pause, uint32_t *saved_val)
+{
+	if (edisp.decon_va == 0) {
+		return;
+	}
+	if (pause) {
+		uint32_t r50 = ed_r32(edisp.decon_va + DECON_HW_TRIG);
+		if (saved_val != NULL) {
+			*saved_val = r50;
+		}
+		ed_w32(edisp.decon_va + DECON_HW_TRIG, r50 & ~DECON_HW_TRIG_EN);
+	} else {
+		uint32_t r50 = (saved_val != NULL && *saved_val != 0u)
+		    ? *saved_val : ed_r32(edisp.decon_va + DECON_HW_TRIG);
+		ed_w32(edisp.decon_va + DECON_HW_TRIG, r50 | DECON_HW_TRIG_EN | DECON_HW_TRIG_MASK);
+		uint32_t r30 = ed_r32(edisp.decon_va + DECON_SW_TRIG);
+		ed_w32(edisp.decon_va + DECON_SW_TRIG, (r30 & ~(1u << 4)) | 1u);
+	}
+}
+
+static void
+ed_fb_hw_get_diag_state(__unused void *ctx, bool *active_out, bool *scan_out,
+    uint32_t *intf_fc_out, uint32_t *ctl0_flush_out)
+{
+	if (active_out != NULL) {
+		*active_out = (edisp.decon_va != 0 && edisp.powered);
+	}
+	if (scan_out != NULL) {
+		*scan_out = false;
+	}
+	if (intf_fc_out != NULL) {
+		*intf_fc_out = ed_fb_hw_frame_count(NULL);
+	}
+	if (ctl0_flush_out != NULL) {
+		*ctl0_flush_out = ed_fb_hw_autorefresh_get(NULL);
+	}
+}
+
+static void
+ed_fb_hw_notify_frame(__unused void *ctx)
+{
+	ed_decon_ensure_triggered();
+}
+
+static const struct nami_fb_hw_ops exynos_decon_fb_hw_ops = {
+	NAMI_OPS_INIT(NAMI_FB_HW_OPS_ABI_VERSION, struct nami_fb_hw_ops),
+	.name            = "exynos-decon0",
+	.probe           = ed_fb_hw_probe,
+	.bind_shell      = ed_fb_hw_bind_shell,
+	.has_flip        = ed_fb_hw_has_flip,
+	.dsi_init        = ed_fb_hw_dsi_init,
+	.dsi_send        = ed_fb_hw_dsi_send,
+	.dsi_status      = ed_fb_hw_dsi_status,
+	.dsi_busy        = ed_fb_hw_dsi_busy,
+	.frame_count     = ed_fb_hw_frame_count,
+	.autorefresh_get = ed_fb_hw_autorefresh_get,
+	.autorefresh_set = ed_fb_hw_autorefresh_set,
+	.get_diag_state  = ed_fb_hw_get_diag_state,
+	.notify_frame    = ed_fb_hw_notify_frame,
+};
+
 static void
 exynos_decon_init(void)
 {
@@ -306,6 +522,7 @@ exynos_decon_init(void)
 	}
 	if (decon_pa == 0) {
 		printf("NAMI EXYNOS DECON: absent in FDT/board, skipping\n");
+		nami_iface_decline("nami_fb_hw_ops", "no-exynos-decon");
 		return;
 	}
 
@@ -326,13 +543,23 @@ exynos_decon_init(void)
 	(void)nami_board_boot_video(&edisp.fb_pa, &edisp.fb_w, &edisp.fb_h, &edisp.fb_stride);
 	if (edisp.dpp_va != 0) {
 		uint32_t dma_pa = ed_r32(edisp.dpp_va + DPP_DMA_BASE_ADDR);
-		uint32_t img_sz = ed_r32(edisp.dpp_va + DPP_DMA_IMG_SIZE);
-		uint32_t src_sz = ed_r32(edisp.dpp_va + DPP_DMA_SRC_SIZE);
+		uint32_t src_sz = ed_r32(edisp.dpp_va + DPP_DMA_SRC_SIZE_GS201);
+		uint32_t img_sz = ed_r32(edisp.dpp_va + DPP_DMA_IMG_SIZE_GS201);
 		uint32_t w = src_sz & 0x3fffu;
 		uint32_t h = (src_sz >> 16) & 0x3fffu;
 		if (w < 320u || w > 4096u || h < 320u || h > 4096u) {
 			w = img_sz & 0x3fffu;
 			h = (img_sz >> 16) & 0x3fffu;
+		}
+		if (w < 320u || w > 4096u || h < 320u || h > 4096u) {
+			uint32_t leg_src = ed_r32(edisp.dpp_va + DPP_DMA_SRC_SIZE);
+			uint32_t leg_img = ed_r32(edisp.dpp_va + DPP_DMA_IMG_SIZE);
+			w = leg_src & 0x3fffu;
+			h = (leg_src >> 16) & 0x3fffu;
+			if (w < 320u || w > 4096u || h < 320u || h > 4096u) {
+				w = leg_img & 0x3fffu;
+				h = (leg_img >> 16) & 0x3fffu;
+			}
 		}
 		if (dma_pa >= 0x80000000u && (dma_pa & 0xfffu) == 0u) {
 			edisp.fb_pa = (uint64_t)dma_pa;
@@ -394,6 +621,7 @@ exynos_decon_init(void)
 		(void)nami_display_caps_register(&caps);
 	}
 	(void)nami_dpu_register(&exynos_decon_dpu_ops, NULL);
+	(void)nami_fb_hw_register(&exynos_decon_fb_hw_ops, NULL);
 	printf("NAMI EXYNOS DECON: ready fb=%#llx %ux%u stride=%u panel=%s max_hz=%u\n",
 	    (unsigned long long)edisp.fb_pa, edisp.fb_w, edisp.fb_h, edisp.fb_stride,
 	    panel ? panel->name : "(none)", edisp.refresh_hz);

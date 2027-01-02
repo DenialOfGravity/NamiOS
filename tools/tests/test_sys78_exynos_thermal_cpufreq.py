@@ -337,8 +337,9 @@ struct mock_tmu_hw {
     uint32_t last_intcr0;
     uint32_t acpm_auto_reply;
     int8_t   acpm_reply_temp_c;
-    uint16_t acpm_reply_ext_dc;
     uint8_t  acpm_reply_ret;
+    uint8_t  acpm_reply_stat;
+    uint8_t  acpm_force_zero_w1;
 };
 
 static uint32_t mock_rd32(void *ctx, uint32_t space, uint32_t bank_idx, uint32_t off) {
@@ -380,16 +381,24 @@ static void mock_wr32(void *ctx, uint32_t space, uint32_t bank_idx, uint32_t off
                 uint32_t tx_front_off = m->sram[(desc + EXYNOS_ACPM_DESC_TX_FRONT_OFF) / 4u];
                 uint32_t tx_base = m->sram[(desc + EXYNOS_ACPM_DESC_TX_BASE_OFF) / 4u];
                 uint32_t rslot = m->sram[rx_rear_off / 4u];
-                uint32_t req0 = m->sram[(rx_base + rslot * 16u) / 4u];
+                uint32_t req0 = m->sram[(rx_base + rslot * 16u + 0u) / 4u];
+                uint32_t req1 = m->sram[(rx_base + rslot * 16u + 4u) / 4u];
                 m->sram[rx_rear_off / 4u] = (rslot + 1u) % q_len;
 
+                uint8_t rtype = (uint8_t)(req1 & 0xFFu);
+                uint8_t rtzid = (uint8_t)((req1 >> 16u) & 0xFFu);
                 uint32_t tslot = m->sram[tx_front_off / 4u];
-                m->sram[(tx_base + tslot * 16u + 0u) / 4u] = (req0 & 0x00FFFFFFu) | ((uint32_t)m->acpm_reply_ret << 24u);
-                m->sram[(tx_base + tslot * 16u + 4u) / 4u] =
-                    ((uint32_t)(uint8_t)m->acpm_reply_temp_c) |
-                    (0x03u << 8u) |
-                    ((uint32_t)m->acpm_reply_ext_dc << 16u);
-                m->sram[(tx_base + tslot * 16u + 8u) / 4u] = 0u;
+                m->sram[(tx_base + tslot * 16u + 0u) / 4u] = req0;
+                if (m->acpm_force_zero_w1) {
+                    m->sram[(tx_base + tslot * 16u + 4u) / 4u] = 0u;
+                } else {
+                    m->sram[(tx_base + tslot * 16u + 4u) / 4u] =
+                        ((uint32_t)rtype) |
+                        ((uint32_t)m->acpm_reply_ret << 8u) |
+                        ((uint32_t)rtzid << 16u) |
+                        ((uint32_t)(uint8_t)m->acpm_reply_temp_c << 24u);
+                }
+                m->sram[(tx_base + tslot * 16u + 8u) / 4u] = (uint32_t)m->acpm_reply_stat;
                 m->sram[(tx_base + tslot * 16u + 12u) / 4u] = 0u;
                 m->sram[tx_front_off / 4u] = (tslot + 1u) % q_len;
             }
@@ -490,13 +499,28 @@ int main(void) {
     assert(istat == 0x00020005u && rmask == 0x05u && fmask == 0x02u);
     assert(hw.irq_clears == 1u && hw.bank_regs[0][EXYNOS_TMUV2_REG_INTSTAT / 4u] == 0u);
 
-    /* 3. ACPM TMU IPC packet framing + SRAM mailbox ring wrap + corrupt bounds rejection */
+    /* 3. ACPM TMU IPC packet framing (struct acpm_tmu_tx/rx) + SRAM mailbox ring wrap */
     setup_mock_acpm_ch(&hw, 0x1000u, EXYNOS_GS201_ACPM_TMU_CH, 4u);
     hw.acpm_auto_reply = 1u;
     hw.acpm_reply_temp_c = 62;
-    hw.acpm_reply_ext_dc = 0u;
     hw.acpm_reply_ret = 0u;
+    hw.acpm_reply_stat = 0x03u;
+    hw.acpm_force_zero_w1 = 0u;
     struct exynos_tmu_acpm_ctx actx = { 0x10000u, 0x1000u, EXYNOS_GS201_ACPM_TMU_CH, 62u, 100u };
+
+    /* Verify TX wire layout puts type in word1[7:0] and tzid in word1[23:16], leaving word0=0 */
+    {
+        uint32_t raw_req[4];
+        exynos_acpm_tmu_encode_req(EXYNOS_ACPM_TMU_IPC_READ_TEMP, 5u, 0u, 0u, 0u, 0u, raw_req);
+        assert(raw_req[0] == 0u);
+        assert((raw_req[1] & 0xFFu) == EXYNOS_ACPM_TMU_IPC_READ_TEMP);
+        assert(((raw_req[1] >> 16u) & 0xFFu) == 5u);
+    }
+
+    /* Seed a stale TX entry before first transfer to verify pre-xfer stale drain */
+    hw.sram[0x2400u / 4u] = (9u << EXYNOS_ACPM_SEQ_SHIFT);
+    hw.sram[0x2404u / 4u] = 0u;
+    hw.sram[0x210Cu / 4u] = 1u; /* tx_front = 1, tx_rear = 0 */
 
     /* Exercise ring wrap + seq 63->1 wrap (skipping 0) across 6 transfers */
     for (int i = 0; i < 6; i++) {
@@ -507,18 +531,34 @@ int main(void) {
         assert(hw.last_intcr0 == (1u << EXYNOS_GS201_ACPM_TMU_CH));
         assert(((cmd[0] >> EXYNOS_ACPM_SEQ_SHIFT) & EXYNOS_ACPM_SEQ_MASK) != 0u);
         struct exynos_acpm_tmu_resp resp;
-        assert(exynos_acpm_tmu_decode_resp(cmd, &resp) && resp.valid && resp.temp_mc == 62000 && resp.tzid == (uint8_t)i);
+        assert(exynos_acpm_tmu_decode_resp(cmd, &resp) && resp.valid &&
+            resp.type == EXYNOS_ACPM_TMU_IPC_READ_TEMP && resp.temp_mc == 62000 &&
+            resp.tzid == (uint8_t)i && resp.stat == 0x03u);
     }
 
-    /* Extended deci-degC precision + error ret != 0 rejection */
-    hw.acpm_reply_ext_dc = 478u; /* 47.8 C */
+    /* Negative signed temp_c (-10 C) decodes accurately */
+    hw.acpm_reply_temp_c = -10;
+    {
+        uint32_t cmd[4];
+        exynos_acpm_tmu_encode_req(EXYNOS_ACPM_TMU_IPC_READ_TEMP, 2u, 0u, 0u, 0u, 0u, cmd);
+        assert(exynos_tmu_acpm_xfer(&ops, &hw, &actx, cmd));
+        struct exynos_acpm_tmu_resp resp;
+        assert(exynos_acpm_tmu_decode_resp(cmd, &resp) && resp.valid && resp.temp_mc == -10000);
+    }
+    hw.acpm_reply_temp_c = 62;
+
+    /* All-zero word1 (type==0) response must be rejected, not decoded as 0 C */
+    hw.acpm_force_zero_w1 = 1u;
     {
         uint32_t cmd[4];
         exynos_acpm_tmu_encode_req(EXYNOS_ACPM_TMU_IPC_READ_TEMP, 0u, 0u, 0u, 0u, 0u, cmd);
         assert(exynos_tmu_acpm_xfer(&ops, &hw, &actx, cmd));
         struct exynos_acpm_tmu_resp resp;
-        assert(exynos_acpm_tmu_decode_resp(cmd, &resp) && resp.temp_mc == 47800);
+        assert(!exynos_acpm_tmu_decode_resp(cmd, &resp) && !resp.valid);
     }
+    hw.acpm_force_zero_w1 = 0u;
+
+    /* Error ret != 0 rejection */
     hw.acpm_reply_ret = 1u;
     {
         uint32_t cmd[4];
@@ -527,6 +567,7 @@ int main(void) {
         struct exynos_acpm_tmu_resp resp;
         assert(!exynos_acpm_tmu_decode_resp(cmd, &resp) && !resp.valid && resp.ret == 1u);
     }
+    hw.acpm_reply_ret = 0u;
     /* Timeout when APM does not reply */
     hw.acpm_auto_reply = 0u;
     {

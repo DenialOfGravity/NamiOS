@@ -35,7 +35,7 @@
 
 extern void nami_hid_key_phys(int key, int down);
 
-#define EXYNOS_GPIO_MAX_CTRL    8u
+#define EXYNOS_GPIO_MAX_CTRL    16u
 #define EXYNOS_GPIO_MAP_SIZE    0x1000u
 
 /* Standard Samsung Exynos GPIO bank register offsets. */
@@ -218,9 +218,62 @@ egpio_add_controller(uint64_t pa, uint32_t phandle, const char *label)
 	return va;
 }
 
+static bool
+egpio_match_compatible(nami_fdt_node_t n)
+{
+	return nami_fdt_node_is_compatible(n, "google,gs201-pinctrl") ||
+	    nami_fdt_node_is_compatible(n, "google,gs101-pinctrl") ||
+	    nami_fdt_node_is_compatible(n, "samsung,exynos850-pinctrl") ||
+	    nami_fdt_node_is_compatible(n, "samsung,exynos7-pinctrl") ||
+	    nami_fdt_node_is_compatible(n, "samsung,exynos5433-pinctrl") ||
+	    nami_fdt_node_is_compatible(n, "samsung,exynos5420-pinctrl") ||
+	    nami_fdt_node_is_compatible(n, "samsung,exynos4412-pinctrl") ||
+	    nami_fdt_node_is_compatible(n, "samsung,exynos-pinctrl");
+}
+
+static bool
+egpio_node_has_child(nami_fdt_node_t parent, const char *want)
+{
+	for (nami_fdt_node_t ch = nami_fdt_first_child(parent);
+	    ch != NAMI_FDT_NODE_INVALID;
+	    ch = nami_fdt_next_sibling(ch)) {
+		const char *nm = nami_fdt_node_name(ch);
+		if (nm != NULL && strcmp(nm, want) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void
 exynos_gpio_init_early(void)
 {
+	if (nami_fdt_available()) {
+		for (nami_fdt_node_t n = nami_fdt_root();
+		    n != NAMI_FDT_NODE_INVALID;
+		    n = nami_fdt_next_node(n, NULL)) {
+			if (!nami_fdt_node_enabled(n) || !egpio_match_compatible(n)) {
+				continue;
+			}
+			uint64_t pa = 0;
+			if (!nami_fdt_get_reg(n, 0u, &pa, NULL) || pa == 0) {
+				continue;
+			}
+			uint32_t phandle = 0u;
+			(void)nami_fdt_get_u32(n, "phandle", &phandle);
+			vm_offset_t va = egpio_add_controller(pa, phandle, nami_fdt_node_name(n));
+			if (va == 0) {
+				continue;
+			}
+			if (alive_d_va == 0 && egpio_node_has_child(n, "gpa10")) {
+				alive_d_va = va;
+			}
+			if (alive_va == 0 && egpio_node_has_child(n, "gpa8")) {
+				alive_va = va;
+			}
+		}
+	}
+
 	static const char *const keys[] = {
 		"gpio_peric1",
 		"gpio_alive_d",
@@ -233,14 +286,15 @@ exynos_gpio_init_early(void)
 			continue;
 		}
 		vm_offset_t va = egpio_add_controller(pa, 0u, keys[i]);
-		if (strcmp(keys[i], "gpio_alive_d") == 0) {
+		if (alive_d_va == 0 && strcmp(keys[i], "gpio_alive_d") == 0) {
 			alive_d_va = va;
-		} else if (strcmp(keys[i], "gpio_alive") == 0) {
+		} else if (alive_va == 0 && strcmp(keys[i], "gpio_alive") == 0) {
 			alive_va = va;
 		}
 	}
 	if (egpio_ctrl_count > 0) {
-		printf("NAMI EXYNOS GPIO: registered %u pinctrl bank(s)\n", egpio_ctrl_count);
+		printf("NAMI EXYNOS GPIO: registered %u pinctrl bank(s) (alive_d=%d alive=%d)\n",
+		    egpio_ctrl_count, alive_d_va != 0 ? 1 : 0, alive_va != 0 ? 1 : 0);
 	}
 }
 

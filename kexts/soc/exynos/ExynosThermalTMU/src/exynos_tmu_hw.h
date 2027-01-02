@@ -360,9 +360,12 @@ struct exynos_acpm_tmu_resp {
 };
 
 /*
- * Encode a 4-word GS201 ACPM TMU IPC request:
- *   word0: [7:0] type | [15:8] tzid | [21:16] seq (stamped by transport) | [31:24] rsvd
- *   word1..3: payload words (threshold/hysteresis/control data).
+ * Encode a 4-word GS101/GS201 ACPM TMU IPC request (`struct acpm_tmu_tx`):
+ *   word0: [15:0] ctx (0) | [31:16] fw_use (seq stamped at [21:16] by transport)
+ *   word1: [7:0] type | [15:8] rsvd0/arg0 | [23:16] tzid | [31:24] rsvd1/arg1
+ *   word2: data[0..3]
+ *   word3: data[4..7]
+ * Matches upstream Linux `drivers/firmware/samsung/exynos-acpm-tmu.c`.
  */
 static inline void
 exynos_acpm_tmu_encode_req(uint8_t type, uint8_t tzid, uint8_t arg0, uint8_t arg1,
@@ -371,18 +374,19 @@ exynos_acpm_tmu_encode_req(uint8_t type, uint8_t tzid, uint8_t arg0, uint8_t arg
 	if (out_cmd == NULL) {
 		return;
 	}
-	out_cmd[0] = (uint32_t)type | ((uint32_t)tzid << 8u);
-	out_cmd[1] = (uint32_t)arg0 | ((uint32_t)arg1 << 8u);
+	out_cmd[0] = 0u;
+	out_cmd[1] = (uint32_t)type | ((uint32_t)arg0 << 8u) |
+	    ((uint32_t)tzid << 16u) | ((uint32_t)arg1 << 24u);
 	out_cmd[2] = data1;
 	out_cmd[3] = data2;
 }
 
 /*
- * Decode a 4-word GS201 ACPM TMU IPC response:
- *   word0: [7:0] type | [15:8] tzid | [31:24] ret
- *   word1: [7:0] temp_c (signed int8 degC) | [15:8] stat | [31:16] temp_mc_ext (optional)
- * If word1[31:16] is non-zero and within plausible signed 16-bit deci-degC range,
- * use it for 0.1 C precision; otherwise expand signed int8 temp_c * 1000 mC.
+ * Decode a 4-word GS101/GS201 ACPM TMU IPC response (`struct acpm_tmu_rx`):
+ *   word0: [15:0] ctx | [31:16] fw_use (includes seq in [21:16])
+ *   word1: [7:0] type | [15:8] ret (s8, 0 = OK) | [23:16] tzid | [31:24] temp (s8 degC)
+ *   word2: [7:0] stat/rsvd | [31:8] data[0..2]
+ *   word3: data[3..6]
  */
 static inline bool
 exynos_acpm_tmu_decode_resp(const uint32_t cmd[4], struct exynos_acpm_tmu_resp *out)
@@ -391,19 +395,18 @@ exynos_acpm_tmu_decode_resp(const uint32_t cmd[4], struct exynos_acpm_tmu_resp *
 		return false;
 	}
 	memset(out, 0, sizeof(*out));
-	out->type    = (uint8_t)(cmd[0] & 0xFFu);
-	out->tzid    = (uint8_t)((cmd[0] >> 8u) & 0xFFu);
-	out->ret     = (uint8_t)((cmd[0] >> 24u) & 0xFFu);
-	out->stat    = (uint8_t)((cmd[1] >> 8u) & 0xFFu);
+	out->type    = (uint8_t)(cmd[1] & 0xFFu);
+	out->ret     = (uint8_t)((cmd[1] >> 8u) & 0xFFu);
+	out->tzid    = (uint8_t)((cmd[1] >> 16u) & 0xFFu);
+	out->stat    = (uint8_t)(cmd[2] & 0xFFu);
 	out->temp_mc = EXYNOS_TMU_TEMP_INVALID_MC;
 
-	if (out->ret != 0u) {
+	if (out->type == 0u || out->ret != 0u) {
 		return false;
 	}
 
-	int16_t ext_dc = (int16_t)(uint16_t)((cmd[1] >> 16u) & 0xFFFFu);
-	int8_t temp_c = (int8_t)(uint8_t)(cmd[1] & 0xFFu);
-	int32_t mc = (ext_dc != 0) ? ((int32_t)ext_dc * 100) : ((int32_t)temp_c * 1000);
+	int8_t temp_c = (int8_t)(uint8_t)((cmd[1] >> 24u) & 0xFFu);
+	int32_t mc = (int32_t)temp_c * 1000;
 
 	if (mc < EXYNOS_TMU_MIN_VALID_MC || mc > EXYNOS_TMU_MAX_VALID_MC) {
 		return false;
@@ -507,8 +510,16 @@ exynos_tmu_acpm_xfer(const struct exynos_tmu_io_ops *ops, void *io_ctx,
 	uint32_t rx_rear  = ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, rx_rear_off);
 	uint32_t rx_front = ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, rx_front_off);
 	uint32_t tx_rear  = ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, tx_rear_off);
-	if (rx_rear >= q_len || rx_front >= q_len || tx_rear >= q_len) {
+	uint32_t tx_front = ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, tx_front_off);
+	if (rx_rear >= q_len || rx_front >= q_len || tx_rear >= q_len || tx_front >= q_len) {
 		return false;
+	}
+	/* Drain any stale unread bootloader replies in the TX ring before issuing a new request. */
+	if (tx_front != tx_rear) {
+		tx_rear = tx_front;
+		ops->wr32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, tx_rear_off, tx_rear);
+		ops->wr32(io_ctx, EXYNOS_TMU_SPACE_MBOX, 0u, EXYNOS_ACPM_MBOX_INTCR0,
+		    1u << acpm->channel);
 	}
 	uint32_t next_front = (rx_front + 1u) % q_len;
 	if (next_front == rx_rear) {
@@ -532,16 +543,24 @@ exynos_tmu_acpm_xfer(const struct exynos_tmu_io_ops *ops, void *io_ctx,
 	uint32_t limit = acpm->max_poll_us ? acpm->max_poll_us : 50000u;
 	for (uint32_t tries = 0u; tries < limit; tries++) {
 		uint32_t cur_front = ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, tx_front_off);
-		if (cur_front < q_len && cur_front != tx_rear) {
+		while (cur_front < q_len && cur_front != tx_rear) {
 			uint32_t slot = tx_rear;
+			uint32_t rep[4];
 			for (uint32_t i = 0u; i < 4u; i++) {
-				cmd[i] = ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u,
+				rep[i] = ops->rd32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u,
 				    tx_base + slot * 16u + i * 4u);
 			}
-			ops->wr32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, tx_rear_off, (slot + 1u) % q_len);
+			tx_rear = (slot + 1u) % q_len;
+			ops->wr32(io_ctx, EXYNOS_TMU_SPACE_SRAM, 0u, tx_rear_off, tx_rear);
 			ops->wr32(io_ctx, EXYNOS_TMU_SPACE_MBOX, 0u, EXYNOS_ACPM_MBOX_INTCR0,
 			    1u << acpm->channel);
-			return true;
+			uint32_t rseq = (rep[0] >> EXYNOS_ACPM_SEQ_SHIFT) & EXYNOS_ACPM_SEQ_MASK;
+			if (rseq == seq || rseq == 0u) {
+				for (uint32_t i = 0u; i < 4u; i++) {
+					cmd[i] = rep[i];
+				}
+				return true;
+			}
 		}
 		if (ops->delay_us != NULL) {
 			ops->delay_us(io_ctx, 1u);

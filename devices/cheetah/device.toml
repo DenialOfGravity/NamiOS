@@ -123,7 +123,7 @@ vendor_boot_partition_size = 67108864   # 0x04000000 (64 MiB vendor_boot_a/vendo
 header_version = "4"
 ramdisk_partition = "boot"              # keeps `ram-boot` unlocked for bring-up; see ABL v4 note above
 embed_payload = true                    # Boot v4 ABL ignores boot.img ramdisk during `fastboot boot`; embed NAMIXNU in Image
-kernel_compression = "lz4"              # ABL natively decompresses LZ4 Frame (Image.lz4) and LZ4 Legacy
+kernel_compression = "none"             # cloudripper-17.0 ABL rejects LZ4-Frame -B7; raw ARM64 Image (~18 MiB < 64 MiB) boots directly
 os_version = "13.0.0"
 os_patch_level = "2022-09"
 header_cmdline = "console=null"
@@ -170,6 +170,7 @@ modem_rfc = ""
 fdt_first = true
 board_only_addrs = [
     "splash_fb",
+    "cmu_peric1",
 ]
 
 [soc.addrs]

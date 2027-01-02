@@ -14,6 +14,7 @@ generic = false
 depends = []
 provides = [
   "nami_dpu_ops",
+  "nami_fb_hw_ops",
 ]
 description = "Samsung Exynos / Google Tensor G2 (GS201) DECON0/DPP0/DSIM0 display & MIPI DSI host driver"
 feature = "the display controller and backlight"

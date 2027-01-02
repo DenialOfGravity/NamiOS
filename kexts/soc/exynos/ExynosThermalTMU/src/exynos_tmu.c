@@ -72,6 +72,7 @@ struct exynos_tmu_state {
 	uint32_t                   samples_mmio;
 	uint32_t                   irq_count;
 	uint32_t                   last_intstat;
+	bool                       logged_first_acpm;
 };
 
 static struct exynos_tmu_state g_tmu;
@@ -190,7 +191,13 @@ exynos_tmu_sample_zone_locked(uint32_t zidx)
 		    (uint8_t)zi->tzid, 0u, 0u, 0u, 0u, cmd);
 		if (exynos_tmu_acpm_xfer(&g_tmu_io_ops, &g_tmu, &g_tmu.acpm_ctx, cmd)) {
 			struct exynos_acpm_tmu_resp resp;
-			if (exynos_acpm_tmu_decode_resp(cmd, &resp) && resp.valid) {
+			bool ok = exynos_acpm_tmu_decode_resp(cmd, &resp) && resp.valid;
+			if (!g_tmu.logged_first_acpm) {
+				g_tmu.logged_first_acpm = true;
+				printf("NAMI EXYNOS TMU: first acpm resp tz=%u raw=[%#x %#x %#x %#x] ok=%d mc=%d\n",
+				    zi->tzid, cmd[0], cmd[1], cmd[2], cmd[3], ok ? 1 : 0, resp.temp_mc);
+			}
+			if (ok) {
 				g_tmu.samples_acpm++;
 				return exynos_tmu_mc_to_dc(resp.temp_mc);
 			}
@@ -522,6 +529,12 @@ exynos_tmu_start(void)
 			    ? g_tmu.fdt.acpm_channel : EXYNOS_GS201_ACPM_TMU_CH;
 			g_tmu.acpm_ctx.seq          = 1u;
 			g_tmu.acpm_ctx.max_poll_us  = 20000u;
+			/* Send ACPM_TMU_INIT once (matching upstream exynos-acpm-tmu.c). */
+			uint32_t init_cmd[4];
+			exynos_acpm_tmu_encode_req(EXYNOS_ACPM_TMU_IPC_INIT, 0u, 0u, 0u, 0u, 0u, init_cmd);
+			bool init_ok = exynos_tmu_acpm_xfer(&g_tmu_io_ops, &g_tmu, &g_tmu.acpm_ctx, init_cmd);
+			printf("NAMI EXYNOS TMU: acpm init ch=%u ok=%d resp=[%#x %#x]\n",
+			    g_tmu.acpm_ctx.channel, init_ok ? 1 : 0, init_cmd[0], init_cmd[1]);
 		} else {
 			g_tmu.acpm_mbox_va = 0u;
 			g_tmu.acpm_sram_va = 0u;

@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -496,6 +497,34 @@ test_decoders(void)
     /* Bad magic must fail */
     fw[0] = 0u;
     assert(!mali_g710_fw_parse_header(fw, sizeof(fw), &fh));
+
+    /* Valhall v10 MSAA sample count mask: 1x and 4x only (no 2x sample pattern) */
+    assert(MALI_G710_SAMPLE_COUNT_MASK == ((1u << 1) | (1u << 4)));
+    assert((MALI_G710_SAMPLE_COUNT_MASK & (1u << 2)) == 0u);
+
+    /* GS201 GPU DMA pool policy constants & limit math */
+    assert(MALI_G710_POOL_DEFAULT_MB == 768u);
+    assert(MALI_G710_POOL_PREALLOC_MB == 512u);
+    assert(MALI_G710_POOL_CLIENT_CAP_MB == 512u);
+    assert(MALI_G710_POOL_PREALLOC_SLAB == (64ULL << 20));
+    assert(MALI_G710_POOL_MAX_SLABS >= 512u);
+    assert(MALI_G710_POOL_SG_GROW_TRIES >= 64u);
+
+    uint32_t pool_mb = 0u, prealloc_mb = 0u, client_cap_mb = 0u, reserve_mb = 0u;
+    mali_g710_pool_compute_limits(MALI_G710_POOL_DEFAULT_MB, MALI_G710_POOL_PREALLOC_MB,
+        &pool_mb, &prealloc_mb, &client_cap_mb, &reserve_mb);
+    assert(pool_mb == 768u && prealloc_mb == 512u && client_cap_mb == 512u && reserve_mb == 64u);
+
+    /* Small pool clamps prealloc and client cap below pool budget */
+    mali_g710_pool_compute_limits(256u, 512u, &pool_mb, &prealloc_mb, &client_cap_mb, &reserve_mb);
+    assert(pool_mb == 256u && prealloc_mb == 256u && reserve_mb == 32u && client_cap_mb == 224u);
+
+    /* Below-min and above-max pool sizes clamp safely */
+    mali_g710_pool_compute_limits(16u, 128u, &pool_mb, &prealloc_mb, &client_cap_mb, &reserve_mb);
+    assert(pool_mb == 64u && prealloc_mb == 64u && reserve_mb == 8u && client_cap_mb == 56u);
+
+    mali_g710_pool_compute_limits(2048u, 768u, &pool_mb, &prealloc_mb, &client_cap_mb, &reserve_mb);
+    assert(pool_mb == 1024u && prealloc_mb == 768u && reserve_mb == 64u && client_cap_mb == 512u);
 }
 
 static void
@@ -731,6 +760,25 @@ main(int argc, char **argv)
         redfin_names = {k["name"] for k in redfin_kexts}
         self.assertNotIn("MaliG710CSF", redfin_names)
         self.assertIn("QcomAdrenoA6xx", redfin_names)
+
+    def test_advertised_caps_and_pool_constants(self):
+        csf_raw = (MALI_DIR / "src" / "mali_g710_csf.c").read_text(encoding="utf-8")
+        csf_code = re.sub(r"/\*.*?\*/|//[^\n]*", "", csf_raw, flags=re.S)
+        # Publish 1x/4x MSAA only via MALI_G710_SAMPLE_COUNT_MASK (never 2x MSAA).
+        self.assertIn("caps.sample_count_mask            = MALI_G710_SAMPLE_COUNT_MASK;", csf_code)
+        self.assertNotIn("(1u << 2)", csf_code)
+        # Clear XR10 and AFBC until NamiMetalMali and ExynosDisplayDECON support them.
+        self.assertNotIn("NAMI_GPU_CAP_XR10", csf_code)
+        self.assertNotIn("NAMI_GPU_CAP_AFBC", csf_code)
+        self.assertNotIn("NAMI_DISP_MOD_ARM_AFBC", csf_code)
+        self.assertIn("caps.surface_mod                  = 0u;", csf_code)
+        self.assertIn("out->surface_mod        = 0u;", csf_code)
+
+        pool_src = (MALI_DIR / "src" / "mali_g710_pool.c").read_text(encoding="utf-8")
+        self.assertIn("mali_g710_pool_compute_limits(", pool_src)
+        self.assertIn("g_grow_max_bytes", pool_src)
+        self.assertIn("MALI_POOL_PREALLOC_SLAB", pool_src)
+        self.assertIn("MALI_POOL_SG_GROW_TRIES", pool_src)
 
     def test_cheetah_build_portable_zero_xnu_init_prelink_and_layer_audit(self):
         try:

@@ -16,6 +16,7 @@
 
 #include <mach/mach_time.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -23,6 +24,7 @@
 #include <cstring>
 
 #include "compile_mali.h"
+#include "mali_lowmem.h"
 
 /* Internal Mali entry points exported by c_api_mali.cpp */
 extern "C" {
@@ -59,6 +61,8 @@ struct hakios_metal_stitch_fn {
 };
 
 namespace {
+
+std::atomic<mali_compiler_trim_fn> gCompilerTrimFn{nullptr};
 
 int64_t
 monotonicNowNs()
@@ -210,11 +214,26 @@ hakios_metal_texture_set_purgeable(hakios_metal_texture *texture, unsigned state
     return 2u; /* MTLPurgeableStateNonVolatile */
 }
 
+void
+mali_lowmem_register_compiler_trim(mali_compiler_trim_fn fn)
+{
+    gCompilerTrimFn.store(fn, std::memory_order_release);
+}
+
+size_t
+mali_lowmem_trim_compiler(void)
+{
+    mali_compiler_trim_fn fn = gCompilerTrimFn.load(std::memory_order_acquire);
+    return fn != nullptr ? fn() : 0;
+}
+
 uint64_t
 hakios_metal_device_purge(hakios_metal_device *device, unsigned *purged_count, uint64_t *trimmed_bytes)
 {
     const uint64_t trimmed = hakios_metal_device_trim(device);
-    if (purged_count != nullptr) *purged_count = 0;
+    const size_t comp_freed = mali_lowmem_trim_compiler();
+    mali_release_heap_pages();
+    if (purged_count != nullptr) *purged_count = (unsigned)comp_freed;
     if (trimmed_bytes != nullptr) *trimmed_bytes = trimmed;
     return 0;
 }
@@ -353,6 +372,9 @@ hakios_metal_known_control_mask(const void *fs_bitcode, size_t fs_size,
     if (mask == nullptr || length == 0) return -1;
     int r = hakios_metal_function_control_bytes(fs_bitcode, fs_size, fs_constants, fs_count,
         binding, length, (uint8_t *)mask);
+    if (mali_low_mem_active()) {
+        mali_release_heap_pages();
+    }
     if (r < 0) return -1;
     int count = 0;
     for (size_t i = 0; i < length; i++) {
@@ -641,7 +663,15 @@ void hakios_metal_fn_cache_save(const void *key, size_t key_len, const void *blo
 void hakios_metal_fn_cache_totals(unsigned long long out[4]) { if (out) memset(out, 0, 4 * sizeof(*out)); }
 
 void hakios_metal_pool_stats(unsigned long long out[8]) { if (out) memset(out, 0, 8 * sizeof(*out)); }
-unsigned long long hakios_metal_pool_trim(int force) { (void)force; return 0; }
+unsigned long long
+hakios_metal_pool_trim(int force)
+{
+    if (force != 0) {
+        (void)mali_lowmem_trim_compiler();
+        mali_release_heap_pages();
+    }
+    return 0;
+}
 void hakios_metal_rt_cache_stats(unsigned long long out[12]) { if (out) memset(out, 0, 12 * sizeof(*out)); }
 void hakios_metal_rt_cache_set(hakios_metal_device *device, unsigned long long limit_bytes, unsigned slack_pct, unsigned long long zero_bytes)
 {

@@ -1353,6 +1353,72 @@ mali_g710_probe_hw(const struct mali_g710_io_ops *io, void *ctx,
 	return mali_g710_probe_gpu_regs(io, ctx, out);
 }
 
+/* ==========================================================================
+ * 7. Advertised Valhall v10 Capabilities & DMA Pool Policy Constants
+ * ========================================================================== */
+
+/*
+ * ARM Mali Valhall v10 (Mali-G710) has 1x and 4x MSAA sample patterns only
+ * (no 2x hardware sample pattern; NamiMetalMali refuses 2x draws).
+ */
+#define MALI_G710_SAMPLE_COUNT_MASK          ((1u << 1) | (1u << 4))
+
+/*
+ * GS201 (`cheetah`) DMA pool defaults:
+ *   - 768 MiB total budget (out of 6.23 GiB usable RAM), 512 MiB pre-allocated
+ *     at early boot in 64 MiB slabs before userland fragments physical pages so
+ *     18-36 MiB 1440x3120 render targets fit contiguously without runtime
+ *     vm_page_find_contiguous() stalls.
+ *   - 512 MiB per-client cap (clamped to pool_mb - reserve_mb) and 64 MiB
+ *     compositor reserve.
+ *   - 512 slab slots & up to 64 SG growth chunks to prevent spurious 0xe00002bd
+ *     (kIOReturnNoMemory) refusals under late-uptime fragmentation.
+ */
+#define MALI_G710_POOL_DEFAULT_MB            768u
+#define MALI_G710_POOL_PREALLOC_MB           512u
+#define MALI_G710_POOL_MIN_MB                64u
+#define MALI_G710_POOL_MAX_MB                1024u
+#define MALI_G710_POOL_CLIENT_CAP_MB         512u
+#define MALI_G710_POOL_RESERVE_MB            64u
+#define MALI_G710_POOL_PREALLOC_SLAB         (64ULL << 20)
+#define MALI_G710_POOL_SLAB_DEFAULT          (16ULL << 20)
+#define MALI_G710_POOL_GROW_FLOOR            (256ULL << 10)
+#define MALI_G710_POOL_MAX_SLABS             512u
+#define MALI_G710_POOL_SG_GROW_TRIES         64u
+
+static inline void
+mali_g710_pool_compute_limits(uint32_t pool_mb_req, uint32_t prealloc_mb_req,
+    uint32_t *pool_mb_out, uint32_t *prealloc_mb_out,
+    uint32_t *client_cap_mb_out, uint32_t *reserve_mb_out)
+{
+	uint32_t pool_mb = pool_mb_req;
+	if (pool_mb < MALI_G710_POOL_MIN_MB) {
+		pool_mb = MALI_G710_POOL_MIN_MB;
+	} else if (pool_mb > MALI_G710_POOL_MAX_MB) {
+		pool_mb = MALI_G710_POOL_MAX_MB;
+	}
+
+	uint32_t reserve_mb = (pool_mb / 8u < MALI_G710_POOL_RESERVE_MB)
+	    ? (pool_mb / 8u) : MALI_G710_POOL_RESERVE_MB;
+	uint32_t max_client = (pool_mb > reserve_mb) ? (pool_mb - reserve_mb) : (pool_mb / 2u);
+	uint32_t client_cap_mb = (max_client < MALI_G710_POOL_CLIENT_CAP_MB)
+	    ? max_client : MALI_G710_POOL_CLIENT_CAP_MB;
+	uint32_t prealloc_mb = (prealloc_mb_req > pool_mb) ? pool_mb : prealloc_mb_req;
+
+	if (pool_mb_out != NULL) {
+		*pool_mb_out = pool_mb;
+	}
+	if (prealloc_mb_out != NULL) {
+		*prealloc_mb_out = prealloc_mb;
+	}
+	if (client_cap_mb_out != NULL) {
+		*client_cap_mb_out = client_cap_mb;
+	}
+	if (reserve_mb_out != NULL) {
+		*reserve_mb_out = reserve_mb;
+	}
+}
+
 #ifdef __cplusplus
 }
 #endif

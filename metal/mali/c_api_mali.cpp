@@ -41,6 +41,7 @@
 #include "NamiGPUABI.h"
 #include "blit_shaders.h"
 #include "compile_mali.h"
+#include "mali_lowmem.h"
 
 namespace {
 
@@ -613,8 +614,9 @@ struct hakios_metal_device {
     void giveStream(Bo &bo)
     {
         {
+            const size_t max_streams = mali_stream_pool_max();
             std::lock_guard<std::mutex> g(lock);
-            if (bo.handle != 0 && stream_pool.size() < 16) {
+            if (bo.handle != 0 && stream_pool.size() < max_streams) {
                 stream_pool.push_back(bo);
                 bo = Bo();
                 return;
@@ -647,9 +649,10 @@ struct hakios_metal_device {
     bool giveBuffer(Bo &bo)
     {
         static const bool off = bootArg("metal_nobufpool");
+        const uint64_t max_bytes = mali_buffer_pool_max_bytes();
         std::lock_guard<std::mutex> g(lock);
-        if (off || bo.handle == 0 || bo.cpu == nullptr || bo.size > 256 * 1024 || buffer_pool.size() >= 384 ||
-            buffer_pool_bytes + bo.size > (24ULL << 20)) {
+        if (off || max_bytes == 0 || bo.handle == 0 || bo.cpu == nullptr || bo.size > 256 * 1024 ||
+            buffer_pool.size() >= 384 || buffer_pool_bytes + bo.size > max_bytes) {
             return false;
         }
         buffer_pool.push_back(bo);
@@ -934,11 +937,20 @@ struct hakios_metal_program {
         std::vector<uint8_t> bitcode;
     };
     std::vector<LinkedCopy> linked;
+    // runtime attachment-format variants (keyed by packed pass formats[0..3]): needed because HMPluginDevice.m
+    // never calls hakios_metal_program_set_attachment_format() for attachments 0..3.
+    std::map<uint64_t, hakios_metal_program *> fmt_variants;
 
     void retain() { refs.fetch_add(1); }
     void release()
     {
         if (refs.fetch_sub(1) == 1) {
+            for (auto &kv : fmt_variants) {
+                if (kv.second != nullptr) {
+                    kv.second->release();
+                }
+            }
+            fmt_variants.clear();
             if (device != nullptr) {
                 device->freeBo(code);
             }
@@ -1007,6 +1019,17 @@ struct hakios_metal_program {
         writes_layer = vs.writes_layer != 0;
         __asm__ volatile("dsb sy" ::: "memory");
         device = d;
+        if (mali_low_mem_active()) {
+            // Machine code is now resident in GPU BO `code`; drop CPU duplicates.
+            // Only drop `fs_bitcode`/`linked` when no LD_TILE/shader-blend format variant can be needed.
+            free(vs.code); vs.code = nullptr;
+            free(fs.code); fs.code = nullptr;
+            if (fs.rt_read == 0 && shader_blend.mask == 0) {
+                std::vector<uint8_t>().swap(fs_bitcode);
+                for (auto &lk : linked) std::vector<uint8_t>().swap(lk.bitcode);
+                std::vector<LinkedCopy>().swap(linked);
+            }
+        }
         return true;
     }
 };
@@ -1776,12 +1799,18 @@ emitDraw(hakios_metal_device *d, const DrawJob &dj, uint8_t *area, uint64_t area
     *(uint64_t *)&fb[4] = d->descriptors.va + (dj.samples > 1 ? 0x2000 : 0x1800);
     fb[8] = (dj.width - 1) | (dj.height - 1) << 16;
     fb[10] = (dj.width - 1) | (dj.height - 1) << 16;
-    // 16x16 tiles, targets, 1 KiB a target a tile; four samples: 4 (log2 2), the rotated 4x grid (2), 8x8 tiles -- the
-    // same kilobyte a target a tile (64 pixels of four samples)
-    // (the colour buffer's allocation: each target's kilobytes of the tile -- one, or two for 8 bytes a pixel)
-    uint32_t tile_kb = rtKilobytes(dj.rt1);
-    for (unsigned i = 1; i < dj.rts; i++) tile_kb += rtKilobytes(dj.more[i - 1].rt1);
-    fb[11] = (dj.samples > 1 ? 2u | 2u << 3 : 0u) | 2 << 6 | (dj.samples > 1 ? 6u : 8u) << 9 | (last_pv ? 0u : 1u << 14) |
+    // Select effective tile size so color buffer allocation fits within Mali-G710's 4 KiB pipelined tile budget
+    // (Mesa pan_fb.c): 16x16 (log2=8) at 1x and 8x8 (log2=6) at 4x by default, halving tile area if wide targets
+    // (e.g. multiple RGBA16Float attachments) exceed 4 KiB.
+    uint32_t total_b_per_px = rtKilobytes(dj.rt1) * 4u * dj.samples;
+    for (unsigned i = 1; i < dj.rts; i++) total_b_per_px += rtKilobytes(dj.more[i - 1].rt1) * 4u * dj.samples;
+    uint32_t tile_log2 = dj.samples > 1 ? 6u : 8u;
+    while (tile_log2 > 4u && (total_b_per_px << tile_log2) > 4096u) {
+        tile_log2--;
+    }
+    uint32_t tile_kb = ((total_b_per_px << tile_log2) + 1023u) >> 10;
+    if (tile_kb == 0) tile_kb = 1;
+    fb[11] = (dj.samples > 1 ? 2u | 2u << 3 : 0u) | 2 << 6 | tile_log2 << 9 | (last_pv ? 0u : 1u << 14) |
         1u << 15 | (dj.rts - 1) << 19 | tile_kb << 24;
     fb[12] = 1u << 29;                                                          // empty tiles written (the clear)
     *(uint64_t *)&fb[14] = area_va;
@@ -1826,13 +1855,13 @@ emitDraw(hakios_metal_device *d, const DrawJob &dj, uint8_t *area, uint64_t area
     // of the tile buffer and encodes what it writes -- without it a blended or masked draw wrote linear values there
     // (opaque mode converts by the memory format alone: rtBlend)
     if ((dj.rt1 & 1u << 14) && (bl[0] & (1u << 9))) bl[0] |= 1u << 10;
-    uint32_t tile_at = rtKilobytes(dj.rt1) * 1024;      // where the next target's part of the tile buffer starts
+    uint32_t tile_at = (rtKilobytes(dj.rt1) * 4u * dj.samples) << tile_log2;  // where the next target's part of the tile buffer starts
     for (unsigned i = 1; i < dj.rts; i++) {
-        // target i: its kilobyte of the tile buffer (internal buffer offset, 16-byte units), its own clear and memory
+        // target i: its slice of the tile buffer (internal buffer offset, 16-byte units), its own clear and memory
         const DrawJob::More &m = dj.more[i - 1];
         auto *r = rt + 16 * i;
         r[0] = rtInternal(m.rt1) << 26 | (tile_at / 16) << 4;
-        tile_at += rtKilobytes(m.rt1) * 1024;
+        tile_at += (rtKilobytes(m.rt1) * 4u * dj.samples) << tile_log2;
         r[1] = (m.rt1 & ~kRtOurs) | (m.write && !m.elide ? 1u : 0u) | 1u << 31 | (dj.samples > 1 ? 3u << 12 : 0u);
         *(uint64_t *)&r[8] = m.va;
         r[10] = m.row_bytes;
@@ -2230,14 +2259,14 @@ constexpr unsigned DRAW_WORDS = 62 + 45 + 10 + 3; // (instructions emitDraw writ
 bool
 samePass(const DrawJob &a, const DrawJob &b)
 {
-    if (a.clear_only || b.clear_only || !b.load || !b.load0 || a.target_va != b.target_va || a.rts != b.rts || a.width != b.width ||
+    if (a.clear_only || b.clear_only || !b.load || !b.load0 || a.target_va != b.target_va || a.rt1 != b.rt1 || a.rts != b.rts || a.width != b.width ||
         a.layers != b.layers ||
         a.height != b.height || a.row_bytes != b.row_bytes || a.zs != b.zs || a.z_va != b.z_va || a.s_va != b.s_va ||
         (b.zs && ((b.has_z && !b.z_load) || (b.has_s && !b.s_load)))) {
         return false;
     }
     for (unsigned i = 1; i < a.rts; i++) {
-        if (a.more[i - 1].va != b.more[i - 1].va || a.more[i - 1].missing != b.more[i - 1].missing ||
+        if (a.more[i - 1].va != b.more[i - 1].va || a.more[i - 1].rt1 != b.more[i - 1].rt1 || a.more[i - 1].missing != b.more[i - 1].missing ||
             (!b.more[i - 1].missing && !b.more[i - 1].load && !b.more[i - 1].memoryless)) {
             return false;
         }
@@ -3607,6 +3636,7 @@ hakios_metal_kernel_threadgroup_memory(hakios_metal_kernel *k)
 
 namespace {
 static void markBusy(hakios_metal_cb *cb, hakios_metal_device *d, hakios_metal_texture *t);
+bool inlineSampler(uint64_t w, uint32_t words[8]);
 
 int
 dispatchGrid(hakios_metal_cb *cb, hakios_metal_kernel *k, const unsigned groups[3], const unsigned threads[3],
@@ -3693,11 +3723,12 @@ dispatchGrid(hakios_metal_cb *cb, hakios_metal_kernel *k, const unsigned groups[
             }
             j.texture_count = res.index + 1 > j.texture_count ? res.index + 1 : j.texture_count;
         } else if (res.kind == HAKIOS_METAL_RESOURCE_SAMPLER) {
-            if (res.index >= MALI_KERNEL_TEXTURES) {
+            if (res.inline_sampler) {
+                // constexpr sampler: built from res.sampler_state below, nothing bound
+            } else if (res.index >= MALI_KERNEL_TEXTURES) {
                 fail("dispatch of %s: nothing bound at [[sampler(%u)]]", k->binary.name, res.index);
                 return -1;
-            }
-            if (res.index >= sampler_count || samplers[res.index] == nullptr) {
+            } else if (res.index >= sampler_count || samplers[res.index] == nullptr) {
                 // (nothing bound, 11-12: a nearest, clamped sampler stands for it -- as for a texel fetch below)
                 j.samplers[res.index][0] = 1 | 9u << 8 | 9u << 12 | 9u << 16 | 1u << 21 | 1u << 25 | 1u << 26 | 1u << 27 | 1u << 28;
             }
@@ -3716,6 +3747,16 @@ dispatchGrid(hakios_metal_cb *cb, hakios_metal_kernel *k, const unsigned groups[
     for (unsigned t = 0; t < j.sampler_count && t < sampler_count; t++) {
         if (samplers[t] != nullptr) {
             memcpy(j.samplers[t], samplers[t]->words, 32);
+        }
+    }
+    for (unsigned r = 0; r < k->binary.num_resources; r++) {
+        const mali_kernel_resource &res = k->binary.resources[r];
+        if (res.kind != HAKIOS_METAL_RESOURCE_SAMPLER || !res.inline_sampler || res.index >= MALI_KERNEL_TEXTURES) {
+            continue;
+        }
+        if (!inlineSampler(res.sampler_state, j.samplers[res.index])) {
+            fail("dispatch of %s: its constexpr sampler at %u: %s", k->binary.name, res.index, gError.c_str());
+            return -1;
         }
     }
     hakios_metal_device *d = cb->queue->device;
@@ -4599,16 +4640,11 @@ cacheDir()
     static std::string dir;
     static std::once_flag once;
     std::call_once(once, [] {
-        const char *tries[] = { "/private/var/mobile/Library/Caches/com.hakios.metal-mali", "/private/var/tmp/com.hakios.metal-mali" };
-        for (const char *t : tries) {
-            mkdir(t, 0755);
-            struct stat st;
-            if (stat(t, &st) == 0 && S_ISDIR(st.st_mode) && access(t, W_OK) == 0) {
-                dir = t;
-                break;
-            }
+        char resolved[512];
+        if (mali_resolve_cache_dir(resolved, sizeof(resolved))) {
+            dir = resolved;
         }
-        if (!dir.empty()) {
+        if (!dir.empty() && !mali_low_mem_active()) {
             std::string d = dir;
             std::thread([d] { cacheTrim(d); }).detach();
         }
@@ -4744,19 +4780,19 @@ cacheSay()
 // at before the phone's own cache: at boot a 160 KB file of the latter took 1.1-2.5 s to read (behind the boot's ~2 GB
 // of storage reads: CoreAnimation's seven generic pipelines ~12 s, their draws skipped meanwhile), and a new image's
 // first boot compiled for minutes. Names as the cache's own (cachePath); boot-arg metal_seed=0: not looked at.
-extern "C++" const std::string &
-seedDir()
+static const std::vector<std::string> &
+seedDirs()
 {
-    static std::string dir;
+    static std::vector<std::string> dirs;
     static std::once_flag once;
     std::call_once(once, [] {
-        const char *d = "/akita/share/hakios-metal-cache-mali";
-        struct stat st;
-        if (!bootArg("metal_seed=0") && stat(d, &st) == 0 && S_ISDIR(st.st_mode)) {
-            dir = d;
-        }
+        if (bootArg("metal_seed=0")) return;
+        const char *ptrs[8];
+        char buf[2048];
+        size_t n = mali_resolve_seed_dirs(ptrs, 8, buf, sizeof(buf));
+        for (size_t i = 0; i < n; i++) dirs.emplace_back(ptrs[i]);
     });
-    return dir;
+    return dirs;
 }
 
 // both stages from the file KEY names; false (and nothing left allocated) when there is none or it is not whole
@@ -4766,11 +4802,12 @@ cacheLoad(uint64_t key, mali_kernel_binary *vs, mali_kernel_binary *fs)
     if (!cacheOn()) { cache_misses++; cacheSay(); return false; }
     int fd = -1;
     bool seeded = false;
-    if (!seedDir().empty()) {
-        char name[32];
-        snprintf(name, sizeof(name), "/%016llx.prog", (unsigned long long)key);
-        fd = open((seedDir() + name).c_str(), O_RDONLY);
+    char name[32];
+    snprintf(name, sizeof(name), "/%016llx.prog", (unsigned long long)key);
+    for (const std::string &sd : seedDirs()) {
+        fd = open((sd + name).c_str(), O_RDONLY);
         seeded = fd >= 0;
+        if (fd >= 0) break;
     }
     if (fd < 0) {
         if (cacheDir().empty()) { cache_misses++; cacheSay(); return false; }
@@ -4827,6 +4864,8 @@ cacheStore(uint64_t key, const mali_kernel_binary &vs, const mali_kernel_binary 
         cache_unwritten++;
     }
 }
+
+void rawBlend(hakios_metal_program *p, unsigned i);
 }  // namespace
 
 hakios_metal_program *
@@ -4879,6 +4918,10 @@ hakios_metal_program_new_bitcode_constants(const void *vs_bitcode, size_t vs_siz
         cacheStore(key, p->vs, p->fs);
     }
     p->color_format = color_pixel_format;
+    if (color_pixel_format != 0) {
+        p->rt_format[0] = color_pixel_format;
+        rawBlend(p, 0);
+    }
     snprintf(p->name, sizeof(p->name), "%s+%s", p->vs.name, p->fs.name);
     {
         // (boot-arg metal_shaderstats, 11-11: each program's compiled size, registers and spilling -- CoreAnimation's
@@ -5239,38 +5282,67 @@ encodeBlend(int enabled, unsigned rgb_op, unsigned alpha_op, unsigned src_rgb, u
 }  // namespace
 
 namespace {
-// A RAW COLOUR ATTACHMENT (R32Float: the tile buffer holds its 32 bits as they are, and the fixed-function blend does
-// not know such a target) with blending on: the blend computed in the fragment shader (nir_lower_blend over the
-// target's own format), the hardware writing the result as it is -- as when fixed function has no such equation
+inline bool isFloatRtFormat(unsigned f) { return f == 25 || f == 65 || f == 92 || f == 115; }
+inline bool isRawRtFormat(unsigned f) { return f == 55 || f == 105; }
+inline unsigned tileConversionFormat(unsigned f)
+{
+    // Formats whose Valhall tile-buffer internal format is not linear RGBA8_TB (237 << 12):
+    // raw (R32F/RG32F), float (R16F/RG16F/RGBA16F/RG11B10F), 10-bit (RGB10A2/BGR10A2),
+    // packed 16-bit (BGR5A1/B5G6R5), and sRGB (RGBA8_sRGB/BGRA8_sRGB).
+    return (f == 55 || f == 105 || f == 25 || f == 65 || f == 115 || f == 92 ||
+            f == 90 || f == 94 || f == 43 || f == 40 || f == 71 || f == 81) ? f : 0u;
+}
+// Mesa 26.2.6 pan_blend.c can_fixed_function_equation() for is_float: Valhall's fixed-function
+// blender on float targets only supports {ZERO, ONE, SRC_ALPHA, INV_SRC_ALPHA} plus
+// ADD with src=ZERO and dst in {INV_SRC_COLOR, DST_ALPHA}.
+inline bool floatFixedFunctionChannelOk(unsigned op, unsigned src, unsigned dst)
+{
+    if (op > 2) return false;
+    if (op == 0 && src == 0 && (dst == 3 || dst == 8)) return true;
+    auto ok = [](unsigned f) { return f == 0 || f == 1 || f == 4 || f == 5; };
+    return ok(src) && ok(dst);
+}
+inline bool floatFixedFunctionOk(const mali_blend_rt &b)
+{
+    return floatFixedFunctionChannelOk(b.rgb_op, b.src_rgb, b.dst_rgb) &&
+           floatFixedFunctionChannelOk(b.alpha_op, b.src_alpha, b.dst_alpha);
+}
+
+// A RAW OR FLOAT COLOUR ATTACHMENT whose tile-buffer format differs from RGBA8 (or whose blend factors
+// Valhall's fixed-function blender cannot run on that format): record the tile-buffer conversion format
+// for LD_TILE / nir_lower_blend and promote unsupported blends to shader blending.
 void
 rawBlend(hakios_metal_program *p, unsigned i)
 {
     if (i > 3) {
         return;
     }
-    // WHAT THE COMPILE IS TOLD OF THE ATTACHMENT'S FORMAT (11-13): R32Float always (the fetch's conversion); a half-float
-    // one only when its blend is computed in the shader (nir_lower_blend then reads and writes it as the floats it holds
-    // -- it took every target for RGBA8, clamped to 0..1) -- told otherwise, the program takes the shader-blend compile
-    // for nothing
     const unsigned f = p->rt_format[i];
-    // (11-19) ALWAYS, now: a function that only READS a float attachment (framebuffer fetch) has no blend of its own there,
-    // was not told, and read the half floats as RGBA8 -- RenderBox's accumulator_color reads the coverage its
-    // mask_accumulate draws left in an RG16Float attachment: every shape filled that way was missing (the News widget's
-    // placeholders, "No events today" in Calendar's). Float attachments are the widgets' alone; metal_rtfmt=0: as before.
     static const bool told_always = !bootArg("metal_rtfmt=0");
-    p->shader_blend.format[i] = f == 55 || f == 105 || ((told_always || (p->shader_blend.mask & 1u << i)) &&
-        (f == 25 || f == 65 || f == 115 || f == 92 || f == 90 || f == 94)) ||
-        f == 71 || f == 81 ? f : 0;       // (an sRGB target's always: a framebuffer fetch from it must decode, 11-13)
-    if (f != 55 && f != 105) {
-        return;
+    const unsigned conv = tileConversionFormat(f);
+    p->shader_blend.format[i] = (conv == 55 || conv == 105 || conv == 71 || conv == 81 ||
+        ((told_always || (p->shader_blend.mask & 1u << i)) && conv != 0)) ? conv : 0;
+
+    bool force_shader = false;
+    if (isRawRtFormat(f)) {
+        const uint32_t eq = i == 0 ? p->blend_equation : p->more_blend_equation[i - 1];
+        const uint32_t cmask = (eq >> 28) & 0xfu;
+        const uint32_t valid = f == 55 ? 0x1u : 0x3u;
+        force_shader = cmask != 0 && (p->rt_blend_on[i] || (cmask & valid) != valid);
+    } else if (isFloatRtFormat(f) && p->rt_blend_on[i] && !(p->shader_blend.mask & (1u << i))) {
+        const mali_blend_rt &b = p->shader_blend.rt[i];
+        if (!floatFixedFunctionOk(b) && b.rgb_op <= 4 && b.alpha_op <= 4 &&
+            b.src_rgb <= 18 && b.dst_rgb <= 18 && b.src_alpha <= 18 && b.dst_alpha <= 18) {
+            force_shader = true;
+        }
     }
-    const uint32_t eq = i == 0 ? p->blend_equation : p->more_blend_equation[i - 1];
-    const uint32_t cmask = (eq >> 28) & 0xfu;
-    const uint32_t valid = f == 55 ? 0x1u : 0x3u;
-    if (cmask == 0 || (!p->rt_blend_on[i] && (cmask & valid) == valid)) {
+    if (!force_shader) {
         return;
     }
     p->shader_blend.mask |= 1u << i;
+    if (conv != 0) {
+        p->shader_blend.format[i] = conv;
+    }
     if (i == 0) {
         p->blend_equation = 0x132 | 0x132 << 12 | 0xfu << 28;
         p->blend_reads_dest = true;
@@ -5280,6 +5352,135 @@ rawBlend(hakios_metal_program *p, unsigned i)
         p->more_blend_reads_dest[i - 1] = true;
         p->more_blend_refusal[i - 1].clear();
     }
+}
+
+// Reconcile p's compiled LD_TILE / shader-blend attachment formats against the render pass's actual
+// colour attachments 0..3. HMPluginDevice.m never calls hakios_metal_program_set_attachment_format()
+// and never passes attachments 1..3 formats at pipeline creation, so without runtime reconciliation
+// LD_TILE reads RGBA16Float / BGR5A1 / sRGB / etc. as MALI_RGBA8_TB (producing neon magenta + grid
+// artifacts on iOS 27.3 Liquid Glass Control Center RGBA16Float passes).
+hakios_metal_program *
+resolveFormatVariant(hakios_metal_program *p, const struct hakios_metal_render_pass *pass, const char *&err)
+{
+    err = nullptr;
+    if (p == nullptr || pass == nullptr) {
+        return p;
+    }
+    unsigned pass_fmt[4] = {
+        pass->color0 != nullptr ? pass->color0->format : 0u,
+        pass->more[0].texture != nullptr ? pass->more[0].texture->format : 0u,
+        pass->more[1].texture != nullptr ? pass->more[1].texture->format : 0u,
+        pass->more[2].texture != nullptr ? pass->more[2].texture->format : 0u,
+    };
+    auto needsUpdate = [&](const hakios_metal_program *q) -> bool {
+        for (unsigned i = 0; i < 4; i++) {
+            const unsigned f = pass_fmt[i];
+            if (f == 0) continue;
+            const unsigned want_conv = tileConversionFormat(f);
+            const bool rt_reads = (q->fs.rt_read & (1u << i)) != 0;
+            const bool in_shader = (q->shader_blend.mask & (1u << i)) != 0;
+            bool need_raw_blend = false;
+            if (isRawRtFormat(f) && !in_shader) {
+                const uint32_t eq = i == 0 ? q->blend_equation : q->more_blend_equation[i - 1];
+                const uint32_t cmask = (eq >> 28) & 0xfu;
+                const uint32_t valid = f == 55 ? 0x1u : 0x3u;
+                need_raw_blend = cmask != 0 && (q->rt_blend_on[i] || (cmask & valid) != valid);
+            }
+            bool need_float_blend = false;
+            if (isFloatRtFormat(f) && q->rt_blend_on[i] && !in_shader) {
+                const mali_blend_rt &b = q->shader_blend.rt[i];
+                need_float_blend = !floatFixedFunctionOk(b) && b.rgb_op <= 4 && b.alpha_op <= 4 &&
+                    b.src_rgb <= 18 && b.dst_rgb <= 18 && b.src_alpha <= 18 && b.dst_alpha <= 18;
+            }
+            if (need_raw_blend || need_float_blend) {
+                return true;
+            }
+            if ((rt_reads || in_shader) && q->shader_blend.format[i] != want_conv) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    hakios_metal_program *v = nullptr;
+    uint64_t vkey = 0;
+    {
+        std::lock_guard<std::mutex> g(p->lock);
+        if (!needsUpdate(p)) {
+            return p;
+        }
+        if (!p->fetch_compiled && p->device == nullptr) {
+            for (unsigned i = 0; i < 4; i++) {
+                if (pass_fmt[i] != 0) {
+                    p->rt_format[i] = pass_fmt[i];
+                    rawBlend(p, i);
+                }
+            }
+            return p;
+        }
+        if (p->vs_bitcode.empty() || p->fs_bitcode.empty()) {
+            return p;
+        }
+        for (unsigned i = 0; i < 4; i++) {
+            const uint16_t ef = (uint16_t)(pass_fmt[i] != 0 ? pass_fmt[i] : p->rt_format[i]);
+            vkey |= (uint64_t)ef << (16 * i);
+        }
+        auto it = p->fmt_variants.find(vkey);
+        if (it != p->fmt_variants.end()) {
+            return it->second;
+        }
+        v = new hakios_metal_program;
+        v->color_format = pass_fmt[0] != 0 ? pass_fmt[0] : p->color_format;
+        v->samples = p->samples;
+        v->blend_enabled = p->blend_enabled;
+        v->vertex_descriptor = p->vertex_descriptor;
+        v->blend_equation = p->blend_equation;
+        v->vs_bitcode = p->vs_bitcode;
+        v->fs_bitcode = p->fs_bitcode;
+        v->vs_constants = p->vs_constants;
+        v->fs_constants = p->fs_constants;
+        v->linked = p->linked;
+        v->fetch = p->fetch;
+        v->fetch_described = p->fetch_described;
+        v->shader_blend = p->shader_blend;
+        for (unsigned i = 0; i < 4; i++) {
+            v->rt_blend_on[i] = p->rt_blend_on[i];
+            v->rt_format[i] = pass_fmt[i] != 0 ? pass_fmt[i] : p->rt_format[i];
+        }
+        v->blend_reads_dest = p->blend_reads_dest;
+        v->blend_refusal = p->blend_refusal;
+        for (unsigned i = 0; i < 3; i++) {
+            v->more_blend_equation[i] = p->more_blend_equation[i];
+            v->more_blend_reads_dest[i] = p->more_blend_reads_dest[i];
+            v->more_blend_refusal[i] = p->more_blend_refusal[i];
+        }
+        v->known_binding = p->known_binding;
+        v->known = p->known;
+        v->known_fold = p->known_fold;
+        memcpy(v->name, p->name, sizeof(v->name));
+        memcpy(v->label, p->label, sizeof(v->label));
+        v->fs.rt_read = p->fs.rt_read;
+        for (unsigned i = 0; i < 4; i++) {
+            if (pass_fmt[i] != 0) {
+                rawBlend(v, i);
+            }
+        }
+    }
+    if (!compileFetch(v)) {
+        static thread_local std::string why;
+        why = v->fetch_refusal;
+        v->release();
+        err = why.c_str();
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> g(p->lock);
+    auto it = p->fmt_variants.find(vkey);
+    if (it != p->fmt_variants.end()) {
+        v->release();
+        return it->second;
+    }
+    p->fmt_variants[vkey] = v;
+    return v;
 }
 }  // namespace
 
@@ -5680,10 +5881,21 @@ drawImpl(hakios_metal_cb *cb, hakios_metal_program *p, const struct hakios_metal
     else if (!(t->usage & HAKIOS_METAL_TEXTURE_USAGE_RENDER_TARGET)) refused = "a colour attachment made without render-target usage";
     else if (pass->store_action > 1) refused = "a store action other than DontCare and Store";
     else if (pass->visibility && pass->visibility_mode) refused = "visibility results (not on the Mali yet)";
+    if (refused == nullptr) {
+        const char *fmt_err = nullptr;
+        hakios_metal_program *resolved = resolveFormatVariant(p, pass, fmt_err);
+        if (resolved == nullptr) {
+            refused = fmt_err ? fmt_err : "failed to specialise program for attachment pixel formats";
+        } else {
+            p = resolved;
+        }
+    }
+    if (refused != nullptr) { /* already refused above */ }
     else if (!p->blend_refusal.empty()) refused = p->blend_refusal.c_str();
     else if (!compileFetch(p)) refused = p->fetch_refusal.c_str();
-    else if (p->samples == 2) refused = "2 samples a pixel (the Mali-G715 has no 2x sample pattern -- Mesa serves it from v12; 4 is served)";
-    else if (t->samples != p->samples) refused = "a colour attachment of another sample count than the pipeline's rasterSampleCount";
+    else if (t->samples == 2) refused = "2 samples a pixel (the Mali-G710 has no 2x sample pattern -- Mesa serves it from v12; 1 and 4 are served)";
+    else if (t->samples != 1 && t->samples != 4) refused = "a colour attachment sample count other than 1 or 4 (not on the Mali yet)";
+    else if (t->samples != p->samples && t->samples != 1) refused = "a multisampled colour attachment of another sample count than the pipeline's rasterSampleCount";
     else if (primitive > 4) refused = "a primitive type past MTLPrimitiveTypeTriangleStrip";
     else if (instance_count == 0) refused = "no instances";
     else if (ix && (ix->buffer == nullptr || ix->type > 1 || ix->base_vertex < 0 ||
@@ -7221,6 +7433,10 @@ hakios_metal_cb_clear(hakios_metal_cb *cb, const struct hakios_metal_render_pass
                 t->format, t->width, t->height);
             return -1;
         }
+        if (t->samples != 1 && t->samples != 4) {
+            fail("a clear of a %u-sample colour attachment (1 and 4 are served on the Mali)", t->samples);
+            return -1;
+        }
     }
     auto rt1Of = [](const hakios_metal_texture *t) { uint32_t w = 0; rtFormat(t->format, w); return w; };
     for (unsigned at = 0; at < nc; at += 4) {
@@ -7670,6 +7886,34 @@ hakios_metal_cb_dispatch_indirect(hakios_metal_cb *cb, hakios_metal_kernel *kern
     return -1;
 }
 
+namespace {
+bool
+specCtrlOnly()
+{
+    const char *e = getenv("HM_SPEC_CTRL");
+    return e == nullptr || e[0] == '\0' || atoi(e) != 0;
+}
+
+std::mutex gCtrlMaskLock;
+std::map<uint64_t, std::vector<uint8_t>> gCtrlMaskCache;
+
+uint64_t
+ctrlMaskKey(const void *fs_bitcode, size_t fs_size, const std::vector<mali_constant> &fc, unsigned binding, size_t length)
+{
+    uint64_t h = 14695981039346656037ULL;
+    fnv(h, &fs_size, sizeof(fs_size));
+    fnv(h, fs_bitcode, fs_size);
+    for (const mali_constant &k : fc) {
+        fnv(h, &k.index, sizeof(k.index));
+        fnv(h, &k.bits, sizeof(k.bits));
+        fnv(h, k.more, sizeof(k.more));
+    }
+    fnv(h, &binding, sizeof(binding));
+    fnv(h, &length, sizeof(length));
+    return h;
+}
+}  // namespace
+
 static hakios_metal_program *
 specializeProgram(hakios_metal_program *base, const void *fs_bitcode, size_t fs_size,
     const hakios_metal_constant *fs_constants, unsigned fs_count, unsigned binding, const void *bytes, const uint8_t *fold,
@@ -7719,6 +7963,41 @@ specializeProgram(hakios_metal_program *base, const void *fs_bitcode, size_t fs_
     p->known.assign((const uint8_t *)bytes, (const uint8_t *)bytes + length);
     if (fold != nullptr) {
         p->known_fold.assign(fold, fold + length);
+    } else if (specCtrlOnly()) {
+        // HMPluginResources.m zeros out non-control data bytes using hakios_metal_known_control_mask() before
+        // passing [key bytes] here. Restrict folding to control bytes so data bytes remain live GPU loads.
+        const uint64_t ckey = ctrlMaskKey(fs_bitcode, fs_size, p->fs_constants, binding, length);
+        bool have_ctrl = false;
+        {
+            std::lock_guard<std::mutex> g(gCtrlMaskLock);
+            auto it = gCtrlMaskCache.find(ckey);
+            if (it != gCtrlMaskCache.end() && it->second.size() == length) {
+                p->known_fold = it->second;
+                have_ctrl = true;
+            }
+        }
+        if (!have_ctrl) {
+            if (cache_only) {
+                p->release();
+                return nullptr;
+            }
+            std::vector<uint8_t> ctrl(length, 0);
+            char cwhy[256] = "";
+            LinkedNow linked_scope(p->linked);
+            if (mali_function_control_bytes(fs_bitcode, fs_size, p->fs_constants.data(), (unsigned)p->fs_constants.size(),
+                                            binding, length, ctrl.data(), cwhy, sizeof(cwhy)) == 0) {
+                p->known_fold = ctrl;
+                std::lock_guard<std::mutex> g(gCtrlMaskLock);
+                if (gCtrlMaskCache.size() < 256) {
+                    gCtrlMaskCache[ckey] = std::move(ctrl);
+                }
+            }
+        }
+    }
+    if (!p->known_fold.empty()) {
+        for (size_t i = 0; i < length; i++) {
+            if (p->known_fold[i] == 0) p->known[i] = 0;
+        }
     }
     bool blended = p->shader_blend.mask != 0 || p->shader_blend.format[0] || p->shader_blend.format[1] ||
         p->shader_blend.format[2] || p->shader_blend.format[3];
@@ -7935,7 +8214,15 @@ int hakios_metal_function_control_bytes(const void *fs_bitcode, size_t fs_size, 
     }
     char why[256] = "";
     int r = mali_function_control_bytes(fs_bitcode, fs_size, fc.data(), fs_count, binding, length, mask, why, sizeof(why));
-    if (r < 0) fail("%s", why[0] ? why : "control bytes analysis failed");
+    if (r < 0) {
+        fail("%s", why[0] ? why : "control bytes analysis failed");
+    } else if (mask != nullptr && length > 0 && length <= 4096) {
+        const uint64_t ckey = ctrlMaskKey(fs_bitcode, fs_size, fc, binding, length);
+        std::lock_guard<std::mutex> g(gCtrlMaskLock);
+        if (gCtrlMaskCache.size() < 256) {
+            gCtrlMaskCache[ckey].assign(mask, mask + length);
+        }
+    }
     return r;
 }
 int hakios_metal_function_reflection(const void *bitcode, size_t size, char *out, size_t outSize)
@@ -8010,6 +8297,10 @@ hakios_metal_program *hakios_metal_program_new_bitcode_linked(const void *vs_bit
         cacheStore(key, p->vs, p->fs);
     }
     p->color_format = color_pixel_format;
+    if (color_pixel_format != 0) {
+        p->rt_format[0] = color_pixel_format;
+        rawBlend(p, 0);
+    }
     snprintf(p->name, sizeof(p->name), "%s+%s", p->vs.name, p->fs.name);
     p->vs_bitcode.assign((const uint8_t *)vs_bitcode, (const uint8_t *)vs_bitcode + vs_size);
     if (!depth_only) p->fs_bitcode.assign((const uint8_t *)fs_bitcode, (const uint8_t *)fs_bitcode + fs_size);

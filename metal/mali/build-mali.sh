@@ -116,10 +116,14 @@ for f in "${PLUGIN_SRCS[@]}"; do
 done
 
 echo "== [2/5] Compiling Mali C++ backend & compat adapter (c_api_mali.cpp, mali_compat.cpp) =="
+# Stable compiler-key hash so the Mali disk shader cache stays valid across non-compiler rebuilds
+# (instead of falling back to Mach-O LC_UUID, which changes on every link and forces cold compiles).
+MALI_CACHE_BUILD="$(cat "$MALI_DIR/compile_mali.c" "$MALI_DIR/compile_mali.h" "$MESA_OUT/archives" 2>/dev/null | sha256sum | cut -c1-16)"
 MALI_CXXFLAGS=(
 	"${TARGET_FLAGS[@]}"
 	-std=c++17 -O2 -g -Wall -Wno-deprecated-declarations
 	-fc++-static-destructors=thread-local
+	-DHAKIOS_MALI_CACHE_BUILD="\"$MALI_CACHE_BUILD\""
 	-I"$METAL_DIR/include"
 	-I"$MALI_DIR"
 	-I"$ROOT_DIR/xnu/src/iokit/Kernel/arm/nami"
@@ -150,7 +154,7 @@ for s in open first_problem status formats variant_hook; do
 done
 
 rm -f "$BUNDLE_DIR/NamiMetalMali"
-"$IOS_CLANGXX" "${TARGET_FLAGS[@]}" -bundle \
+"$IOS_CLANGXX" "${TARGET_FLAGS[@]}" -bundle -Wl,-dead_strip \
 	-o "$BUNDLE_DIR/NamiMetalMali" \
 	"${PLUGIN_OBJS[@]}" \
 	"$OBJ_DIR/c_api_mali.o" \

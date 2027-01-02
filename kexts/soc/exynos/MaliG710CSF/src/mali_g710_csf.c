@@ -839,8 +839,9 @@ mali_get_device_info(struct nami_gpu_device_info *out)
 	out->gmem_bytes         = (g_mali.probe.l2.total_size_bytes <= 0xFFFFFFFFULL)
 	    ? (uint32_t)g_mali.probe.l2.total_size_bytes : 0u;
 	out->device_flags       = 1u; /* NativeAdrenoDeviceClientIova */
-	out->surface_mod        = NAMI_DISP_MOD_ARM_AFBC;
-	out->surface_mod_fourcc = MALI_G710_FOURCC_AFBC;
+	/* Linear-only until ExynosDisplayDECON and NamiMetalMali implement AFBC scanout. */
+	out->surface_mod        = 0u;
+	out->surface_mod_fourcc = 0u;
 	return true;
 }
 
@@ -952,15 +953,21 @@ mali_g710_publish_caps(const struct mali_g710_hw_probe *p)
 	caps.max_threads_per_threadgroup  = max_wg;
 	caps.max_threadgroup_memory       = 32768u;
 	caps.min_linear_texture_alignment = 64u;
-	caps.sample_count_mask            = (1u << 1) | (1u << 2) | (1u << 4);
+	/* Valhall v10 has 1x and 4x MSAA only (no 2x sample pattern). */
+	caps.sample_count_mask            = MALI_G710_SAMPLE_COUNT_MASK;
 	caps.max_buffer_length            = 256ULL << 20;
-	caps.hw_feature_flags             = NAMI_GPU_CAP_AFBC | NAMI_GPU_CAP_ASTC |
-	    NAMI_GPU_CAP_XR10 | NAMI_GPU_CAP_NONUNIFORM_TG | NAMI_GPU_CAP_3D;
+	/*
+	 * Omit NAMI_GPU_CAP_XR10 (NamiMetalMali does not yet support XR10 formats
+	 * 550..555) and NAMI_GPU_CAP_AFBC / surface_mod (linear-only while
+	 * ExynosDisplayDECON and c_api_mali.cpp do not yet implement AFBC).
+	 */
+	caps.hw_feature_flags             = NAMI_GPU_CAP_ASTC |
+	    NAMI_GPU_CAP_NONUNIFORM_TG | NAMI_GPU_CAP_3D;
 	caps.gmem_bytes                   = (p->l2.total_size_bytes <= 0xFFFFFFFFULL)
 	    ? (uint32_t)p->l2.total_size_bytes : 0u;
 	caps.max_viewport_count           = 16u;
-	caps.surface_mod                  = NAMI_DISP_MOD_ARM_AFBC;
-	caps.surface_mod_fourcc           = MALI_G710_FOURCC_AFBC;
+	caps.surface_mod                  = 0u;
+	caps.surface_mod_fourcc           = 0u;
 
 	(void)nami_gpu_caps_register(&caps);
 }

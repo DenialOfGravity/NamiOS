@@ -43,6 +43,7 @@
 #include "util/u_dynarray.h"
 
 #include "compile_mali.h"
+#include "mali_lowmem.h"
 
 #define GPU_ID          0xa8620004ULL      /* lynx: the Pixel 7a's Mali-G710 (arch 10) */
 
@@ -294,12 +295,13 @@ lower_draw_sysvals(nir_builder *b, nir_intrinsic_instr *in, void *data)
 		unsigned rt = nir_intrinsic_base(in);
 		unsigned format = blend_formats != NULL && rt < 4 ? blend_formats->format[rt] : 0;
 
-		/* (a half-float format is told only for a target whose blend is computed in the shader: its tile holds
-		 * the floats) */
+		/* (a half-float or packed-16 format is told so LD_TILE decodes the tile buffer's internal format accurately) */
 		value = nir_imm_int(b, format == 55 ? (167 << 12 | 16) : format == 105 ? (175 << 12 | 16) :
 		    format == 25 ? 199 << 12 : format == 65 ? 207 << 12 :
 		    format == 115 ? 223 << 12 : format == 92 ? 89 << 12 :
 		    format == 90 || format == 94 ? 238 << 12 :
+		    format == 43 ? 225 << 12 :
+		    format == 40 ? (227 << 12 | 16) :
 		    format == 71 || format == 81 ? (237 << 12 | 1 << 20) :
 		    237 << 12);
 		break;
@@ -529,10 +531,13 @@ attribute_slots(const struct glsl_type *type, bool bindless)
 
 static pthread_once_t types_once = PTHREAD_ONCE_INIT;
 
+static size_t mali_trim_kept_nir(void);
+
 static void
 types_init(void)
 {
 	glsl_type_singleton_init_or_ref();
+	mali_lowmem_register_compiler_trim(mali_trim_kept_nir);
 #ifdef __APPLE__        /* (the host build, tools/mesa/pan/mali_stage_host, has no boot-args) */
 	{
 		/* boot-arg metal_nossara (a test, 11-20): the compiler's older register allocator (BIFROST_DBG_NOSSARA) */
@@ -789,6 +794,21 @@ static pthread_mutex_t kept_nir_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct kept_nir_entry kept_nir[12];
 static unsigned kept_nir_count;
 
+static size_t
+mali_trim_kept_nir(void)
+{
+	pthread_mutex_lock(&kept_nir_lock);
+	size_t freed = kept_nir_count;
+	for (unsigned i = 0; i < kept_nir_count; i++) {
+		ralloc_free(kept_nir[i].mem);
+		kept_nir[i].mem = NULL;
+		kept_nir[i].nir = NULL;
+	}
+	kept_nir_count = 0;
+	pthread_mutex_unlock(&kept_nir_lock);
+	return freed;
+}
+
 static uint64_t
 kept_nir_key(const void *bitcode, size_t size, const struct mali_constant *constants, unsigned count,
     const struct mali_linked_func *linked, unsigned linked_count, mesa_shader_stage want)
@@ -826,6 +846,7 @@ translate_air(void *mem, const void *bitcode, size_t size, const struct mali_con
     mesa_shader_stage want, bool cache_it, struct air_shader_info *air_info, const char **why)
 {
 	uint64_t key = 0;
+	if (cache_it && !mali_fe_memo_enabled()) cache_it = false;
 
 	if (cache_it) {
 		key = kept_nir_key(bitcode, size, constants, count, linked, linked_count, want);
@@ -1022,6 +1043,8 @@ lower_shader_blend(nir_shader *s, const struct mali_shader_blend *blend, struct 
 		rt->format = blend->format[i < 4 ? i : 0] == 55 && i < 4 ? PIPE_FORMAT_R32_FLOAT :
 		    i < 4 && blend->format[i] == 105 ? PIPE_FORMAT_R32G32_FLOAT :
 		    i < 4 && (blend->format[i] == 90 || blend->format[i] == 94) ? PIPE_FORMAT_R10G10B10A2_UNORM :
+		    i < 4 && blend->format[i] == 43 ? PIPE_FORMAT_R5G5B5A1_UNORM :
+		    i < 4 && blend->format[i] == 40 ? PIPE_FORMAT_R5G6B5_UNORM :
 		    i < 4 && blend->format[i] == 25 ? PIPE_FORMAT_R16_FLOAT :
 		    i < 4 && blend->format[i] == 65 ? PIPE_FORMAT_R16G16_FLOAT :
 		    i < 4 && blend->format[i] == 115 ? PIPE_FORMAT_R16G16B16A16_FLOAT :
@@ -1641,6 +1664,9 @@ done:
 		compile_guard = outer;
 	}
 	ralloc_free(mem);
+	if (mali_low_mem_active()) {
+		mali_release_heap_pages();
+	}
 	if (result != 0) {
 		mali_kernel_binary_free(out);
 	}
@@ -1799,6 +1825,9 @@ mali_preload_zs_compile(struct mali_kernel_binary *vs, struct mali_kernel_binary
 	result = 0;
 done:
 	ralloc_free(mem);
+	if (mali_low_mem_active()) {
+		mali_release_heap_pages();
+	}
 	if (result != 0) {
 		mali_kernel_binary_free(vs);
 		mali_kernel_binary_free(fs);
@@ -1868,6 +1897,9 @@ mali_blit_compile(struct mali_kernel_binary *vs, struct mali_kernel_binary *fs, 
 	result = 0;
 done:
 	ralloc_free(mem);
+	if (mali_low_mem_active()) {
+		mali_release_heap_pages();
+	}
 	if (result != 0) {
 		mali_kernel_binary_free(vs);
 		mali_kernel_binary_free(fs);
@@ -1891,6 +1923,9 @@ mali_depth_only_fragment_compile(const struct mali_kernel_binary *vs, struct mal
 	snprintf(fs->name, sizeof(fs->name), "hakios_depth_only_fs");
 	result = compile_nir(b.shader, MESA_SHADER_FRAGMENT, vs->varyings, fs, error, error_size);
 	ralloc_free(mem);
+	if (mali_low_mem_active()) {
+		mali_release_heap_pages();
+	}
 	if (result != 0) {
 		mali_kernel_binary_free(fs);
 	}
@@ -2125,6 +2160,9 @@ mali_resolve_compile(struct mali_kernel_binary *vs, struct mali_kernel_binary *f
 	result = 0;
 done:
 	ralloc_free(mem);
+	if (mali_low_mem_active()) {
+		mali_release_heap_pages();
+	}
 	if (result != 0) {
 		mali_kernel_binary_free(vs);
 		mali_kernel_binary_free(fs);

@@ -19,7 +19,6 @@
  *
  * Compiled into QcomDisplayMDSS.kext (100% pure C, zero C++ / OSMetaClass).
  */
-#include <pexpert/arm64/board_config.h>
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 
 #include <stdbool.h>
@@ -55,11 +54,12 @@ void     sweet_mdp_wr(uint32_t off, uint32_t v);
 extern void sweet_m2scaler_hw_lock(void);
 extern void sweet_m2scaler_hw_unlock(void);
 
-/* Intra-kext sysctl backing variables shared with nami_fb_sysctl.c */
+/* Intra-kext sysctl backing variables and registration shared with nami_fb_sysctl.c */
 extern int sweet_ubwc_sspp;
 extern int sweet_ubwc_mdss;
 extern int sweet_ubwc_mdss2;
 extern int sweet_ubwc_errclr;
+extern void nami_fb_sysctl_register(void);
 
 uint32_t sweet_mdp_layers = 0x31u; /* DSP-01/02/05: bit 0=2L, 1=1L, 2=trace, 3=DMA0-2 1:1, 4=3L(DMA2), 5=VIG0 NV12/scaled */
 uint32_t sweet_vsync_irq;
@@ -3936,6 +3936,7 @@ nami_mdss_fb_init(void)
 		nami_iface_decline("nami_fb_hw_ops", "chip-absent");
 		return;
 	}
+	nami_fb_sysctl_register();
 	(void)nami_fb_hw_register(&mdss_fb_hw_ops, NULL);
 }
 

@@ -2,9 +2,9 @@
 
 [kext]
 name = "QcomDisplayMDSS"
-version = "2.0.6"
+version = "2.0.7"
 kpi_abi_version = 2
-class = "build-bound"
+class = "portable"
 category = "soc/qcom"
 status = "verified"
 verified_on = ["redfin"]

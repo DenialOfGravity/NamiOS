@@ -29,22 +29,20 @@
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <machine/machine_routines.h>
-#include <arm/caches_internal.h>
 #include <pexpert/pexpert.h>
-#include <pexpert/device_tree.h>
 #include <libkern/libkern.h>
-#include <machine/atomic.h>
+#include <stdatomic.h>
 #include "nami_stall.h"
 #include "nami_fdt.h"
 #include "nami_qcom_soc.h"
 #include "nami_startup.h"
-
-/* osfmk/arm/cpu_data.h, not exported to the BSD layer */
-extern int get_preemption_level(void);
-extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
-extern void thread_deallocate(thread_t);
 #include "nami_kpi.h"
 /* Uses nami_kpi_irq_* from core/nami_kpi.h (SYS-43). */
+
+#define ufs_atomic_load(p, order)     atomic_load_explicit((p), memory_order_##order)
+#define ufs_atomic_store(p, v, order) atomic_store_explicit((p), (v), memory_order_##order)
+#define ufs_atomic_inc(p, order)      ((void)atomic_fetch_add_explicit((p), 1, memory_order_##order))
+#define ufs_atomic_dec(p, order)      ((void)atomic_fetch_sub_explicit((p), 1, memory_order_##order))
 
 #define REG_CAP         0x00
 #define REG_IS          0x20
@@ -149,7 +147,7 @@ ufs_wr(uint32_t off, uint32_t v)
 static void
 dma_sync(uint32_t off, uint32_t len)
 {
-	flush_dcache64((addr64_t)(su.dma_pa + off), len, TRUE);
+	nami_kpi_dcache_op(su.dma_pa + off, len, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
 }
 
 static void
@@ -206,12 +204,12 @@ ufs_irq(__unused void *arg)
 {
 	uint32_t st = ufs_rd(REG_IS) & IS_UTRCS;
 	if (st == 0) {
-		os_atomic_inc(&ufs_irq_spurious, relaxed);
+		ufs_atomic_inc(&ufs_irq_spurious, relaxed);
 		if (++ufs_irq_empty_run > 100000u) {
 			nami_kpi_irq_set_mask(ufs_irq_intid, true);
 			ufs_wr(REG_IE, 0);
-			os_atomic_store(&ufs_irq_on, 0, release);
-			os_atomic_inc(&ufs_irq_storm_off, relaxed);
+			ufs_atomic_store(&ufs_irq_on, 0, release);
+			ufs_atomic_inc(&ufs_irq_storm_off, relaxed);
 			thread_wakeup((event_t)&ufs_irq_chan);
 		}
 		return;
@@ -219,9 +217,9 @@ ufs_irq(__unused void *arg)
 	ufs_irq_empty_run = 0;
 	ufs_wr(REG_IS, st);
 	(void)ufs_rd(REG_IS); /* ensure W1C clears level line before GIC EOI */
-	os_atomic_inc(&ufs_irq_irqs, seq_cst);
-	if (os_atomic_load(&ufs_irq_waiting, seq_cst)) {
-		os_atomic_inc(&ufs_irq_wakeups, relaxed);
+	ufs_atomic_inc(&ufs_irq_irqs, seq_cst);
+	if (ufs_atomic_load(&ufs_irq_waiting, seq_cst)) {
+		ufs_atomic_inc(&ufs_irq_wakeups, relaxed);
 		thread_wakeup((event_t)&ufs_irq_chan);
 	}
 }
@@ -252,9 +250,9 @@ ufs_irq_set_locked(bool on)
 		(void)ufs_rd(REG_IS);
 		ufs_wr(REG_IE, IS_UTRCS);
 		nami_kpi_irq_set_mask(ufs_irq_intid, false);
-		os_atomic_store(&ufs_irq_on, 1, release);
+		ufs_atomic_store(&ufs_irq_on, 1, release);
 	} else {
-		os_atomic_store(&ufs_irq_on, 0, release);
+		ufs_atomic_store(&ufs_irq_on, 0, release);
 		ufs_wr(REG_IE, 0);
 		if (ufs_irq_attached) {
 			nami_kpi_irq_set_mask(ufs_irq_intid, true);
@@ -268,7 +266,7 @@ static int
 sysctl_sweet_ufs_irq SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	int val = os_atomic_load(&ufs_irq_on, acquire);
+	int val = ufs_atomic_load(&ufs_irq_on, acquire);
 	int err = sysctl_handle_int(oidp, &val, 0, req);
 	if (err == 0 && req->newptr != USER_ADDR_NULL) {
 		if (val != 0 && val != 1) {
@@ -280,7 +278,7 @@ sysctl_sweet_ufs_irq SYSCTL_HANDLER_ARGS
 		if (err == 0) {
 			printf("SWEET UFS IRQ: %s (INTID %u, spin %d us)\n",
 			    val ? "on" : "off", ufs_irq_intid,
-			    os_atomic_load(&sweet_ufs_irq_spin_us, relaxed));
+			    ufs_atomic_load(&sweet_ufs_irq_spin_us, relaxed));
 		}
 	}
 	return err;
@@ -290,13 +288,13 @@ static int
 sysctl_sweet_ufs_irq_spin_us SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
-	int val = os_atomic_load(&sweet_ufs_irq_spin_us, relaxed);
+	int val = ufs_atomic_load(&sweet_ufs_irq_spin_us, relaxed);
 	int err = sysctl_handle_int(oidp, &val, 0, req);
 	if (err == 0 && req->newptr != USER_ADDR_NULL) {
 		if (val < 0 || val > 5000) {
 			return EINVAL;
 		}
-		os_atomic_store(&sweet_ufs_irq_spin_us, val, relaxed);
+		ufs_atomic_store(&sweet_ufs_irq_spin_us, val, relaxed);
 	}
 	return err;
 }
@@ -309,18 +307,18 @@ sysctl_sweet_ufs_irq_stats SYSCTL_HANDLER_ARGS
 	int n = snprintf(s, sizeof(s),
 	    "on %d intid %u attached %d spin_us %d cmds %llu irqs %llu wakeups %llu "
 	    "spin_done %llu early_done %llu sleeps %llu spurious %llu timeouts %llu missed %llu storm_off %llu",
-	    os_atomic_load(&ufs_irq_on, acquire), ufs_irq_intid, ufs_irq_attached ? 1 : 0,
-	    os_atomic_load(&sweet_ufs_irq_spin_us, relaxed),
-	    os_atomic_load(&ufs_irq_cmds, relaxed),
-	    os_atomic_load(&ufs_irq_irqs, relaxed),
-	    os_atomic_load(&ufs_irq_wakeups, relaxed),
-	    os_atomic_load(&ufs_irq_spin_done, relaxed),
-	    os_atomic_load(&ufs_irq_early_done, relaxed),
-	    os_atomic_load(&ufs_irq_sleeps, relaxed),
-	    os_atomic_load(&ufs_irq_spurious, relaxed),
-	    os_atomic_load(&ufs_irq_timeouts, relaxed),
-	    os_atomic_load(&ufs_irq_missed, relaxed),
-	    os_atomic_load(&ufs_irq_storm_off, relaxed));
+	    ufs_atomic_load(&ufs_irq_on, acquire), ufs_irq_intid, ufs_irq_attached ? 1 : 0,
+	    ufs_atomic_load(&sweet_ufs_irq_spin_us, relaxed),
+	    ufs_atomic_load(&ufs_irq_cmds, relaxed),
+	    ufs_atomic_load(&ufs_irq_irqs, relaxed),
+	    ufs_atomic_load(&ufs_irq_wakeups, relaxed),
+	    ufs_atomic_load(&ufs_irq_spin_done, relaxed),
+	    ufs_atomic_load(&ufs_irq_early_done, relaxed),
+	    ufs_atomic_load(&ufs_irq_sleeps, relaxed),
+	    ufs_atomic_load(&ufs_irq_spurious, relaxed),
+	    ufs_atomic_load(&ufs_irq_timeouts, relaxed),
+	    ufs_atomic_load(&ufs_irq_missed, relaxed),
+	    ufs_atomic_load(&ufs_irq_storm_off, relaxed));
 	return SYSCTL_OUT(req, s, (size_t)MIN(n, (int)sizeof(s) - 1) + 1);
 }
 
@@ -333,7 +331,7 @@ ufs_scsi_once(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 	int ret = 0;
 
 	assert(len <= BOUNCE_SIZE);
-	os_atomic_inc(&ufs_dma_inflight, acq_rel);
+	ufs_atomic_inc(&ufs_dma_inflight, acq_rel);
 	bzero(utrd, sizeof(*utrd));
 	bzero(ucd, sizeof(*ucd));
 
@@ -392,12 +390,12 @@ ufs_scsi_once(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 		ret = ETIMEDOUT;
 		goto out;
 	}
-	bool irq_mode = (os_atomic_load(&ufs_irq_on, acquire) != 0) && !ufs_in_reset &&
+	bool irq_mode = (ufs_atomic_load(&ufs_irq_on, acquire) != 0) && !ufs_in_reset &&
 	    !ufs_crash_polled && su.ready && ml_get_interrupts_enabled() &&
-	    !ml_at_interrupt_context() && get_preemption_level() == 0;
-	uint64_t irq_gen = irq_mode ? os_atomic_load(&ufs_irq_irqs, acquire) : 0;
+	    !ml_at_interrupt_context() && nami_kpi_preemption_level() == 0;
+	uint64_t irq_gen = irq_mode ? ufs_atomic_load(&ufs_irq_irqs, acquire) : 0;
 	if (irq_mode) {
-		os_atomic_inc(&ufs_irq_cmds, relaxed);
+		ufs_atomic_inc(&ufs_irq_cmds, relaxed);
 	}
 	ufs_wr(REG_UTRLDBR, 1);
 	uint64_t t_start = mach_absolute_time();
@@ -406,11 +404,11 @@ ufs_scsi_once(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 	deadline += t_start;
 	bool sleepable = !irq_mode && !ufs_crash_polled && su.wait && su.ready &&
 	    ml_get_interrupts_enabled() &&
-	    !ml_at_interrupt_context() && get_preemption_level() == 0;
+	    !ml_at_interrupt_context() && nami_kpi_preemption_level() == 0;
 	uint64_t spin_until = t_start, sleep_interval = 0, spin_step = 0;
 	nanoseconds_to_absolutetime(NSEC_PER_USEC, &spin_step);
 	if (irq_mode) {
-		int spin_us = os_atomic_load(&sweet_ufs_irq_spin_us, relaxed);
+		int spin_us = ufs_atomic_load(&sweet_ufs_irq_spin_us, relaxed);
 		if (spin_us > 0) {
 			uint64_t spin_abs;
 			nanoseconds_to_absolutetime((uint64_t)spin_us * NSEC_PER_USEC, &spin_abs);
@@ -426,7 +424,7 @@ ufs_scsi_once(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 		uint64_t now = mach_absolute_time();
 		if (now > deadline) {
 			if (irq_mode) {
-				os_atomic_inc(&ufs_irq_timeouts, relaxed);
+				ufs_atomic_inc(&ufs_irq_timeouts, relaxed);
 			}
 			if (sweet_ufs_diag) {
 				udx_on_timeout(cdb[0]);         /* 1077: first timeout only; before 1069 reads the UEC registers */
@@ -451,32 +449,32 @@ ufs_scsi_once(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 		}
 		if (irq_mode && now >= spin_until) {
 			/* Re-check IRQ status in case storm guard disabled it. */
-			if (os_atomic_load(&ufs_irq_on, acquire) == 0) {
+			if (ufs_atomic_load(&ufs_irq_on, acquire) == 0) {
 				irq_mode = false;
 				continue;
 			}
 			/* Keep the mutex: slot 0 and the bounce buffer are still owned. */
 			if (assert_wait_deadline((event_t)&ufs_irq_chan, THREAD_UNINT,
 			    deadline) == THREAD_WAITING) {
-				os_atomic_store(&ufs_irq_waiting, 1u, seq_cst);
-				uint64_t cur_irqs = os_atomic_load(&ufs_irq_irqs, seq_cst);
+				ufs_atomic_store(&ufs_irq_waiting, 1u, seq_cst);
+				uint64_t cur_irqs = ufs_atomic_load(&ufs_irq_irqs, seq_cst);
 				if (!(ufs_rd(REG_UTRLDBR) & 1) || cur_irqs != irq_gen) {
-					os_atomic_store(&ufs_irq_waiting, 0u, release);
+					ufs_atomic_store(&ufs_irq_waiting, 0u, release);
 					(void)nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 					irq_gen = cur_irqs;
 					if (!(ufs_rd(REG_UTRLDBR) & 1)) {
-						os_atomic_inc(&ufs_irq_early_done, relaxed);
+						ufs_atomic_inc(&ufs_irq_early_done, relaxed);
 						break;
 					}
 					continue;
 				}
 				slept = true;
-				os_atomic_inc(&ufs_irq_sleeps, relaxed);
+				ufs_atomic_inc(&ufs_irq_sleeps, relaxed);
 				wait_result_t br = thread_block(THREAD_CONTINUE_NULL);
-				os_atomic_store(&ufs_irq_waiting, 0u, release);
-				irq_gen = os_atomic_load(&ufs_irq_irqs, acquire);
+				ufs_atomic_store(&ufs_irq_waiting, 0u, release);
+				irq_gen = ufs_atomic_load(&ufs_irq_irqs, acquire);
 				if (br == THREAD_TIMED_OUT && !(ufs_rd(REG_UTRLDBR) & 1)) {
-					os_atomic_inc(&ufs_irq_missed, relaxed);
+					ufs_atomic_inc(&ufs_irq_missed, relaxed);
 				}
 			}
 		} else if (sleepable && now >= spin_until) {
@@ -496,10 +494,10 @@ ufs_scsi_once(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 		}
 	}
 	if (irq_mode && !slept) {
-		os_atomic_inc(&ufs_irq_spin_done, relaxed);
+		ufs_atomic_inc(&ufs_irq_spin_done, relaxed);
 	}
 	__builtin_arm_dsb(0xf);
-	if (os_atomic_load(&ufs_irq_on, acquire) == 0 || ufs_in_reset) {
+	if (ufs_atomic_load(&ufs_irq_on, acquire) == 0 || ufs_in_reset) {
 		ufs_wr(REG_IS, ufs_rd(REG_IS));         /* acknowledge completion status */
 	} else {
 		uint32_t non_utrcs = ufs_rd(REG_IS) & ~IS_UTRCS;
@@ -543,7 +541,7 @@ ufs_scsi_once(const uint8_t *cdb, unsigned cdb_len, uint32_t len, bool write)
 	}
 	ufs_last_status = 0;
 out:
-	os_atomic_dec(&ufs_dma_inflight, acq_rel);
+	ufs_atomic_dec(&ufs_dma_inflight, acq_rel);
 	return ret;
 }
 
@@ -719,7 +717,7 @@ ufs_nop(void)
 	uint64_t ucd_pa = su.dma_pa + DMA_UCD;
 
 	int ret = EIO;
-	os_atomic_inc(&ufs_dma_inflight, acq_rel);
+	ufs_atomic_inc(&ufs_dma_inflight, acq_rel);
 	for (int t = 0; t < 10; t++) {
 		bzero(utrd, sizeof(*utrd));
 		bzero(ucd, offsetof(struct ucd, prdt));
@@ -753,7 +751,7 @@ ufs_nop(void)
 			break;
 		}
 	}
-	os_atomic_dec(&ufs_dma_inflight, acq_rel);
+	ufs_atomic_dec(&ufs_dma_inflight, acq_rel);
 	return ret;
 }
 
@@ -836,7 +834,7 @@ ufs_host_reset(const char *why)
 	if (e == 0) {
 		ufs_ur.reset_ok++;
 		ufs_ur.fail_streak = 0;
-		if (os_atomic_load(&ufs_irq_on, acquire) != 0) {
+		if (ufs_atomic_load(&ufs_irq_on, acquire) != 0) {
 			ufs_wr(REG_IS, IS_UTRCS);
 			(void)ufs_rd(REG_IS);
 			ufs_wr(REG_IE, IS_UTRCS);
@@ -954,7 +952,7 @@ ufs_query_read_desc(uint8_t idn, uint8_t index, uint8_t *out, unsigned outlen)
 	uint64_t ucd_pa = su.dma_pa + DMA_UCD;
 	int ret;
 
-	os_atomic_inc(&ufs_dma_inflight, acq_rel);
+	ufs_atomic_inc(&ufs_dma_inflight, acq_rel);
 	bzero(utrd, sizeof(*utrd));
 	bzero(ucd, offsetof(struct ucd, prdt));
 	ucd->cmd[0] = 0x16;                     /* QUERY REQUEST UPIU */
@@ -991,7 +989,7 @@ ufs_query_read_desc(uint8_t idn, uint8_t index, uint8_t *out, unsigned outlen)
 		nami_kpi_delay_us(1);
 	}
 	__builtin_arm_dsb(0xf);
-	if (os_atomic_load(&ufs_irq_on, acquire) == 0 || ufs_in_reset) {
+	if (ufs_atomic_load(&ufs_irq_on, acquire) == 0 || ufs_in_reset) {
 		ufs_wr(REG_IS, ufs_rd(REG_IS));
 	} else {
 		uint32_t non_utrcs = ufs_rd(REG_IS) & ~IS_UTRCS;
@@ -1013,7 +1011,7 @@ ufs_query_read_desc(uint8_t idn, uint8_t index, uint8_t *out, unsigned outlen)
 	memcpy(out, &ucd->resp[32], MIN(dsl, outlen));
 	ret = (int)dsl;
 out:
-	os_atomic_dec(&ufs_dma_inflight, acq_rel);
+	ufs_atomic_dec(&ufs_dma_inflight, acq_rel);
 	return ret;
 }
 
@@ -2293,18 +2291,18 @@ ufs_take_over_host(void)
 static int
 ufs_blk_probe(__unused void *ctx, struct nami_blkdev_info *info_out)
 {
-	DTEntry node;
+	const void *reg_raw = NULL;
 	uintptr_t const *reg = NULL;
-	unsigned int size = 0;
+	uint32_t size = 0;
 	int error;
 
-	if ((SecureDTLookupEntry(NULL, "/nami-ufs", &node) != kSuccess &&
-	    SecureDTLookupEntry(NULL, "/sweet-ufs", &node) != kSuccess) ||
-	    SecureDTGetProperty(node, "reg", (void const **)&reg, &size) != kSuccess ||
-	    size < 2 * sizeof(uintptr_t)) {
+	if ((!nami_kpi_adt_get_prop("/nami-ufs", "reg", &reg_raw, &size) &&
+	    !nami_kpi_adt_get_prop("/sweet-ufs", "reg", &reg_raw, &size)) ||
+	    reg_raw == NULL || size < 2 * sizeof(uintptr_t)) {
 		printf("SWEET UFS: no /nami-ufs or /sweet-ufs node in the device tree\n");
 		return ENXIO;
 	}
+	reg = (uintptr_t const *)reg_raw;
 	uint32_t cache = 0, wait = 0;
 	PE_parse_boot_argn("ufscache", &cache, sizeof(cache));
 	PE_parse_boot_argn("ufswait", &wait, sizeof(wait));
@@ -2423,14 +2421,14 @@ ufs_crash_try_acquire(bool *locked_out)
 		if (!locked) {
 			locked = nami_kpi_mtx_trylock(sweet_ufs_lock);
 		}
-		if (locked && os_atomic_load(&ufs_dma_inflight, acquire) == 0 &&
+		if (locked && ufs_atomic_load(&ufs_dma_inflight, acquire) == 0 &&
 		    ufs_rd(REG_UTRLDBR) == 0) {
 			break;
 		}
 		nami_kpi_delay_us(100);
 	}
 	*locked_out = locked;
-	if (os_atomic_load(&ufs_dma_inflight, acquire) != 0 || ufs_rd(REG_UTRLDBR) != 0) {
+	if (ufs_atomic_load(&ufs_dma_inflight, acquire) != 0 || ufs_rd(REG_UTRLDBR) != 0) {
 		if (locked) {
 			nami_kpi_mtx_unlock(sweet_ufs_lock);
 			*locked_out = false;
@@ -2495,7 +2493,7 @@ ufs_blk_on_ready(__unused void *ctx, uint64_t first_block, uint64_t nblocks, boo
 	PE_parse_boot_argn("sweetufsirq", &irq_want, sizeof(irq_want));
 	PE_parse_boot_argn("sweetufsirqid", &irq_id, sizeof(irq_id));
 	if (PE_parse_boot_argn("sweetufsirqspin", &irq_spin, sizeof(irq_spin)) && irq_spin <= 5000) {
-		os_atomic_store(&sweet_ufs_irq_spin_us, (int)irq_spin, relaxed);
+		ufs_atomic_store(&sweet_ufs_irq_spin_us, (int)irq_spin, relaxed);
 	}
 	ufs_irq_intid = irq_id;
 	if (irq_want) {
@@ -2503,10 +2501,10 @@ ufs_blk_on_ready(__unused void *ctx, uint64_t first_block, uint64_t nblocks, boo
 		int ie = ufs_irq_set_locked(true);
 		nami_kpi_mtx_unlock(sweet_ufs_lock);
 		printf("SWEET UFS IRQ: on (INTID %u, spin %d us) -> %d\n",
-		    ufs_irq_intid, os_atomic_load(&sweet_ufs_irq_spin_us, relaxed), ie);
+		    ufs_irq_intid, ufs_atomic_load(&sweet_ufs_irq_spin_us, relaxed), ie);
 	} else {
 		printf("SWEET UFS IRQ: off (boot-arg sweetufsirq=0; INTID %u, spin %d us, nami.ufs.irq=1 to enable)\n",
-		    ufs_irq_intid, os_atomic_load(&sweet_ufs_irq_spin_us, relaxed));
+		    ufs_irq_intid, ufs_atomic_load(&sweet_ufs_irq_spin_us, relaxed));
 	}
 	printf("SWEET UFS: LUN %u ready, first block 0x%llx, %llu MiB, %s, DMA at 0x%llx\n",
 	    su.lun, first_block, (nblocks * UFS_BLOCK) >> 20,

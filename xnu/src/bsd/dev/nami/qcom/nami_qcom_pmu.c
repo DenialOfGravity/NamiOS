@@ -24,7 +24,6 @@
 #include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <machine/machine_routines.h>
-#include <arm/cpu_number.h>
 #include <libkern/libkern.h>
 #include "nami_kpi.h"
 
@@ -152,7 +151,7 @@ pmu_fold(struct pmu_cpu *p, int pid)
 void
 sweet_pmu_switch(int old_pid)
 {
-	unsigned c = (unsigned)cpu_number();
+	unsigned c = (unsigned)nami_kpi_cpu_number();
 	if (c < PMU_NCPU) {
 		pmu_fold(&pmu[c], old_pid);
 	}
@@ -168,7 +167,7 @@ sweet_pmu_idle(void)
 void
 sweet_pmu_resume(void)
 {
-	unsigned c = (unsigned)cpu_number();
+	unsigned c = (unsigned)nami_kpi_cpu_number();
 	int on = sweet_pmu_on;
 	if (c < PMU_NCPU && on) {
 		pmu_program(&pmu[c], on);
@@ -183,7 +182,7 @@ static void
 pmu_xcall_set(void *arg)
 {
 	struct pmu_xcall_ctx *ctx = (struct pmu_xcall_ctx *)arg;
-	unsigned c = (unsigned)cpu_number();
+	unsigned c = (unsigned)nami_kpi_cpu_number();
 	int on = ctx->on;
 	if (c < PMU_NCPU) {
 		struct pmu_cpu *p = &pmu[c];

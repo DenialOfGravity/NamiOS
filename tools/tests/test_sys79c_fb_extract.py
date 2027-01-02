@@ -93,7 +93,10 @@ class TestSys79cFbExtract(unittest.TestCase):
         mdss_toml = tomllib.loads(
             (REPO_ROOT / "kexts/soc/qcom/QcomDisplayMDSS/kext.toml").read_text(encoding="utf-8")
         )["kext"]
-        self.assertEqual(mdss_toml["version"], "2.0.6")
+        self.assertGreaterEqual(
+            tuple(int(x) for x in mdss_toml["version"].split(".")),
+            (2, 0, 6),
+        )
         self.assertEqual(mdss_toml["kpi_abi_version"], 2)
         self.assertEqual(
             sorted(mdss_toml["sources"]),

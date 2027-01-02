@@ -7,8 +7,10 @@
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 
 #include <sys/errno.h>
+#include <sys/systm.h>
 #include <sys/proc.h>
 #include <sys/proc_internal.h>
+#include <sys/sockio.h>
 #include <sys/sysctl.h>
 #include <sys/ubc_internal.h>
 #include <sys/vnode_internal.h>
@@ -17,8 +19,11 @@
 #include <kern/sched_prim.h>
 #include <kern/task.h>
 #include <net/dlil.h>
+#include <net/if.h>
 #include <net/kpi_protocol.h>
+#include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
+#include <arm/cpu_number.h>
 #include <arm/machine_routines.h>
 #include <arm/caches_internal.h>
 #include <vm/vm_kern.h>
@@ -46,6 +51,7 @@ extern uint64_t ml_get_hwclock(void);
 extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation,
     void *parameter, integer_t priority, thread_t *new_thread);
 extern kern_return_t vm_shared_region_start_address(vm_shared_region_t, mach_vm_offset_t *);
+extern int get_preemption_level(void);
 struct sync_args;
 extern int sync(proc_t p, struct sync_args *uap, int32_t *retval);
 
@@ -976,9 +982,57 @@ nami_kpi_vnode_readdir64(vnode_t vp, struct uio *uio, int flags,
 }
 
 /*
- * dlil_post_msg / proto_plumb / sync: internal BSD network and VFS hooks not in
- * BSDKernel.exports, used by the USB-ECM debug/network interface for link-state events,
- * IPv4 plumbing, and bounded pre-reboot VFS flush.
+ * nami_kpi_cpu_number / nami_kpi_preemption_level: cpu_number() and
+ * get_preemption_level() are in Private.arm64.exports; portable per-CPU
+ * profilers and storage/bus drivers call these wrappers (SYS-80).
+ */
+int
+nami_kpi_cpu_number(void)
+{
+	return cpu_number();
+}
+
+int
+nami_kpi_preemption_level(void)
+{
+	return get_preemption_level();
+}
+
+/*
+ * nami_kpi_adt_get_prop: SecureDTLookupEntry() and SecureDTGetProperty() are
+ * in Private.exports; portable kexts use this helper to read boot-time ADT
+ * properties (such as /nami-ufs reg) without depending on Private.exports (SYS-80).
+ */
+bool
+nami_kpi_adt_get_prop(const char *path, const char *prop,
+    const void **out_data, uint32_t *out_size)
+{
+	if (path == NULL || prop == NULL) {
+		return false;
+	}
+	DTEntry node = NULL;
+	const void *data = NULL;
+	unsigned int size = 0;
+	if (SecureDTLookupEntry(NULL, path, &node) != kSuccess || node == NULL) {
+		return false;
+	}
+	if (SecureDTGetProperty(node, prop, &data, &size) != kSuccess) {
+		return false;
+	}
+	if (out_data != NULL) {
+		*out_data = data;
+	}
+	if (out_size != NULL) {
+		*out_size = (uint32_t)size;
+	}
+	return true;
+}
+
+/*
+ * dlil_post_msg / proto_plumb / SIOCGIFMEDIA{32,64} / sync: internal BSD network
+ * and VFS hooks not in BSDKernel.exports, used by portable network interface
+ * drivers for link-state events, IPv4 plumbing, media queries, and bounded
+ * pre-reboot VFS flush (SYS-80).
  */
 void
 nami_kpi_dlil_post_link_event(ifnet_t ifp, boolean_t up)
@@ -993,6 +1047,35 @@ errno_t
 nami_kpi_proto_plumb(protocol_family_t proto_family, ifnet_t ifp)
 {
 	return proto_plumb(proto_family, ifp);
+}
+
+int
+nami_kpi_ifnet_ioctl_gifmedia(unsigned long cmd, void *data,
+    int current_media, int active_media, int status,
+    const int *media_list, int media_count)
+{
+	if (cmd != SIOCGIFMEDIA32 && cmd != SIOCGIFMEDIA64) {
+		return EOPNOTSUPP;
+	}
+	if (data == NULL) {
+		return EINVAL;
+	}
+	struct ifmediareq *ifmr = (struct ifmediareq *)data;
+	user_addr_t list = (cmd == SIOCGIFMEDIA64) ?
+	    ((struct ifmediareq64 *)ifmr)->ifmu_ulist :
+	    CAST_USER_ADDR_T(((struct ifmediareq32 *)ifmr)->ifmu_ulist);
+	ifmr->ifm_current = current_media;
+	ifmr->ifm_active = active_media;
+	ifmr->ifm_mask = 0;
+	ifmr->ifm_status = status;
+	int n = (media_list != NULL && media_count > 0) ? media_count : 0;
+	if (list != USER_ADDR_NULL && ifmr->ifm_count > 0 && n > 0) {
+		int to_copy = ifmr->ifm_count < n ? ifmr->ifm_count : n;
+		ifmr->ifm_count = n;
+		return copyout(media_list, list, (size_t)to_copy * sizeof(int));
+	}
+	ifmr->ifm_count = n;
+	return 0;
 }
 
 void

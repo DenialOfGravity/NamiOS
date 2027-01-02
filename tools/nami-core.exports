@@ -252,10 +252,12 @@ _nami_iommu_reset
 _nami_iommu_sync
 _nami_iommu_unmap
 _nami_kpi_abi_version
+_nami_kpi_adt_get_prop
 _nami_kpi_alloc
 _nami_kpi_alloc_contig
 _nami_kpi_alloc_nowait
 _nami_kpi_clear_wait
+_nami_kpi_cpu_number
 _nami_kpi_cpu_xcall
 _nami_kpi_csblob_is_writable_unattached
 _nami_kpi_dcache_op
@@ -269,6 +271,7 @@ _nami_kpi_dma_pin_user
 _nami_kpi_dma_unpin
 _nami_kpi_free
 _nami_kpi_hwclock
+_nami_kpi_ifnet_ioctl_gifmedia
 _nami_kpi_io_map
 _nami_kpi_io_unmap
 _nami_kpi_irq_attach
@@ -294,6 +297,7 @@ _nami_kpi_mtx_unlock
 _nami_kpi_pe_current_console
 _nami_kpi_phystokv
 _nami_kpi_pmap_valid_address
+_nami_kpi_preemption_level
 _nami_kpi_proc_responsible_pid
 _nami_kpi_proto_plumb
 _nami_kpi_rw_alloc

@@ -478,7 +478,10 @@ class TestSys77Dpu7Mdss(unittest.TestCase):
         self.assertIn("nami_mdss_detect_dpu_version(", fb_txt)
 
         mdss_meta = tomllib.loads(MDSS_TOML.read_text(encoding="utf-8"))["kext"]
-        self.assertEqual(mdss_meta["version"], "2.0.6")
+        self.assertGreaterEqual(
+            tuple(int(x) for x in mdss_meta["version"].split(".")),
+            (2, 0, 6),
+        )
         self.assertEqual(mdss_meta["kpi_abi_version"], 2)
 
         sm8350_meta = tomllib.loads(SM8350_TOML.read_text(encoding="utf-8"))["kext"]

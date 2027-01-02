@@ -383,7 +383,8 @@ class TestSys73CoreExports(unittest.TestCase):
     def test_core_exports_classification_and_shrinkage(self):
         active, deprecated = nkl.parse_core_exports_file(CORE_EXPORTS)
         self.assertGreater(len(active), 400)
-        self.assertLess(len(active), 640)
+        # SYS-80/SYS-82/SYS-83 added thin portable nami_kpi_* wrappers to achieve 100% portable driver kexts (643 active)
+        self.assertLess(len(active), 655)
         self.assertGreaterEqual(len(deprecated), 150)
         self.assertEqual(active & deprecated, set(), "active and [deprecated] must be disjoint")
 

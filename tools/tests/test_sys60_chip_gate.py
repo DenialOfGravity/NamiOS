@@ -157,7 +157,6 @@ static const int mdss_fb_hw_ops;
 static bool fb_hw_registered;
 static bool mdss_has_flip(void *ctx);
 static int nami_fb_hw_register(const void *ops, void *ctx) { (void)ops; (void)ctx; fb_hw_registered = true; registered++; return 0; }
-static void nami_fb_sysctl_register(void) {}
 static bool nami_fb_hw_has_flip(void) { return fb_hw_registered && mdss_has_flip(NULL); }
 #define nami_display_register(o) ((void)(o))
 static void sweet_fb_cmd(const char *a, const char *e) { (void)a; (void)e; }

@@ -1,0 +1,30 @@
+# ExynosThermalTMU — Samsung Exynos / Google Tensor G2 (GS201) TMU thermal
+# management and ACPM TMU zone telemetry drop-in kext (SYS-78 Phase 4).
+#
+# Out-of-tree (`in_tree = false`), portable pure-C KPI ABI v2 kext with zero
+# peer kext dependencies (`depends = []`). Discovers GS201/Exynos TMU banks
+# (`samsung,gs201-tmu-v2`, `samsung,gs101-tmu`, `samsung,exynos7-tmu`, ...)
+# and optional ACPM TMU channel 9 (`acpm_tmu` + `google,gs-acpm-ipc`) in live
+# FDT, reads calibrated zone temperatures (`BIG`, `MID`, `LITTLE`, `G3D`,
+# `ISP`, `TPU`, `AUR`), drives hysteresis CPU/GPU cooling via core/ ops, and
+# registers `struct nami_thermal_ops` (`core/nami_thermal.h`).
+
+[kext]
+name = "ExynosThermalTMU"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "portable"
+category = "soc/exynos"
+status = "experimental"
+verified_on = []
+in_tree = false
+generic = false
+depends = []
+provides = [
+  "nami_thermal_ops",
+]
+description = "Samsung Exynos / Google Tensor G2 (GS201) TMU thermal management & ACPM TMU zone telemetry (TMU_TOP/TMU_SUB)"
+feature = "SoC thermal sensors and cooling policy (Exynos TMU)"
+sources = [
+  "src/exynos_tmu.c",
+]

@@ -183,6 +183,29 @@ def _build_gs201_mali_fdt() -> bytes:
     prop("phandle", u32s(0x58))
     end_node()
 
+    begin_node("acpm_ipc")
+    prop("compatible", strlist("google,gs-acpm-ipc"))
+    prop("reg", u32s(0, 0x18210000, 0x1000, 0, 0x18500000, 0x48000))
+    prop("initdata-base", u32s(0xA000))
+    prop("fvmap_addr", u32s(0x31000))
+    end_node()
+
+    begin_node("exynos-dm@17000000")
+    prop("compatible", strlist("samsung,exynos-dvfs-manager"))
+    prop("acpm-ipc-channel", u32s(1))
+    end_node()
+
+    begin_node("slc-acpm")
+    prop("compatible", strlist("google,slc-acpm"))
+    prop("acpm-ipc-channel", u32s(10))
+    begin_node("gpu_g0_p0")
+    prop("id_size_priority", u32s(0x28, 0x1001, 0x0, 0x5))
+    end_node()
+    begin_node("gpu_g0_p9")
+    prop("id_size_priority", u32s(0x28, 0x7FD001, 0x0, 0x5))
+    end_node()
+    end_node()
+
     begin_node("mali@28000000")
     prop("compatible", strlist("arm,malit6xx"))
     prop("reg", u32s(0, 0x28000000, 0x480000))
@@ -193,8 +216,28 @@ def _build_gs201_mali_fdt() -> bytes:
     prop("g3d_genpd_name", strlist("pd-embedded_g3d"))
     prop("gpu_pmu_status_reg_offset", u32s(0x2004))
     prop("gpu_pmu_status_local_pwr_mask", u32s(0x01))
+    prop("firmware_idle_hysteresis_time_ms", u32s(60))
     prop("gpu0_cmu_cal_id", u32s(0x0B040006))
     prop("gpu1_cmu_cal_id", u32s(0x0B040005))
+    prop("gpu_dvfs_table_size_v2", u32s(13, 10))
+    prop(
+        "gpu_dvfs_table_v2",
+        u32s(
+            996000, 848000, 85, 100, 1, 533000, 3172000, 0, 0, 0,
+            996000, 762000, 81, 97, 1, 0, 845000, 0, 0, 0,
+            885000, 701000, 76, 94, 1, 0, 845000, 0, 0, 0,
+            885000, 633000, 80, 95, 2, 0, 0, 0, 0, 0,
+            750000, 572000, 85, 96, 2, 0, 0, 0, 0, 0,
+            750000, 510000, 83, 97, 3, 0, 0, 0, 0, 0,
+            603000, 471000, 78, 95, 3, 0, 0, 0, 0, 0,
+            603000, 434000, 79, 95, 3, 0, 0, 0, 0, 0,
+            603000, 400000, 80, 96, 3, 0, 0, 0, 0, 0,
+            470000, 351000, 76, 95, 3, 0, 0, 0, 0, 0,
+            470000, 302000, 72, 94, 3, 0, 0, 0, 0, 0,
+            302000, 251000, 67, 94, 2, 0, 0, 0, 0, 0,
+            302000, 202000, 0, 92, 1, 0, 0, 0, 0, 0,
+        ),
+    )
     prop("gpu_dvfs_max_freq", u32s(0xDBBA0))
     prop("gpu_dvfs_min_freq", u32s(0))
     end_node()
@@ -288,6 +331,7 @@ class TestSys78MaliG710CSF(unittest.TestCase):
                 f"-I{MALI_DIR / 'src'}",
                 str(src),
                 str(CORE_DIR / "nami_fdt.c"),
+                str(CORE_DIR / "nami_mbox.c"),
                 "-o", str(exe),
             ]
             r = subprocess.run(cmd, capture_output=True, text=True)
@@ -548,6 +592,15 @@ test_gs201_fdt_and_probe(void)
     assert(fdt.gpu0_cmu_cal_id == 0x0B040006u);
     assert(fdt.gpu1_cmu_cal_id == 0x0B040005u);
     assert(fdt.dvfs_max_freq_khz == 0xDBBA0u);
+    assert(fdt.fw_idle_hyst_ms == 60u);
+    assert(fdt.has_acpm && fdt.acpm_mbox_pa == 0x18210000ULL && fdt.acpm_dvfs_channel == 1u);
+    assert(fdt.dvfs_g3d_dom_id == 5u && fdt.dvfs_g3dl2_dom_id == 6u);
+    assert(fdt.dvfs_opp_count == 13u);
+    assert(fdt.dvfs_opps[0].g3d_khz == 202000u && fdt.dvfs_opps[0].g3dl2_khz == 302000u);
+    assert(fdt.dvfs_opps[11].g3d_khz == 762000u && fdt.dvfs_opps[11].g3dl2_khz == 996000u);
+    assert(fdt.dvfs_opps[12].g3d_khz == 848000u && fdt.dvfs_opps[12].g3dl2_khz == 996000u);
+    assert(fdt.has_slc && fdt.slc_acpm_channel == 10u && fdt.slc_vptid == 0x28u &&
+        fdt.slc_size_bits == 0x7FD001u && fdt.slc_pbha == 5u);
     assert(strcmp(fdt.compat, "arm,malit6xx") == 0);
 
     struct mock_mali_hw hw;
@@ -686,6 +739,13 @@ main(int argc, char **argv)
         assert(live.has_pd_g3d && live.pd_g3d_pa == 0x18061E00ULL);
         assert(live.has_pd_emb_g3d && live.pd_emb_g3d_pa == 0x18062000ULL);
         assert(live.pmu_pwr_mask == 1u);
+        assert(live.fw_idle_hyst_ms == 60u);
+        assert(live.has_acpm && live.acpm_mbox_pa == 0x18210000ULL && live.acpm_dvfs_channel == 1u);
+        assert(live.dvfs_g3d_dom_id == 5u && live.dvfs_g3dl2_dom_id == 6u);
+        assert(live.dvfs_opp_count == 13u);
+        assert(live.dvfs_opps[0].g3d_khz == 202000u && live.dvfs_opps[0].g3dl2_khz == 302000u);
+        assert(live.dvfs_opps[12].g3d_khz == 848000u && live.dvfs_opps[12].g3dl2_khz == 996000u);
+        assert(live.has_slc && live.slc_acpm_channel == 10u && live.slc_vptid == 0x28u && live.slc_pbha == 5u);
         nami_fdt_reset();
         free(buf);
         printf("LIVE_A17_DTB_OK\n");
@@ -702,6 +762,322 @@ main(int argc, char **argv)
         if extra:
             self.assertIn("LIVE_A17_DTB_OK", out)
 
+    def test_mali_g710_dvfs_acpm_governor_thermal_and_missing_mbox_asan(self):
+        src = r'''
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "nami_mbox.h"
+#include "mali_g710_hw.h"
+
+struct mock_acpm_dvfs {
+    uint32_t g3d_khz;
+    uint32_t g3dl2_khz;
+    uint32_t fail_dom;
+    uint32_t reply_err;
+    uint32_t req_count;
+    uint8_t  req_doms[32];
+    uint32_t req_freqs[32];
+    uint32_t req_cmds[32];
+    uint32_t req_ts[32];
+};
+
+static int g_mock_chan_token = 1;
+
+static void *
+mock_mbox_open(void *ctx, uint32_t client_id, uint32_t signal_id,
+    const char *chan_name, nami_mbox_rx_fn_t rx_cb, void *rx_arg)
+{
+    (void)ctx;
+    (void)client_id;
+    (void)rx_cb;
+    (void)rx_arg;
+    if (chan_name != NULL && strcmp(chan_name, "acpm:1") == 0) {
+        return &g_mock_chan_token;
+    }
+    if (chan_name == NULL && signal_id == MALI_G710_ACPM_DVFS_DEFAULT_CH) {
+        return &g_mock_chan_token;
+    }
+    return NULL;
+}
+
+static int
+mock_mbox_xfer(void *ctx, void *chan_priv,
+    const void *tx_msg, size_t tx_len,
+    void *rx_buf, size_t rx_cap, size_t *rx_len_out, uint32_t timeout_ms)
+{
+    struct mock_acpm_dvfs *m = (struct mock_acpm_dvfs *)ctx;
+    (void)chan_priv;
+    (void)timeout_ms;
+    assert(tx_msg != NULL && tx_len == 16u);
+    assert(rx_buf != NULL && rx_cap >= 16u);
+
+    uint32_t tx[4];
+    uint32_t rx[4] = { 0u, 0u, 0u, 0u };
+    memcpy(tx, tx_msg, sizeof(tx));
+
+    uint8_t dom = (uint8_t)(tx[0] & 0xFFu);
+    uint32_t freq = tx[1];
+    uint32_t cmd = tx[2];
+
+    if (m->req_count < 32u) {
+        m->req_doms[m->req_count]  = dom;
+        m->req_freqs[m->req_count] = freq;
+        m->req_cmds[m->req_count]  = cmd;
+        m->req_ts[m->req_count]    = tx[3];
+        m->req_count++;
+    }
+
+    if (m->fail_dom != 0u && dom == m->fail_dom) {
+        rx[3] = m->reply_err ? m->reply_err : 5u;
+        memcpy(rx_buf, rx, sizeof(rx));
+        if (rx_len_out != NULL) {
+            *rx_len_out = sizeof(rx);
+        }
+        return 0;
+    }
+
+    if (cmd == MALI_G710_ACPM_DVFS_CMD_FREQ_GET) {
+        if (dom == MALI_G710_ACPM_DOM_G3D) {
+            rx[1] = m->g3d_khz;
+        } else if (dom == MALI_G710_ACPM_DOM_G3DL2) {
+            rx[1] = m->g3dl2_khz;
+        } else {
+            rx[3] = 2u;
+        }
+    } else if (cmd == MALI_G710_ACPM_DVFS_CMD_FREQ_REQ) {
+        if (dom == MALI_G710_ACPM_DOM_G3D) {
+            /* Hardware safety invariant: G3DL2 must ALWAYS be >= G3D at every instant. */
+            assert(m->g3dl2_khz >= freq);
+            m->g3d_khz = freq;
+            rx[1] = freq;
+        } else if (dom == MALI_G710_ACPM_DOM_G3DL2) {
+            /* Hardware safety invariant: G3DL2 must never drop below active G3D. */
+            assert(freq >= m->g3d_khz);
+            m->g3dl2_khz = freq;
+            rx[1] = freq;
+        } else {
+            rx[3] = 2u;
+        }
+    } else {
+        rx[3] = 3u;
+    }
+
+    memcpy(rx_buf, rx, sizeof(rx));
+    if (rx_len_out != NULL) {
+        *rx_len_out = sizeof(rx);
+    }
+    return 0;
+}
+
+static const struct nami_mbox_ops g_mock_acpm_ops = {
+    NAMI_OPS_INIT(NAMI_MBOX_OPS_ABI_VERSION, struct nami_mbox_ops),
+    .name = "exynos-acpm-mbox",
+    .open = mock_mbox_open,
+    .xfer = mock_mbox_xfer,
+};
+
+static void
+test_wire_encoding_and_decoding(void)
+{
+    uint32_t cmd[4];
+    mali_g710_acpm_encode_freq_get(MALI_G710_ACPM_DOM_G3D, 1234u, cmd);
+    assert(cmd[0] == 5u && cmd[1] == 0u && cmd[2] == 1u && cmd[3] == 1234u);
+
+    mali_g710_acpm_encode_freq_req(MALI_G710_ACPM_DOM_G3DL2, 996000u, 5678u, cmd);
+    assert(cmd[0] == 6u && cmd[1] == 996000u && cmd[2] == 0u && cmd[3] == 5678u);
+
+    uint32_t freq = 0u, status = 99u;
+    uint32_t ok_rep[4] = { (7u << 16), 762000u, 0u, 0u };
+    assert(mali_g710_acpm_decode_resp(ok_rep, &freq, &status));
+    assert(freq == 762000u && status == 0u);
+
+    uint32_t err3_rep[4] = { (8u << 16), 0u, 0u, 4u };
+    assert(!mali_g710_acpm_decode_resp(err3_rep, &freq, &status));
+    assert(status == 4u);
+
+    uint32_t err0_rep[4] = { (9u << 24), 510000u, 0u, 0u };
+    assert(!mali_g710_acpm_decode_resp(err0_rep, &freq, &status));
+    assert(status == 9u);
+}
+
+static void
+test_missing_mbox_graceful_noop(void)
+{
+    nami_mbox_reset_for_test();
+    assert(nami_mbox_open_by_pa(0x18210000ULL, 0u, 1u, NULL, NULL) == NULL);
+    assert(nami_mbox_open_by_name("acpm:1", NULL, NULL) == NULL);
+
+    uint32_t out_g3d = 111u, out_g3dl2 = 222u;
+    assert(!mali_g710_mbox_get_rate(NULL, 5u, 0u, 20u, &out_g3d));
+    assert(!mali_g710_mbox_set_rate(NULL, 5u, 633000u, 0u, 20u, &out_g3d));
+    assert(!mali_g710_mbox_set_pair(NULL, 5u, 6u, 202000u, 302000u, 633000u, 885000u,
+        0u, 20u, &out_g3d, &out_g3dl2));
+    assert(out_g3d == 111u && out_g3dl2 == 222u);
+}
+
+static void
+test_coupled_mbox_ordering_and_errors(void)
+{
+    nami_mbox_reset_for_test();
+    struct mock_acpm_dvfs m;
+    memset(&m, 0, sizeof(m));
+    m.g3d_khz   = 202000u;
+    m.g3dl2_khz = 302000u;
+
+    assert(nami_mbox_register_controller(&g_mock_acpm_ops, &m, 0x18210000ULL, 0x42u) == 0);
+    nami_mbox_chan_t *ch = nami_mbox_open_by_pa(0x18210000ULL, 0u, 1u, NULL, NULL);
+    assert(ch != NULL);
+
+    /* Read boot rates via FREQ_GET */
+    uint32_t cur_g3d = 0u, cur_g3dl2 = 0u;
+    assert(mali_g710_mbox_get_rate(ch, 5u, 100u, 20u, &cur_g3d));
+    assert(mali_g710_mbox_get_rate(ch, 6u, 101u, 20u, &cur_g3dl2));
+    assert(cur_g3d == 202000u && cur_g3dl2 == 302000u);
+
+    /* Scale UP: 202/302 -> 762/996 MUST send G3DL2 (dom 6) BEFORE G3D (dom 5) */
+    m.req_count = 0u;
+    uint32_t out_g3d = 0u, out_g3dl2 = 0u;
+    assert(mali_g710_mbox_set_pair(ch, 5u, 6u, cur_g3d, cur_g3dl2, 762000u, 996000u,
+        200u, 20u, &out_g3d, &out_g3dl2));
+    assert(m.req_count == 2u);
+    assert(m.req_doms[0] == 6u && m.req_freqs[0] == 996000u && m.req_cmds[0] == 0u);
+    assert(m.req_doms[1] == 5u && m.req_freqs[1] == 762000u && m.req_cmds[1] == 0u);
+    assert(out_g3d == 762000u && out_g3dl2 == 996000u);
+
+    /* Scale DOWN: 762/996 -> 202/302 MUST send G3D (dom 5) BEFORE G3DL2 (dom 6) */
+    m.req_count = 0u;
+    assert(mali_g710_mbox_set_pair(ch, 5u, 6u, 762000u, 996000u, 202000u, 302000u,
+        300u, 20u, &out_g3d, &out_g3dl2));
+    assert(m.req_count == 2u);
+    assert(m.req_doms[0] == 5u && m.req_freqs[0] == 202000u);
+    assert(m.req_doms[1] == 6u && m.req_freqs[1] == 302000u);
+    assert(out_g3d == 202000u && out_g3dl2 == 302000u);
+
+    /* Same G3DL2 step (202/302 -> 251/302): sends ONLY G3D (1 IPC) */
+    m.req_count = 0u;
+    assert(mali_g710_mbox_set_pair(ch, 5u, 6u, 202000u, 302000u, 251000u, 302000u,
+        400u, 20u, &out_g3d, &out_g3dl2));
+    assert(m.req_count == 1u && m.req_doms[0] == 5u && m.req_freqs[0] == 251000u);
+
+    /* Invalid pair (G3DL2 < G3D) refused with ZERO IPCs */
+    m.req_count = 0u;
+    assert(!mali_g710_mbox_set_pair(ch, 5u, 6u, 251000u, 302000u, 762000u, 470000u,
+        500u, 20u, &out_g3d, &out_g3dl2));
+    assert(m.req_count == 0u);
+
+    /* Failure on first domain (G3DL2 while scaling UP) aborts before touching G3D */
+    m.req_count = 0u;
+    m.fail_dom  = 6u;
+    assert(!mali_g710_mbox_set_pair(ch, 5u, 6u, 251000u, 302000u, 762000u, 996000u,
+        600u, 20u, &out_g3d, &out_g3dl2));
+    assert(m.req_count == 1u && m.req_doms[0] == 6u);
+    assert(m.g3d_khz == 251000u && m.g3dl2_khz == 302000u);
+
+    nami_mbox_close(ch);
+    nami_mbox_reset_for_test();
+}
+
+static void
+test_governor_clamping_thermal_and_readonly(void)
+{
+    struct mali_g710_dvfs_opp opps[MALI_G710_DVFS_MAX_OPPS];
+    uint32_t n = mali_g710_dvfs_load_gs201_defaults(opps, MALI_G710_DVFS_MAX_OPPS, 0u, 900000u);
+    assert(n == 13u);
+    assert(opps[0].g3d_khz == 202000u && opps[11].g3d_khz == 762000u && opps[12].g3d_khz == 848000u);
+
+    /* OPP snapping / clamping */
+    assert(mali_g710_dvfs_find_opp(opps, n, 100000u, n - 1u) == 0u);
+    assert(mali_g710_dvfs_find_opp(opps, n, 400000u, n - 1u) == 4u);
+    assert(mali_g710_dvfs_find_opp(opps, n, 401000u, n - 1u) == 5u);
+    assert(mali_g710_dvfs_find_opp(opps, n, 999999u, 11u) == 11u);
+
+    /* Automatic demand/boost governor initialized at boot 202 MHz */
+    struct mali_g710_dvfs_gov gov;
+    mali_g710_dvfs_gov_init(&gov, opps, n, 202000u, 0u, false, 1000ULL);
+    assert(gov.cur_idx == 0u);
+    assert(gov.auto_max_idx == 11u); /* default 762 MHz auto ceiling */
+    assert(gov.boost_idx == 9u);     /* 633 MHz fast boost */
+
+    uint32_t want = 0u;
+    bool settled = false;
+
+    /* 1. Single GPU submit -> immediate jump to boost_idx (633 MHz) */
+    assert(mali_g710_dvfs_gov_step(opps, n, &gov, 1050ULL, 1ULL, true, 0u, -9999, &want, &settled));
+    assert(want == 9u && !settled);
+    gov.cur_idx = want;
+
+    /* 2. Second consecutive active window -> ramps to auto_max_idx (762 MHz) */
+    assert(mali_g710_dvfs_gov_step(opps, n, &gov, 1100ULL, 1ULL, true, 0u, -9999, &want, &settled));
+    assert(want == 11u && !settled);
+    gov.cur_idx = want;
+
+    /* 3. Idle < 150 ms -> holds 762 MHz (no thrashing between frames) */
+    assert(!mali_g710_dvfs_gov_step(opps, n, &gov, 1200ULL, 0ULL, false, 0u, -9999, &want, &settled));
+    assert(want == 11u && !settled);
+
+    /* 4. Idle >= 150 ms -> smooth step-down by 2 OPPs per tick to index 0 */
+    uint64_t t = 1250ULL;
+    uint32_t steps = 0u;
+    while (gov.cur_idx > 0u) {
+        assert(mali_g710_dvfs_gov_step(opps, n, &gov, t, 0ULL, false, 0u, -9999, &want, &settled));
+        assert(want < gov.cur_idx && (gov.cur_idx - want) <= 2u);
+        gov.cur_idx = want;
+        t += 50ULL;
+        steps++;
+        assert(steps < 16u);
+    }
+    assert(gov.cur_idx == 0u && steps == 6u);
+    assert(!mali_g710_dvfs_gov_step(opps, n, &gov, t, 0ULL, false, 0u, -9999, &want, &settled));
+    assert(settled);
+
+    /* 5. Burst (>=3 submits) ramps directly to 762 MHz; thermal cap 2 (>85C) clamps to 471 MHz */
+    assert(mali_g710_dvfs_gov_step(opps, n, &gov, t + 50ULL, 4ULL, true, 0u, -9999, &want, &settled));
+    assert(want == 11u);
+    gov.cur_idx = want;
+
+    assert(mali_g710_dvfs_gov_step(opps, n, &gov, t + 100ULL, 4ULL, true, 2u, -9999, &want, &settled));
+    assert(want == 6u && opps[want].g3d_khz == 471000u);
+    gov.cur_idx = want;
+
+    /* 6. Strict thermal cap 1 (>95C) clamps to 302 MHz, even when manually pinned to 848 MHz */
+    gov.pinned_khz = 848000u;
+    assert(mali_g710_dvfs_gov_step(opps, n, &gov, t + 150ULL, 0ULL, false, 1u, -9999, &want, &settled));
+    assert(want == 2u && opps[want].g3d_khz == 302000u);
+    gov.cur_idx = want;
+
+    /* Fallback temp_dc >= 850 clamps pinned 848 MHz to 471 MHz even if thermal_level_cap == 0 */
+    assert(mali_g710_dvfs_gov_step(opps, n, &gov, t + 200ULL, 0ULL, false, 0u, 860, &want, &settled));
+    assert(want == 6u && opps[want].g3d_khz == 471000u);
+    gov.cur_idx = want;
+
+    /* Uncapped manual pin to 848 MHz works */
+    assert(mali_g710_dvfs_gov_step(opps, n, &gov, t + 250ULL, 0ULL, false, 0u, 450, &want, &settled));
+    assert(want == 12u && opps[want].g3d_khz == 848000u);
+
+    /* 7. malidvfs=0 (read_only = true): NEVER returns true (zero ACPM writes) */
+    struct mali_g710_dvfs_gov ro;
+    mali_g710_dvfs_gov_init(&ro, opps, n, 202000u, 0u, true, 0ULL);
+    assert(!mali_g710_dvfs_gov_step(opps, n, &ro, 50ULL, 10ULL, true, 0u, -9999, &want, &settled));
+    assert(want == 11u); /* computed telemetry target, but suppressed write */
+    ro.pinned_khz = 762000u;
+    assert(!mali_g710_dvfs_gov_step(opps, n, &ro, 100ULL, 0ULL, false, 1u, 980, &want, &settled));
+}
+
+int
+main(void)
+{
+    test_wire_encoding_and_decoding();
+    test_missing_mbox_graceful_noop();
+    test_coupled_mbox_ordering_and_errors();
+    test_governor_clamping_thermal_and_readonly();
+    printf("MALI_G710_DVFS_OK\n");
+    return 0;
+}
+'''
+        out = self._compile_and_run_c(src, "mali_g710_dvfs")
+        self.assertIn("MALI_G710_DVFS_OK", out)
+
     def test_header_cpp20_clean(self):
         cxx = shutil.which("clang++") or shutil.which("g++")
         if not cxx:
@@ -713,7 +1089,13 @@ main(int argc, char **argv)
             '  mali_g710_decode_gpu_id(0xA8620004u, &id);\n'
             '  struct mali_g710_csf_id csf{};\n'
             '  mali_g710_decode_csf_id(0x04000400u, &csf);\n'
-            '  return (id.arch_major == 10u && id.product_id == 0xA862u && csf.mcu_major == 1u) ? 0 : 1;\n'
+            '  struct mali_g710_dvfs_opp opps[MALI_G710_DVFS_MAX_OPPS]{};\n'
+            '  uint32_t n = mali_g710_dvfs_load_gs201_defaults(opps, MALI_G710_DVFS_MAX_OPPS, 0u, 900000u);\n'
+            '  struct mali_g710_dvfs_gov gov{};\n'
+            '  mali_g710_dvfs_gov_init(&gov, opps, n, 202000u, 0u, false, 0ULL);\n'
+            '  uint32_t want = 0u; bool settled = false;\n'
+            '  bool chg = mali_g710_dvfs_gov_step(opps, n, &gov, 50ULL, 1ULL, true, 0u, -9999, &want, &settled);\n'
+            '  return (id.arch_major == 10u && id.product_id == 0xA862u && csf.mcu_major == 1u && n == 13u && chg && want == 9u) ? 0 : 1;\n'
             '}\n'
         )
         with tempfile.TemporaryDirectory(prefix="sys78-mali-cpp20-") as td:

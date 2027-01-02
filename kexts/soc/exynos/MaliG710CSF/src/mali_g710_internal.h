@@ -30,8 +30,10 @@
 #include "nami_gpu.h"
 #include "nami_iface.h"
 #include "nami_kpi.h"
+#include "nami_mbox.h"
 #include "nami_startup.h"
 #include "nami_surface.h"
+#include "nami_thermal.h"
 
 #include "mali_g710_hw.h"
 
@@ -167,9 +169,37 @@ struct mali_g710_state {
 	bool                  event_thread_up;
 	int                   event_chan;
 
-	/* Thermal cap & sysctl */
+	/* Thermal cap, DVFS clock scaling & sysctls */
 	uint32_t              thermal_level_cap;
+	volatile uint64_t     slc_pbha_pte; /* (pbha & 0xF) << 59 if malislc=1 enabled SLC, else 0 */
 	nami_sysctl_oid_t     info_oid;
+
+	/* ACPM DVFS controller state (managed by mali_g710_dvfs.c) */
+	struct {
+		nami_kpi_mtx_t            lock;
+		nami_mbox_chan_t         *mbox_chan;
+		struct mali_g710_dvfs_opp opps[MALI_G710_DVFS_MAX_OPPS];
+		uint32_t                  opp_count;
+		struct mali_g710_dvfs_gov gov;
+		bool                      inited;
+		bool                      worker_up;
+		volatile uint32_t         wake_pending;
+		volatile uint32_t         idle_asleep;
+		volatile uint32_t         eff_boost_khz;
+		int                       chan;
+		uint32_t                  boot_g3d_khz;
+		uint32_t                  boot_g3dl2_khz;
+		volatile uint32_t         cur_g3d_khz;
+		volatile uint32_t         cur_g3dl2_khz;
+		volatile uint64_t         boost_until_ms;
+		uint64_t                  last_submits;
+		volatile uint32_t         transitions;
+		volatile uint32_t         errors;
+		uint32_t                  slc_pbha;
+		int                       slc_ptid;
+		nami_sysctl_oid_t         freq_oid;
+		nami_sysctl_oid_t         dvfs_oid;
+	} dvfs;
 };
 
 extern struct mali_g710_state g_mali;
@@ -304,5 +334,13 @@ uint64_t mali_pool_largest(void);
 void     mali_pool_limits(uint32_t *cap_mb, uint32_t *reserve_mb);
 uint32_t mali_pool_flags(void);
 void     mali_pool_usage_mb(uint64_t *used_mb, uint64_t *cap_mb);
+
+/* mali_g710_dvfs.c */
+void     mali_dvfs_init(void);
+void     mali_dvfs_note_submit(void);
+void     mali_dvfs_boost(int why);
+void     mali_dvfs_thermal_cap_changed(uint32_t max_lvl);
+uint32_t mali_dvfs_cur_g3d_khz(void);
+uint32_t mali_dvfs_cur_g3dl2_khz(void);
 
 #endif /* !_MALI_G710_INTERNAL_H_ */

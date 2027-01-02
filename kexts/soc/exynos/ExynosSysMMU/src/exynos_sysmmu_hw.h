@@ -52,6 +52,9 @@ extern "C" {
 #define EXYNOS_SYSMMU_FLUSH_RANGE_END    0x0024u
 #define EXYNOS_SYSMMU_FLUSH_RANGE        0x0028u
 #define EXYNOS_SYSMMU_VERSION            0x0034u
+#define EXYNOS_SYSMMU_CAPA0              0x0870u /* SysMMU v7/v8 capability 0 */
+#define EXYNOS_SYSMMU_CAPA1              0x0874u /* SysMMU v7/v8 capability 1 */
+#define EXYNOS_SYSMMU_CAPA1_VCR_ENABLED  (1u << 14)
 #define EXYNOS_SYSMMU_INT_STATUS         0x0060u
 #define EXYNOS_SYSMMU_INT_CLEAR          0x0064u
 #define EXYNOS_SYSMMU_FAULT_VA           0x0070u /* AR (read) or unified fault VA */
@@ -590,6 +593,9 @@ struct exynos_sysmmu_hw {
 	const struct exynos_sysmmu_io_ops *io;
 	void                              *io_ctx;
 	uint32_t                           version_raw;
+	uint32_t                           capa0;
+	uint32_t                           capa1;
+	bool                               has_vcr;
 	uint32_t                           reg_base_off; /* 0 for normal, VID bank offset if needed */
 };
 
@@ -612,6 +618,9 @@ exynos_sysmmu_hw_probe_version(struct exynos_sysmmu_hw *hw)
 		return 0u;
 	}
 	hw->version_raw = exynos_sysmmu_hw_rd32(hw, EXYNOS_SYSMMU_VERSION);
+	hw->capa0 = exynos_sysmmu_hw_rd32(hw, EXYNOS_SYSMMU_CAPA0);
+	hw->capa1 = exynos_sysmmu_hw_rd32(hw, EXYNOS_SYSMMU_CAPA1);
+	hw->has_vcr = (hw->capa1 & EXYNOS_SYSMMU_CAPA1_VCR_ENABLED) != 0u;
 	return hw->version_raw;
 }
 
@@ -629,13 +638,20 @@ exynos_sysmmu_hw_wait_idle(const struct exynos_sysmmu_hw *hw)
 	return false;
 }
 
+static inline uint32_t
+exynos_sysmmu_vm_off(const struct exynos_sysmmu_hw *hw)
+{
+	return hw->has_vcr ? (EXYNOS_SYSMMU_VID_BASE + (hw->info.vid * EXYNOS_SYSMMU_VID_STRIDE)) : 0u;
+}
+
 static inline void
 exynos_sysmmu_hw_tlb_flush_all(const struct exynos_sysmmu_hw *hw)
 {
 	if (hw == NULL || hw->io == NULL || hw->io->wr32 == NULL) {
 		return;
 	}
-	exynos_sysmmu_hw_wr32(hw, EXYNOS_SYSMMU_FLUSHTLB, EXYNOS_SYSMMU_FLUSH_ALL_CMD);
+	exynos_sysmmu_hw_wr32(hw, exynos_sysmmu_vm_off(hw) + EXYNOS_SYSMMU_FLUSHTLB,
+	    EXYNOS_SYSMMU_FLUSH_ALL_CMD);
 }
 
 static inline void
@@ -644,8 +660,19 @@ exynos_sysmmu_hw_tlb_flush_range(const struct exynos_sysmmu_hw *hw, uint64_t iov
 	if (hw == NULL || hw->io == NULL || hw->io->wr32 == NULL || len == 0ULL) {
 		return;
 	}
+	/*
+	 * SysMMU v8 VCR (CAPA1_VCR_ENABLED) uses a different VM0 range-invalidate
+	 * register layout (0x8018 trigger, not 0x8028); writing 0x8028 raises an
+	 * ARM64 SError on GS201 sysmmu@1C100000. Use VM0 ALL_INV (0x8010), which
+	 * is single-write and hardware-verified on GS201.
+	 */
+	if (hw->has_vcr) {
+		exynos_sysmmu_hw_tlb_flush_all(hw);
+		return;
+	}
 	if (len <= EXYNOS_SYSMMU_PAGE_SIZE) {
-		exynos_sysmmu_hw_wr32(hw, EXYNOS_SYSMMU_FLUSH_ENTRY, (uint32_t)(iova & ~EXYNOS_SYSMMU_PAGE_MASK));
+		exynos_sysmmu_hw_wr32(hw, EXYNOS_SYSMMU_FLUSH_ENTRY,
+		    (uint32_t)(iova & ~EXYNOS_SYSMMU_PAGE_MASK));
 		return;
 	}
 	uint64_t start = iova & ~EXYNOS_SYSMMU_PAGE_MASK;
@@ -668,6 +695,25 @@ exynos_sysmmu_hw_enable(const struct exynos_sysmmu_hw *hw, uint64_t flpd_pa)
 	uint32_t ppn = 0u;
 	if (!exynos_sysmmu_pt_base_ppn(flpd_pa, &ppn)) {
 		return EINVAL;
+	}
+
+	if (hw->has_vcr) {
+		uint32_t vm = exynos_sysmmu_vm_off(hw);
+		uint32_t cfg = 0u;
+		if (hw->info.has_qos) {
+			cfg = EXYNOS_SYSMMU_CFG_QOS_OVERRIDE |
+			      ((hw->info.qos & 0xFu) << EXYNOS_SYSMMU_CFG_QOS_SHIFT);
+		}
+		exynos_sysmmu_hw_wr32(hw, vm + EXYNOS_SYSMMU_CTRL, EXYNOS_SYSMMU_CTRL_DISABLE);
+		exynos_sysmmu_hw_wr32(hw, EXYNOS_SYSMMU_INT_CLEAR, 0xFFFFFFFFu);
+		exynos_sysmmu_hw_wr32(hw, EXYNOS_SYSMMU_CFG, cfg);
+		exynos_sysmmu_hw_wr32(hw, EXYNOS_SYSMMU_CTRL,
+		    EXYNOS_SYSMMU_CTRL_ENABLE | EXYNOS_SYSMMU_CTRL_INT_ENABLE);
+		exynos_sysmmu_hw_wr32(hw, vm + EXYNOS_SYSMMU_PT_BASE_PPN, ppn);
+		exynos_sysmmu_hw_wr32(hw, vm + EXYNOS_SYSMMU_FLUSHTLB, EXYNOS_SYSMMU_FLUSH_ALL_CMD);
+		exynos_sysmmu_hw_wr32(hw, vm + EXYNOS_SYSMMU_CTRL, EXYNOS_SYSMMU_CTRL_ENABLE);
+		exynos_sysmmu_hw_wr32(hw, vm + EXYNOS_SYSMMU_FLUSHTLB, EXYNOS_SYSMMU_FLUSH_ALL_CMD);
+		return 0;
 	}
 
 	/* Block incoming bus transactions while reprogramming PT_BASE_PPN */
@@ -699,6 +745,13 @@ exynos_sysmmu_hw_disable(const struct exynos_sysmmu_hw *hw)
 {
 	if (hw == NULL || hw->io == NULL || hw->io->rd32 == NULL || hw->io->wr32 == NULL) {
 		return EINVAL;
+	}
+	if (hw->has_vcr) {
+		uint32_t vm = exynos_sysmmu_vm_off(hw);
+		exynos_sysmmu_hw_wr32(hw, vm + EXYNOS_SYSMMU_CTRL, EXYNOS_SYSMMU_CTRL_DISABLE);
+		exynos_sysmmu_hw_wr32(hw, vm + EXYNOS_SYSMMU_FLUSHTLB, EXYNOS_SYSMMU_FLUSH_ALL_CMD);
+		exynos_sysmmu_hw_wr32(hw, EXYNOS_SYSMMU_CTRL, EXYNOS_SYSMMU_CTRL_DISABLE);
+		return 0;
 	}
 	uint32_t ctrl = exynos_sysmmu_hw_rd32(hw, EXYNOS_SYSMMU_CTRL);
 	exynos_sysmmu_hw_wr32(hw, EXYNOS_SYSMMU_CTRL, ctrl | EXYNOS_SYSMMU_CTRL_BLOCK);

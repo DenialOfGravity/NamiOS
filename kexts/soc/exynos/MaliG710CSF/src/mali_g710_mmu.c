@@ -321,6 +321,8 @@ mali_map_at_prot(uint64_t iova, const uint64_t *pages, uint32_t npages, uint32_t
 	uint64_t attrs = ((permissions & 2u) != 0u) ? MALI_PTE_RW : MALI_PTE_RO;
 	/* Always executable (no MALI_PTE_NX) for Valhall shader BOs; cached outer-shareable. */
 	attrs |= MALI_PTE_SH_OS | ((uint64_t)MALI_ATTR_CACHED << 2);
+	/* Opt-in SLC PBHA tag (bits [62:59]) ONLY for user AS1 cached pages when malislc=1 enabled it. */
+	attrs |= __atomic_load_n(&g_mali.slc_pbha_pte, __ATOMIC_ACQUIRE);
 
 	nami_kpi_mtx_lock(g_mali.mmu_lock);
 	if (g_mali.as1_root == NULL) {

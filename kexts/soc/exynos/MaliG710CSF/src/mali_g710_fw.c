@@ -429,12 +429,18 @@ mali_mcu_boot_and_glb_setup_locked(void)
 	}
 
 	/*
-	 * 4. Configure shader core power-off hysteresis timer (default: 10 ms in 1024-tick
-	 *    units at 24.576 MHz system timestamp, leaving shader power management to the MCU).
+	 * 4. Configure shader core power-off hysteresis timer in 1024-tick units at
+	 *    24.576 MHz system timestamp (leaving shader power management to the MCU).
+	 *    Honor DT `firmware_idle_hysteresis_time_ms` (60 ms on GS201 so shader
+	 *    cores stay warm across 60/120 Hz frames instead of power-cycling every
+	 *    frame), clamped safely to 5..200 ms; overridable via `namimali_pwroff_us`.
 	 *    Optional boot-arg `namimali_hctl=1` powers tiler+shaders directly from host.
 	 */
 	uint32_t hctl = 0u;
 	uint32_t pwroff_us = 10000u;
+	if (g_mali.fdt.fw_idle_hyst_ms >= 5u && g_mali.fdt.fw_idle_hyst_ms <= 200u) {
+		pwroff_us = g_mali.fdt.fw_idle_hyst_ms * 1000u;
+	}
 	(void)PE_parse_boot_argn("namimali_hctl", &hctl, sizeof(hctl));
 	(void)PE_parse_boot_argn("namimali_pwroff_us", &pwroff_us, sizeof(pwroff_us));
 

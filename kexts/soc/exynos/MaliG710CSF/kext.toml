@@ -35,6 +35,7 @@ description = "ARM Mali-G710 MC10 CSF (Valhall v10) kernel GPU driver, CSF MCU r
 feature = "GPU Metal/CSF execution (Mali-G710 CSF)"
 sources = [
   "src/mali_g710_csf.c",
+  "src/mali_g710_dvfs.c",
   "src/mali_g710_mmu.c",
   "src/mali_g710_fw.c",
   "src/mali_g710_pool.c",

@@ -613,6 +613,7 @@ mali_submit_v2(const uint64_t *iova, const uint32_t *dwords, unsigned n,
 	mali_ring_doorbell(MALI_USER_DOORBELL);
 
 	nami_kpi_mtx_unlock(g_mali.gpu_lock);
+	mali_dvfs_note_submit();
 	return fence;
 }
 
@@ -759,7 +760,8 @@ mali_event_signal_on_fence(void *ev, uint64_t value, uint32_t fence)
 static int
 mali_g710_level_cap(unsigned max_lvl)
 {
-	__atomic_store_n(&g_mali.thermal_level_cap, (uint32_t)max_lvl, __ATOMIC_RELAXED);
+	__atomic_store_n(&g_mali.thermal_level_cap, (uint32_t)max_lvl, __ATOMIC_RELEASE);
+	mali_dvfs_thermal_cap_changed((uint32_t)max_lvl);
 	return 0;
 }
 
@@ -876,8 +878,9 @@ mali_scanout_wait_fence_soft(uint32_t fence, unsigned ms)
 
 static const struct nami_gpu_pm_ops g_mali_pm_ops = {
 	NAMI_OPS_INIT(NAMI_GPU_PM_OPS_ABI_VERSION, struct nami_gpu_pm_ops),
-	.level_cap = mali_g710_level_cap,
-	.pool_free = mali_pool_free,
+	.dcvs_boost = mali_dvfs_boost,
+	.level_cap  = mali_g710_level_cap,
+	.pool_free  = mali_pool_free,
 };
 
 static const struct nami_gpu_surface_ops g_mali_surface_ops = {
@@ -1011,7 +1014,7 @@ sysctl_mali_g710_info(__unused struct sysctl_oid *oidp, __unused void *arg1,
 		    "gpu_stat=0x%x mcu_stat=0x%x fw_ready=%u mcu_ready=%u "
 		    "heap_ctx=0x%llx heap_first=0x%llx heap_desc=0x%llx "
 		    "submits=%llu fence_done=%u irqs=%llu faults=%llu "
-		    "pool_mb=%llu/%llu tcap=%u",
+		    "pool_mb=%llu/%llu freq=%u/%ukhz tcap=%u",
 		    mali_g710_state_name(p->state),
 		    mali_g710_product_name(&p->id),
 		    p->gpu_id,
@@ -1038,7 +1041,8 @@ sysctl_mali_g710_info(__unused struct sysctl_oid *oidp, __unused void *arg1,
 		    (unsigned long long)g_mali.heap_desc_va,
 		    (unsigned long long)subs, fdone,
 		    (unsigned long long)irqs, (unsigned long long)faults,
-		    (unsigned long long)pool_used_mb, (unsigned long long)pool_cap_mb, cap);
+		    (unsigned long long)pool_used_mb, (unsigned long long)pool_cap_mb,
+		    mali_dvfs_cur_g3d_khz(), mali_dvfs_cur_g3dl2_khz(), cap);
 	} else {
 		len = snprintf(buf, sizeof(buf),
 		    "state=%s gpu_pa=0x%llx pd_g3d=0x%x(on=%u) pd_emb=0x%x(on=%u) "
@@ -1212,6 +1216,7 @@ mali_g710_startup(void)
 	(void)nami_gpu_surface_register(&g_mali_surface_ops);
 	(void)nami_gpu_scanout_register(&g_mali_scanout_ops);
 	(void)nami_gpu_accel_register(&g_mali_accel_ops);
+	mali_dvfs_init();
 	(void)mali_fw_start_loader();
 	printf("NAMI MALI-G710: ops registered & deferred loader started\n");
 

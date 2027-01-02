@@ -44,8 +44,23 @@ extern "C" {
 #define NAMI_DISP_MOD_NV_BLOCK   (1u << 3)  /* NVIDIA block-linear scanout */
 #define NAMI_DISP_MOD_ARM_AFRC   (1u << 4)  /* ARM Fixed-Rate Compression scanout */
 #define NAMI_DISP_MOD_AMD_DCC    (1u << 5)  /* AMD Delta Color Compression scanout (Exynos Xclipse/RDNA) */
+#define NAMI_DISP_MOD_COMPRESSED (NAMI_DISP_MOD_QCOM_UBWC | NAMI_DISP_MOD_ARM_AFBC | \
+                                  NAMI_DISP_MOD_NV_BLOCK | NAMI_DISP_MOD_ARM_AFRC | \
+                                  NAMI_DISP_MOD_AMD_DCC)
+#define NAMI_DISP_MOD_ALL        (NAMI_DISP_MOD_LINEAR | NAMI_DISP_MOD_COMPRESSED)
 
 #define NAMI_DISP_NAME_MAX       64
+
+/* Scanout geometry baselines & refresh-rate list limits (DSP-24). */
+#define NAMI_DISPLAY_SLOT_LEN_LINEAR_MIN  0xab8000ULL  /* 4608 x 2436, 16 KiB pages */
+#define NAMI_DISPLAY_SLOT_LEN_COMP_MIN    0xc00000ULL  /* 390 pt UBWC baseline */
+#define NAMI_DISPLAY_MAX_REFRESH_RATES    8u
+
+struct nami_display_refresh_list {
+	uint32_t count;
+	uint32_t rates[NAMI_DISPLAY_MAX_REFRESH_RATES];     /* sorted ascending Hz, unique */
+	uint64_t period_ns[NAMI_DISPLAY_MAX_REFRESH_RATES]; /* nominal period (ns) per rate */
+};
 
 #define NAMI_DISPLAY_CAPS_ABI_VERSION    1u
 #define NAMI_DPU_OPS_ABI_VERSION         1u
@@ -156,9 +171,30 @@ uint32_t nami_display_supported_mods(void);
 uint32_t nami_display_enabled_mods(void);
 bool     nami_display_mod_enabled(uint32_t mod);
 int      nami_display_mod_set(uint32_t mod, bool on);
+int      nami_display_mods_set_mask(uint32_t mask);
 
-/* DPU backend registration & warm linear framebuffer fallback (SYS-26). */
+/* Geometry, stride, scanout slot sizing, and refresh-rate list helpers (DSP-24). */
+uint32_t nami_display_calc_gpu_rowbytes(uint32_t width, uint32_t row_align);
+uint64_t nami_display_calc_slot_len(uint32_t panel_w, uint32_t panel_h,
+                                    uint32_t logical_w, uint32_t logical_h,
+                                    uint32_t row_align, uint32_t supported_mods,
+                                    bool compress_enabled);
+uint64_t nami_display_hz_to_period_ns(uint32_t hz);
+uint32_t nami_display_hz_to_period_us(uint32_t hz);
+uint32_t nami_display_hz_to_period_ms(uint32_t hz);
+void     nami_display_build_refresh_list(const struct nami_panel_mode *modes, uint32_t nmodes,
+                                         uint32_t cap_max_hz, uint32_t board_hz,
+                                         struct nami_display_refresh_list *out);
+bool     nami_display_refresh_list_contains(const struct nami_display_refresh_list *list, uint32_t hz);
+uint32_t nami_display_refresh_list_max(const struct nami_display_refresh_list *list);
+uint64_t nami_display_refresh_list_period_ns(const struct nami_display_refresh_list *list, uint32_t hz);
+uint32_t nami_display_refresh_list_pick(const struct nami_display_refresh_list *list,
+                                        uint32_t requested_hz, bool has_request);
+
+/* DPU backend registration & warm linear framebuffer fallback (SYS-26, DSP-24). */
 int         nami_dpu_register(const struct nami_dpu_ops *ops, void *ctx);
+int         nami_dpu_register_fallback(const struct nami_dpu_ops *ops, void *ctx);
+bool        nami_dpu_has_hardware_driver(void);
 void        nami_dpu_warm_fb_configure(void *fb_kva, uint64_t fb_pa,
                                        uint32_t width, uint32_t height, uint32_t stride);
 bool        nami_dpu_is_fallback(void);

@@ -120,7 +120,7 @@ fbgpu_cpu_target(uint64_t *pa, uint64_t front)
 static void fbgpu_cpu_show(void) { FBGPU_VOID(cpu_show, cpu_show()); }
 static void fbgpu_stats_publish(void) { FBGPU_VOID(stats_publish, stats_publish()); }
 
-#define SWEET_FB_GPU_ROWBYTES           4352    /* the 2D engine writes 64-byte multiples */
+/* DSP-24: GPU row stride is computed dynamically from panel width and DPU/GPU alignment. */
 
 #if defined(SWEET)
 #include <IOKit/IOService.h>
@@ -315,7 +315,7 @@ enum { SWEET_PO_DRAWN = 0, SWEET_PO_MDPBUSY, SWEET_PO_UBWC, SWEET_PO_KEEP, SWEET
 static uint32_t sweet_po_st[SWEET_PO_N];        /* 1260: present outcomes this 5 s */
 static uint32_t sweet_po_masks[16];             /* 1260: layer masks of the presented swaps this 5 s */
 static const char *const sweet_po_name[SWEET_PO_N] = { "drawn", "mdp-test", "ubwc", "kept", "not-fitted" };
-uint32_t sweet_fb_hz = 90;
+uint32_t sweet_fb_hz = 60;
 static uint32_t sweet_vphase_ticks;
 static uint64_t sweet_vphase_late_abs, sweet_vphase_late_max;
 #define SWEET_VSYNC_CRIT        0x1
@@ -463,10 +463,18 @@ public:
 	uint8_t      *fPresentRec;    /* 0149: the present thread's copy of the swap record */
 	uint64_t      fPendingAbs;    /* 0943: when fPending was swapped */
 	uint64_t      fPresentRecAbs; /* 0943: ... and fPresentRec */
-	uint32_t      fHz;            /* 0943: panel refresh, 60 or 90 */
-	uint32_t      fHwHz;          /* DSP-02: last panel/tear-check Hz (ABL boots at 60) */
+	uint32_t      fHz;            /* panel refresh rate in Hz (from fRefreshList) */
+	uint32_t      fHwHz;          /* last panel/tear-check Hz (ABL boots at 60) */
+	uint32_t      fMaxHz;         /* peak panel refresh rate from fRefreshList */
+	bool          fOwnsDpuReg;    /* true if AppleCLCD installed fallback nami_dpu_ops */
+	struct nami_display_refresh_list fRefreshList;
 	uint32_t      fBaseTearVsync; /* DSP-02: ABL 60 Hz INTF_TEAR_SYNC_VSYNC count */
 	bool          measureFcPeriod(uint32_t edges); /* DSP-02: sample INTF1 frame period */
+	uint32_t      gpuRowAlign(void) const;
+	uint32_t      gpuRowBytes(void) const;
+	uint64_t      nominalPeriodNs(uint32_t hz = 0) const;
+	uint32_t      nominalPeriodUs(uint32_t hz = 0) const;
+	void          initRefreshRates(void);
 	IOLock       *fDsiLock;       /* 0943: one DSI command at a time (brightness, refresh rate) */
 	struct { const void *s; uint32_t id, seed; } fSeen[8];  /* 0943: surfaces' seeds at their last present */
 	uint32_t      fSeenNext;
@@ -1403,7 +1411,7 @@ AppleCLCD::blLoop(void *arg)
 		IOLockLock(fb->fBlLock);
 		if (fb->fSlpWant == fb->fSlpHave) {
 			uint64_t dl;
-			clock_interval_to_deadline(fb->fHz == 90 ? 11 : 16, kMillisecondScale, &dl);
+			clock_interval_to_deadline(nami_display_hz_to_period_ms(fb->fHz), kMillisecondScale, &dl);
 			while (fb->fSlpWant == fb->fSlpHave) {
 				if (IOLockSleepDeadline(fb->fBlLock, &fb->fBlReq, dl, THREAD_UNINT) == THREAD_TIMED_OUT) {
 					break;
@@ -2220,6 +2228,57 @@ sweet_dpu_send_dsi_cmd(void *ctx, const struct nami_dsi_cmd *cmd)
 	return sweet_dsi_host_send(ctx, cmd) ? 0 : EIO;
 }
 
+uint32_t
+AppleCLCD::gpuRowAlign(void) const
+{
+	uint32_t align = fHwInfo.scanout_align ? fHwInfo.scanout_align : 64u;
+	struct nami_display_caps dcaps;
+	if (nami_display_caps_get(&dcaps) && dcaps.scanout_align > align) {
+		align = dcaps.scanout_align;
+	}
+	struct nami_gpu_caps gcaps;
+	if (nami_gpu_caps_get(&gcaps) && gcaps.min_linear_texture_alignment > align) {
+		align = gcaps.min_linear_texture_alignment;
+	}
+	return align;
+}
+
+uint32_t
+AppleCLCD::gpuRowBytes(void) const
+{
+	return nami_display_calc_gpu_rowbytes(fWidth, gpuRowAlign());
+}
+
+uint64_t
+AppleCLCD::nominalPeriodNs(uint32_t hz) const
+{
+	uint32_t rate = hz != 0u ? hz : (fHz != 0u ? fHz : 60u);
+	return nami_display_refresh_list_period_ns(&fRefreshList, rate);
+}
+
+uint32_t
+AppleCLCD::nominalPeriodUs(uint32_t hz) const
+{
+	uint64_t ns = nominalPeriodNs(hz);
+	return (uint32_t)((ns + 500ULL) / 1000ULL);
+}
+
+void
+AppleCLCD::initRefreshRates(void)
+{
+	struct nami_panel_mode modes[NAMI_PANEL_MAX_MODES];
+	uint32_t nmodes = nami_panel_get_modes(modes, NAMI_PANEL_MAX_MODES);
+	uint32_t cap_max_hz = 0u;
+	struct nami_display_caps dcaps;
+	if (nami_display_caps_get(&dcaps)) {
+		cap_max_hz = dcaps.max_refresh_hz;
+	}
+	uint32_t board_hz = 0u;
+	(void)nami_board_prop_u32("display-refresh-hz", &board_hz);
+	nami_display_build_refresh_list(modes, nmodes, cap_max_hz, board_hz, &fRefreshList);
+	fMaxHz = nami_display_refresh_list_max(&fRefreshList);
+}
+
 static bool
 sweet_dpu_get_caps(void *ctx, struct nami_display_caps *out)
 {
@@ -2235,14 +2294,19 @@ sweet_dpu_get_caps(void *ctx, struct nami_display_caps *out)
 	out->panel_height     = fb->fHeight;
 	out->logical_width    = fb->fLogicalW;
 	out->logical_height   = fb->fLogicalH;
-	out->max_refresh_hz   = fb->fHz;
+	out->max_refresh_hz   = fb->fMaxHz ? fb->fMaxHz : (fb->fHz ? fb->fHz : 60u);
 	uint32_t hw_mods      = fb->fHwInfo.caps_mods | NAMI_DISP_MOD_LINEAR;
+	uint32_t en_mods      = (nami_display_enabled_mods() & hw_mods) | NAMI_DISP_MOD_LINEAR;
+	if ((hw_mods & NAMI_DISP_MOD_QCOM_UBWC) != 0 && nami_rt_param_get(NAMI_RT_UBWC_DISP) != 0) {
+		en_mods |= NAMI_DISP_MOD_QCOM_UBWC;
+	}
 	out->supported_mods   = hw_mods;
-	out->enabled_mods     = NAMI_DISP_MOD_LINEAR |
-	    (nami_rt_param_get(NAMI_RT_UBWC_DISP) ? (hw_mods & ~NAMI_DISP_MOD_LINEAR) : 0u);
+	out->enabled_mods     = en_mods;
 	out->scanout_max_pa   = fb->fHwInfo.scanout_max_pa;
-	out->scanout_slot_len = (nami_surface_scan_mod_boot() != 0) ? SWEET_SCAN_SLOT_LEN_UBWC : SWEET_SCAN_SLOT_LEN;
 	out->scanout_align    = fb->fHwInfo.scanout_align ? fb->fHwInfo.scanout_align : 64u;
+	out->scanout_slot_len = nami_display_calc_slot_len(
+	    fb->fWidth, fb->fHeight, fb->fLogicalW, fb->fLogicalH,
+	    out->scanout_align, hw_mods, nami_surface_scan_mod_boot() != 0);
 	out->scanout_carve_pa = fb->fHwInfo.scanout_carve_pa;
 	return true;
 }
@@ -2354,12 +2418,13 @@ AppleCLCD::start(IOService *provider)
 	}
 	fLock = IOLockAlloc();
 	fClients = OSArray::withCapacity(4);
-	/* With the GPU (sweetgpu=1) the panel later switches to 4352-byte rows: map that much. */
+	/* With the GPU (sweetgpu=1) the panel later switches to GPU-aligned rows: map that much. */
 	int gpu = 0;
 	PE_parse_boot_argn("sweetgpu", &gpu, sizeof(gpu));
 	fWantGPU = gpu != 0;
-	/* SYS-60: the GPU's wider rows need the display's stride register */
-	uint32_t mapRowBytes = fHasHwDpu && gpu && fRowBytes < SWEET_FB_GPU_ROWBYTES ? SWEET_FB_GPU_ROWBYTES : fRowBytes;
+	/* SYS-60 / DSP-24: the GPU's aligned rows need the display's stride register */
+	uint32_t gpuRow = gpuRowBytes();
+	uint32_t mapRowBytes = fHasHwDpu && gpu && fRowBytes < gpuRow ? gpuRow : fRowBytes;
 	fSurface = (NamiSurface *)nami_surface_create_physical(fPhys, fWidth, fHeight, mapRowBytes, SWEET_FB_FORMAT_BGRA);
 	fPixels = fSurface != NULL ? nami_surface_kernel_address(fSurface) : 0;
 	fWorkLoop = IOWorkLoop::workLoop();
@@ -2374,9 +2439,9 @@ AppleCLCD::start(IOService *provider)
 		IOLog("SWEET FB: no vsync timer\n");
 		return false;
 	}
-	uint32_t hz = 90;
-	PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
-	fFlushTicks = (hz == 0 || hz >= 60) ? 1 : 60 / hz;
+	uint32_t hz = 0;
+	bool hasHzArg = PE_parse_boot_argn("sweetfb_hz", &hz, sizeof(hz));
+	fFlushTicks = (!hasHzArg || hz == 0 || hz >= 60) ? 1 : 60 / hz;
 	/* 0943: sweetfb_hz=90 also runs the panel and the ticks at 90 Hz (the DCS command goes out below) */
 	PE_parse_boot_argn("sweetfbx", &sweet_fbx, sizeof(sweet_fbx));
 	PE_parse_boot_argn("sweetpace", &sweet_pace, sizeof(sweet_pace));      /* 0977 */
@@ -2427,10 +2492,11 @@ AppleCLCD::start(IOService *provider)
 		    sweet_pace, sweet_pace_min, fPaceTimer ? "" : " (no pace timer)");
 	}
 	fHwHz = 60;
-	fHz = hz == 90 ? 90 : 60;
+	fHz = 60;
+	fMaxHz = 60;
 	sweet_fb_hz = fHz;     /* 1060 */
 	fDsiLock = IOLockAlloc();
-	fVsync->setTimeoutUS(fHz == 90 ? 11111 : SWEET_FB_VSYNC_US);
+	fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
 	/*
 	 * 0149: panel copies on their own thread. On the vsync tick a GPU present waited ~30 ms behind the render
 	 * server's GPU jobs, delaying the next vsync notification and capping the panel at ~18 updates/s.
@@ -2457,7 +2523,7 @@ AppleCLCD::start(IOService *provider)
 	 * ("-[__NSCFNumber objectForKey:]: unrecognized selector") whenever Camera.app's preview started.
 	 */
 	OSDictionary *align = OSDictionary::withCapacity(1);
-	OSNumber *linear = OSNumber::withNumber(64ULL, 32);
+	OSNumber *linear = OSNumber::withNumber((uint64_t)gpuRowAlign(), 32);
 	if (align != NULL && linear != NULL) {
 		align->setObject("PlaneBaseAlignmentLinear", linear);
 		setProperty("DisplayPipePlaneBaseAlignment", align);
@@ -2525,6 +2591,11 @@ AppleCLCD::start(IOService *provider)
 			    nami_panel_registered_count());
 		}
 	}
+	/* DSP-24: build supported refresh-rate list from panel modes, DPU caps, and board config. */
+	initRefreshRates();
+	fHz = nami_display_refresh_list_pick(&fRefreshList, hz, hasHzArg);
+	sweet_fb_hz = fHz;
+	fVsync->setTimeoutUS(nominalPeriodUs());
 	if (blStart()) {
 		uint32_t blOn = 0;
 		PE_parse_boot_argn("sweetbl", &blOn, sizeof(blOn));
@@ -2556,11 +2627,11 @@ AppleCLCD::start(IOService *provider)
 		}
 		OSSafeReleaseNULL(bl);
 	}
-	if (fHz == 90 && !setHz(90, true)) {
-		IOLog("SWEET FB: sweetfb_hz=90: no 90 Hz switch: 60 Hz\n");
-		fHz = 60;
-		sweet_fb_hz = 60;      /* 1060 */
-		fVsync->setTimeoutUS(SWEET_FB_VSYNC_US);
+	if (fHz != fHwHz && !setHz(fHz, true)) {
+		IOLog("SWEET FB: sweetfb_hz=%u: no %u Hz switch: %u Hz\n", fHz, fHz, fHwHz);
+		fHz = fHwHz;
+		sweet_fb_hz = fHz;      /* 1060 */
+		fVsync->setTimeoutUS(nominalPeriodUs());
 	}
 	if (fHasHwDpu && fFcPeriod == 0) {
 		(void)measureFcPeriod(16);
@@ -2576,15 +2647,18 @@ AppleCLCD::start(IOService *provider)
 		} else if (fFcPeriod != 0) {
 			absolutetime_to_nanoseconds(fFcPeriod, &rns);
 		} else {
-			rns = fHz == 90 ? 11111111ULL : SWEET_FB_VSYNC_US * 1000ULL;
+			rns = nominalPeriodNs();
 		}
 		publishRefresh(rns);
 	}
 	sweet_fb_instance = this;
 	PE_parse_boot_argn("sweetwakefix", &sweet_wakefix, sizeof(sweet_wakefix));  /* 1264 */
 	if (fHasHwDpu) {
-		/* SYS-22 / SYS-26 / SYS-44 / SYS-79c: register DPU backend + scanout policy before reserving slots. */
-		nami_dpu_register(&sweet_fb_dpu_ops, this);
+		/*
+		 * SYS-22 / SYS-26 / SYS-44 / SYS-79c / DSP-24: register shell DPU wrapper only as fallback
+		 * so a hardware DPU kext that registered earlier (e.g. ExynosDisplayDECON) keeps its ops & caps.
+		 */
+		fOwnsDpuReg = (nami_dpu_register_fallback(&sweet_fb_dpu_ops, this) == 0);
 		nami_surface_scan_reserve();    /* 0979: the scanout slots' memory before userland (sweetscanout) */
 		{
 			uint32_t sc = 0;
@@ -2657,7 +2731,7 @@ AppleCLCD::resumeVsyncAction(OSObject *target, void *arg0 __unused, void *arg1 _
 	AppleCLCD *fb = (AppleCLCD *)target;
 	if (fb != NULL && fb->fVsync != NULL && !fb->fPowerOff) {
 		fb->fNextVsync = 0;
-		fb->fVsync->setTimeoutUS(fb->fHz == 90 ? 11111 : SWEET_FB_VSYNC_US);
+		fb->fVsync->setTimeoutUS(fb->nominalPeriodUs());
 	}
 	return kIOReturnSuccess;
 }
@@ -2691,7 +2765,7 @@ AppleCLCD::vidleResumeAction(OSObject *target, void *arg0 __unused, void *arg1 _
 	if (idle) {
 		(void)nami_rt_param_add(NAMI_RT_VSYNC_IDLE_RESUMES, 1);
 		fb->fNextVsync = 0;
-		fb->fVsync->setTimeoutUS(fb->fHz == 90 ? 11111 : SWEET_FB_VSYNC_US);
+		fb->fVsync->setTimeoutUS(fb->nominalPeriodUs());
 	}
 	return kIOReturnSuccess;
 }
@@ -2717,7 +2791,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 			fb->fFadeStep = step + 1;
 		}
 		if (step < 6) {
-			sender->setTimeoutUS(fb->fHz == 90 ? 11111 : SWEET_FB_VSYNC_US);
+			sender->setTimeoutUS(fb->nominalPeriodUs());
 		} else {
 			fb->fVsyncPaused = true;
 			nami_stall_idle(SWEET_STALL_FB, "fb:paused (display off)");   /* 1311 */
@@ -2764,7 +2838,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 	 * ~40 Hz with jitter, and backboardd paces its frames on it.
 	 */
 	if (fb->fVsyncAbs == 0) {
-		nanoseconds_to_absolutetime(fb->fHz == 90 ? 11111111ULL : SWEET_FB_VSYNC_US * 1000ULL, &fb->fVsyncAbs);
+		nanoseconds_to_absolutetime(fb->nominalPeriodNs(), &fb->fVsyncAbs);
 		fb->fNextVsync = now;
 	}
 	if (sweet_vsyncphase != 0 && fb->fPhasePeriodAbs != 0) {
@@ -3820,7 +3894,7 @@ AppleCLCD::publishModes(void)
 	 * Darwin 26/27 requires binary ElementData (80 B timing, 32 B color), IsPreferred = true,
 	 * DisplayAttributes, and full IOMFBDisplayRefresh alongside the dictionary attributes.
 	 */
-	const uint32_t hz = fHz ? fHz : 90u;
+	const uint32_t hz = fHz ? fHz : (fMaxHz ? fMaxHz : 60u);
 	const uint32_t hSync = 32, hBack = 42, hFront = 8, vSync = 8, vBack = 42, vFront = 32;
 	const uint32_t hTotal = fLogicalW + hSync + hBack + hFront;
 	const uint32_t vTotal = fLogicalH + vSync + vBack + vFront;
@@ -3828,8 +3902,8 @@ AppleCLCD::publishModes(void)
 	if (periodNs == 0 && fFcPeriod != 0) {
 		absolutetime_to_nanoseconds(fFcPeriod, &periodNs);
 	}
-	if (periodNs < 5000000ULL || periodNs > 50000000ULL) {
-		periodNs = hz == 90 ? 11111111ULL : NSEC_PER_SEC / hz;
+	if (periodNs < 2000000ULL || periodNs > 50000000ULL) {
+		periodNs = nominalPeriodNs(hz);
 	}
 	const uint32_t frameRate = (uint32_t)(((NSEC_PER_SEC << 16) + periodNs / 2) / periodNs);
 	const uint64_t pixelClock = ((uint64_t)hTotal * vTotal * NSEC_PER_SEC + periodNs / 2) / periodNs;
@@ -4046,7 +4120,7 @@ AppleCLCD::vsyncCmd(const char *q, const char *end)
 			absolutetime_to_nanoseconds(fFcPeriod, &ns);
 		}
 		if (ns == 0) {
-			ns = fHz == 90 ? 11111111ULL : SWEET_FB_VSYNC_US * 1000ULL;
+			ns = nominalPeriodNs();
 		}
 		publishRefresh(ns);
 		return;
@@ -4103,7 +4177,7 @@ AppleCLCD::vsyncLock(int on)
 	sweet_vlock = on ? 1 : 0;
 	IOLockUnlock(fLock);
 	if (on && !was) {
-		publishRefresh(ns != 0 ? ns : (fHz == 90 ? 11111111ULL : SWEET_FB_VSYNC_US * 1000ULL));
+		publishRefresh(ns != 0 ? ns : nominalPeriodNs());
 	} else if (!on && was && sweet_vlock_published && sweet_fb_refresh == 0) {
 		removeProperty("IOMFBDisplayRefresh");
 		fRefreshNs = 0;
@@ -4152,12 +4226,12 @@ AppleCLCD::vsyncPhaseNext(uint64_t now)
 		den = 1;
 	} else {
 		num = NSEC_PER_SEC;
-		den = fHz == 90 ? 90 : 60;
+		den = fHz ? fHz : 60u;
 	}
 	uint64_t per = num / den;
 	if (per < 1000000 || per > 100000000) {         /* outside 10..1000 Hz: the nominal panel rate */
 		num = NSEC_PER_SEC;
-		den = fHz == 90 ? 90 : 60;
+		den = fHz ? fHz : 60u;
 		per = num / den;
 	}
 	pns = ((uint64_t)sweet_vsyncphase * 1000) % per;
@@ -4296,7 +4370,7 @@ AppleCLCD::measureFcPeriod(uint32_t edges)
 	if (!fHasHwDpu || edges == 0 || fPowerOff || (nami_fb_hw_autorefresh_get() & (1u << 31)) == 0) {
 		return false;
 	}
-	uint64_t nomNs = fHz == 90 ? 11111111ULL : SWEET_FB_VSYNC_US * 1000ULL;
+	uint64_t nomNs = nominalPeriodNs();
 	uint64_t nomAbs = 0, maxWait = 0;
 	nanoseconds_to_absolutetime(nomNs, &nomAbs);
 	nanoseconds_to_absolutetime(nomNs * (edges + 8), &maxWait);
@@ -4391,6 +4465,10 @@ AppleCLCD::setHz(uint32_t hz, bool tc)
 	if (!fHasHwDpu || !fHwInfo.has_dsi_cmd || fPanel == NULL || fPanel->set_refresh_hz == NULL) {
 		return false;
 	}
+	if (fRefreshList.count > 0 && !nami_display_refresh_list_contains(&fRefreshList, hz)) {
+		IOLog("SWEET FB: hz %u not in supported refresh list\n", hz);
+		return false;
+	}
 	if (!fDsiReady) {
 		if (!nami_fb_hw_dsi_init(NULL, NULL, NULL)) {
 			IOLog("SWEET FB: display backend DSI init failed\n");
@@ -4407,7 +4485,7 @@ AppleCLCD::setHz(uint32_t hz, bool tc)
 	nami_sensors_display(fSlpHave ? 0 : 1, fSlpHave ? 0 : fBlWant, hz);
 	uint32_t old = fHwHz ? fHwHz : fHz;
 	uint64_t period;
-	nanoseconds_to_absolutetime(hz == 90 ? 11111111ULL : SWEET_FB_VSYNC_US * 1000ULL, &period);
+	nanoseconds_to_absolutetime(nominalPeriodNs(hz), &period);
 	if (fLock != NULL) {
 		IOLockLock(fLock);
 	}
@@ -4430,7 +4508,7 @@ AppleCLCD::setHz(uint32_t hz, bool tc)
 		(void)measureFcPeriod(16);
 	}
 	if (sweet_fb_instance != NULL) {
-		if (fHasHwDpu) {
+		if (fHasHwDpu && fOwnsDpuReg) {
 			struct nami_display_caps dcaps;
 			if (sweet_dpu_get_caps(this, &dcaps)) {
 				nami_display_caps_register(&dcaps);
@@ -4446,7 +4524,7 @@ AppleCLCD::setHz(uint32_t hz, bool tc)
 			} else if (fFcPeriod != 0) {
 				absolutetime_to_nanoseconds(fFcPeriod, &rns);
 			} else {
-				rns = hz == 90 ? 11111111ULL : SWEET_FB_VSYNC_US * 1000ULL;
+				rns = nominalPeriodNs(hz);
 			}
 			publishRefresh(rns);
 		}
@@ -4459,7 +4537,6 @@ AppleCLCD::setHz(uint32_t hz, bool tc)
  * All Qualcomm MDSS/DPU/SSPP/LM/CTL/INTF/DSPP/WB2/SMMU register logic lives in
  * pure-C `qcom/nami_mdss_fb.c` (QcomDisplayMDSS.kext) behind `core/nami_display.h`.
  */
-#define SWEET_MDP_TEST_LEN      0xab8000ULL     /* 4608 x 2436 in 16 KB pages */
 #define SWEET_SCAN_MAX_LAYERS   NAMI_FB_HW_MAX_LAYERS
 
 struct sweet_scan_ly {
@@ -4519,7 +4596,7 @@ sweet_fb_fill_pattern(uint64_t pa, uint32_t w, uint32_t h, uint32_t stride, uint
 		0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xffff0000, 0xff0000ff, 0xff000000,
 	};
 	uint64_t len = round_page((uint64_t)stride * h);
-	if (w == 0 || h == 0 || stride < w * 4 || len > SWEET_MDP_TEST_LEN) {
+	if (w == 0 || h == 0 || stride < w * 4 || len > sweet_surface_scan_len()) {
 		return false;
 	}
 	IOBufferMemoryDescriptor *ram = OSDynamicCast(IOBufferMemoryDescriptor, into);
@@ -7719,7 +7796,7 @@ sweet_scan_frame_latched(AppleCLCD *fb, uint64_t now, uint64_t swapAbs)
 {
 	uint64_t per = fb->fFcPeriod, ns;
 	if (per == 0) {
-		nanoseconds_to_absolutetime(fb->fHz == 90 ? 11111111ULL : 16666667ULL, &per);
+		nanoseconds_to_absolutetime(fb->nominalPeriodNs(), &per);
 	}
 	struct nami_rt_touch_state ts_st = {};
 	nami_rt_touch_state_get(&ts_st);
@@ -7860,7 +7937,7 @@ sweet_scan_step_locked(AppleCLCD *fb, uint64_t now)
 		if (__improbable(nami_rt_param_get(NAMI_RT_PACE_TRACE))) {
 			uint64_t per = fb->fFcPeriod;   /* 1113: as sweet_scan_frame_latched */
 			if (per == 0) {
-				nanoseconds_to_absolutetime(fb->fHz == 90 ? 11111111ULL : 16666667ULL, &per);
+				nanoseconds_to_absolutetime(fb->nominalPeriodNs(), &per);
 			}
 			sweet_pt_latch(sweet_scan.flipSwap, now, per);
 		}
@@ -7875,7 +7952,7 @@ sweet_scan_step_locked(AppleCLCD *fb, uint64_t now)
 		}
 		if (sweet_scan_adapt && !sweet_scan.tribuf) {
 			uint64_t per = fb->fFcPeriod;
-			if (per == 0) nanoseconds_to_absolutetime(fb->fHz == 90 ? 11111111ULL : 16666667ULL, &per);
+			if (per == 0) nanoseconds_to_absolutetime(fb->nominalPeriodNs(), &per);
 			bool miss = frames >= 2 || sweet_scan.laterN > 0 || (per != 0 && l > per + (per >> 2));
 			if (miss) {
 				sweet_scan.adaptActive = true;
@@ -8951,7 +9028,7 @@ AppleCLCD::fbCmd(const char *s, const char *end)
 		}
 		return;
 	}
-	IOLog("SWEET FB: poke p: fc | hz 60|90 [tc] | fbx HEX | mdp dump|smmu|test|scale|ca|restore | scanout 0|1 | pace N [MIN_US] | cm ...\n");
+	IOLog("SWEET FB: poke p: fc | hz HZ [tc] | fbx HEX | mdp dump|smmu|test|scale|ca|restore | scanout 0|1 | pace N [MIN_US] | cm ...\n");
 }
 
 extern "C" void sweet_fb_cmd(const char *s, const char *end);
@@ -9105,7 +9182,11 @@ AppleCLCD::cpuBuffer(uint64_t pa)
 	}
 	for (uint32_t i = 0; i < 2; i++) {
 		if (fCpuMap[i] == NULL) {
-			uint64_t len = round_page((uint64_t)SWEET_FB_GPU_ROWBYTES * fHeight);
+			uint32_t rowBytes = gpuRowBytes();
+			if (fRowBytes > rowBytes) {
+				rowBytes = fRowBytes;
+			}
+			uint64_t len = round_page((uint64_t)rowBytes * fHeight);
 			IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(pa, len, kIODirectionInOut);
 			fCpuMap[i] = md != NULL ? md->map(kIOMapWriteCombineCache) : NULL;
 			OSSafeReleaseNULL(md);
@@ -9977,7 +10058,7 @@ AppleCLCD::presentGPU(const uint8_t *rec)
 		return presentGPULayers(rec, mask);
 	}
 	if (s->pixelFormat != SWEET_FB_FORMAT_BGRA || s->elementWidth != 1 || s->elementHeight != 1 ||
-	    (s->bytesPerRow & 63) || s->width == 0 || s->height == 0 ||
+	    (s->bytesPerRow % gpuRowAlign()) != 0 || s->width == 0 || s->height == 0 ||
 	    (uint64_t)s->offset + (uint64_t)s->bytesPerRow * s->height > s->memory->getLength()) {
 		s->release();
 		return gpu_fallback(3, "surface format/size/pitch");
@@ -9997,10 +10078,15 @@ AppleCLCD::presentGPU(const uint8_t *rec)
 		return gpu_fallback(6, "GPU mapping failed");
 	}
 	if (!fGPU) {
+		uint32_t gpuStride = gpuRowBytes();
 		IOLockLock(fLock);
-		nami_fb_hw_panel_stride(SWEET_FB_GPU_ROWBYTES);
-		fRowBytes = SWEET_FB_GPU_ROWBYTES;
-		bzero((void *)fPixels, (size_t)fRowBytes * fHeight);
+		nami_fb_hw_panel_stride(gpuStride);
+		fRowBytes = gpuStride;
+		size_t clearBytes = (size_t)fRowBytes * fHeight;
+		if (fSurface != NULL && clearBytes > fSurface->allocSize) {
+			clearBytes = fSurface->allocSize;
+		}
+		bzero((void *)fPixels, clearBytes);
 		fGPU = true;
 		IOLockUnlock(fLock);
 		IOLog("SWEET FB: frames now scaled to fit by the GPU (panel stride %u)\n", fRowBytes);
@@ -10080,7 +10166,7 @@ AppleCLCD::presentGPULayers(const uint8_t *rec, uint32_t mask)
 		struct nami_gpu_layer *g = &ly[nl++];
 		bzero(g, sizeof(*g));
 		if (!isYuv && (s->pixelFormat != SWEET_FB_FORMAT_BGRA || s->elementWidth != 1 || s->elementHeight != 1 ||
-		    (s->bytesPerRow & 63) || s->width == 0 || s->height == 0 ||
+		    (s->bytesPerRow % gpuRowAlign()) != 0 || s->width == 0 || s->height == 0 ||
 		    (uint64_t)s->offset + (uint64_t)s->bytesPerRow * s->height > s->memory->getLength())) {
 			why = 11;
 			what = "layers: a surface's format/size/pitch";
@@ -10222,10 +10308,15 @@ AppleCLCD::presentGPULayers(const uint8_t *rec, uint32_t mask)
 	int rc = -1;
 	if (why == 0) {
 		if (!fGPU) {
+			uint32_t gpuStride = gpuRowBytes();
 			IOLockLock(fLock);
-			nami_fb_hw_panel_stride(SWEET_FB_GPU_ROWBYTES);
-			fRowBytes = SWEET_FB_GPU_ROWBYTES;
-			bzero((void *)fPixels, (size_t)fRowBytes * fHeight);
+			nami_fb_hw_panel_stride(gpuStride);
+			fRowBytes = gpuStride;
+			size_t clearBytes = (size_t)fRowBytes * fHeight;
+			if (fSurface != NULL && clearBytes > fSurface->allocSize) {
+				clearBytes = fSurface->allocSize;
+			}
+			bzero((void *)fPixels, clearBytes);
 			fGPU = true;
 			IOLockUnlock(fLock);
 			IOLog("SWEET FB: frames now scaled to fit by the GPU (panel stride %u)\n", fRowBytes);

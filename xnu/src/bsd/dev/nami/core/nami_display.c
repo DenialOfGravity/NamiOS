@@ -88,6 +88,8 @@ nami_disp_strlcat(char *dst, const char *src, size_t size)
 
 static const struct nami_display_ops *NAMI_ATOMIC_QUAL nami_disp_ops;
 static struct nami_display_caps nami_disp_caps_cur;
+static uint32_t nami_disp_mod_force_on;
+static uint32_t nami_disp_mod_force_off;
 static uint64_t NAMI_ATOMIC_QUAL nami_disp_frames_presented;
 
 /* --------------------------------------------------------------------------
@@ -315,6 +317,7 @@ struct nami_dpu_binding {
 static struct nami_dpu_binding nami_dpu_slots[2];
 static uint32_t nami_dpu_gen;
 static const struct nami_dpu_binding *NAMI_ATOMIC_QUAL nami_dpu_cur;
+static bool nami_dpu_cur_is_fallback;
 
 struct nami_surf_mod_binding {
 	const struct nami_surface_mod_ops *ops;
@@ -377,8 +380,10 @@ nami_dpu_warm_fb_configure(void *fb_kva, uint64_t fb_pa,
 	NAMI_DISP_UNLOCK();
 }
 
-static void
-nami_display_caps_store(const struct nami_display_caps *caps)
+static uint32_t nami_disp_sync_enabled_locked(const struct nami_display_caps *caps);
+
+static bool
+nami_display_caps_store_checked(const struct nami_display_caps *caps, bool from_fallback)
 {
 	struct nami_display_caps snap = *caps;
 	snap.driver_name[NAMI_DISP_NAME_MAX - 1] = '\0';
@@ -387,25 +392,34 @@ nami_display_caps_store(const struct nami_display_caps *caps)
 	snap.enabled_mods = (snap.enabled_mods & snap.supported_mods) | NAMI_DISP_MOD_LINEAR;
 
 	NAMI_DISP_LOCK();
-	if ((snap.supported_mods & NAMI_DISP_MOD_QCOM_UBWC) != 0 &&
-	    NAMI_ATOMIC_LOAD_ACQ(&sweet_ubwc_disp) != 0) {
-		snap.enabled_mods |= NAMI_DISP_MOD_QCOM_UBWC;
+	if (from_fallback && nami_dpu_cur != NULL && !nami_dpu_cur_is_fallback) {
+		NAMI_DISP_UNLOCK();
+		return false;
 	}
+	snap.enabled_mods = nami_disp_sync_enabled_locked(&snap);
 	nami_disp_caps_cur = snap;
 	NAMI_DISP_UNLOCK();
+	return true;
 }
 
-int
-nami_dpu_register(const struct nami_dpu_ops *ops, void *ctx)
+static void
+nami_display_caps_store(const struct nami_display_caps *caps)
 {
-	ops = NAMI_ABI_ADOPT("nami_dpu_ops", ops, NAMI_DPU_OPS_ABI_VERSION);
-	if (ops == NULL) {
-		return EINVAL;
-	}
+	(void)nami_display_caps_store_checked(caps, false);
+}
+
+static int
+nami_dpu_register_internal(const struct nami_dpu_ops *ops, void *ctx, bool is_fallback)
+{
 	NAMI_DISP_LOCK();
+	if (is_fallback && nami_dpu_cur != NULL && !nami_dpu_cur_is_fallback) {
+		NAMI_DISP_UNLOCK();
+		return EEXIST;
+	}
 	uint32_t slot = ++nami_dpu_gen & 1u;
 	nami_dpu_slots[slot].ops = ops;
 	nami_dpu_slots[slot].ctx = ctx;
+	nami_dpu_cur_is_fallback = is_fallback;
 	NAMI_ATOMIC_STORE_REL(&nami_dpu_cur, &nami_dpu_slots[slot]);
 	NAMI_DISP_UNLOCK();
 
@@ -417,13 +431,43 @@ nami_dpu_register(const struct nami_dpu_ops *ops, void *ctx)
 		    nami_abi_valid(&caps, caps.abi_version, caps.struct_size,
 		    NAMI_DISPLAY_CAPS_ABI_VERSION, (uint32_t)sizeof(caps),
 		    (uint32_t)__alignof__(caps))) {
-			nami_display_caps_store(&caps);
+			if (nami_display_caps_store_checked(&caps, is_fallback)) {
 #if defined(KERNEL) && !defined(NAMI_KEXT_BUILD)
-			nami_iface_record_ok("nami_display_caps", ops, __builtin_return_address(0));
+				nami_iface_record_ok("nami_display_caps", ops, __builtin_return_address(0));
 #endif
+			}
 		}
 	}
 	return 0;
+}
+
+int
+nami_dpu_register(const struct nami_dpu_ops *ops, void *ctx)
+{
+	ops = NAMI_ABI_ADOPT("nami_dpu_ops", ops, NAMI_DPU_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	return nami_dpu_register_internal(ops, ctx, false);
+}
+
+int
+nami_dpu_register_fallback(const struct nami_dpu_ops *ops, void *ctx)
+{
+	ops = NAMI_ABI_ADOPT("nami_dpu_ops", ops, NAMI_DPU_OPS_ABI_VERSION);
+	if (ops == NULL) {
+		return EINVAL;
+	}
+	return nami_dpu_register_internal(ops, ctx, true);
+}
+
+bool
+nami_dpu_has_hardware_driver(void)
+{
+	NAMI_DISP_LOCK();
+	bool hw = (nami_dpu_cur != NULL && !nami_dpu_cur_is_fallback);
+	NAMI_DISP_UNLOCK();
+	return hw;
 }
 
 bool
@@ -584,7 +628,9 @@ nami_dpu_get_caps(struct nami_display_caps *out)
 	if (b != NULL && b->ops != NULL && b->ops->get_caps != NULL && b->ops->get_caps(b->ctx, out)) {
 		out->valid = 1;
 		out->supported_mods |= NAMI_DISP_MOD_LINEAR;
-		out->enabled_mods = (out->enabled_mods & out->supported_mods) | NAMI_DISP_MOD_LINEAR;
+		NAMI_DISP_LOCK();
+		out->enabled_mods = nami_disp_sync_enabled_locked(out);
+		NAMI_DISP_UNLOCK();
 		return true;
 	}
 	if (nami_display_caps_get(out)) {
@@ -618,6 +664,9 @@ nami_disp_sync_enabled_locked(const struct nami_display_caps *caps)
 {
 	uint32_t sup = (caps->valid != 0) ? (caps->supported_mods | NAMI_DISP_MOD_LINEAR) : NAMI_DISP_MOD_LINEAR;
 	uint32_t en = (caps->valid != 0) ? ((caps->enabled_mods & sup) | NAMI_DISP_MOD_LINEAR) : NAMI_DISP_MOD_LINEAR;
+	en |= (nami_disp_mod_force_on & sup);
+	en &= ~(nami_disp_mod_force_off & NAMI_DISP_MOD_COMPRESSED);
+	en |= NAMI_DISP_MOD_LINEAR;
 	if ((sup & NAMI_DISP_MOD_QCOM_UBWC) != 0) {
 		if (NAMI_ATOMIC_LOAD_ACQ(&sweet_ubwc_disp) != 0) {
 			en |= NAMI_DISP_MOD_QCOM_UBWC;
@@ -710,7 +759,7 @@ nami_display_mod_enabled(uint32_t mod)
 int
 nami_display_mod_set(uint32_t mod, bool on)
 {
-	if (mod == 0 || (!on && (mod & NAMI_DISP_MOD_LINEAR) != 0)) {
+	if (mod == 0 || (mod & ~NAMI_DISP_MOD_ALL) != 0 || (!on && (mod & NAMI_DISP_MOD_LINEAR) != 0)) {
 		return EINVAL;
 	}
 	NAMI_DISP_LOCK();
@@ -720,6 +769,14 @@ nami_display_mod_set(uint32_t mod, bool on)
 	if (on && (sup & mod) != mod) {
 		NAMI_DISP_UNLOCK();
 		return ENOTSUP;
+	}
+	uint32_t comp_bits = mod & NAMI_DISP_MOD_COMPRESSED;
+	if (on) {
+		nami_disp_mod_force_on |= comp_bits;
+		nami_disp_mod_force_off &= ~comp_bits;
+	} else {
+		nami_disp_mod_force_off |= comp_bits;
+		nami_disp_mod_force_on &= ~comp_bits;
 	}
 	if (nami_disp_caps_cur.valid != 0) {
 		if (on) {
@@ -734,6 +791,235 @@ nami_display_mod_set(uint32_t mod, bool on)
 	}
 	NAMI_DISP_UNLOCK();
 	return 0;
+}
+
+int
+nami_display_mods_set_mask(uint32_t mask)
+{
+	uint32_t want = mask | NAMI_DISP_MOD_LINEAR;
+	if ((want & ~NAMI_DISP_MOD_ALL) != 0) {
+		return EINVAL;
+	}
+	NAMI_DISP_LOCK();
+	uint32_t sup = (nami_disp_caps_cur.valid != 0) ?
+	    (nami_disp_caps_cur.supported_mods | NAMI_DISP_MOD_LINEAR) :
+	    NAMI_DISP_MOD_LINEAR;
+	if ((want & ~sup) != 0) {
+		NAMI_DISP_UNLOCK();
+		return ENOTSUP;
+	}
+	uint32_t comp_sup = sup & NAMI_DISP_MOD_COMPRESSED;
+	nami_disp_mod_force_on = want & comp_sup;
+	nami_disp_mod_force_off = comp_sup & ~want;
+	if (nami_disp_caps_cur.valid != 0) {
+		nami_disp_caps_cur.enabled_mods = want;
+	}
+	if ((sup & NAMI_DISP_MOD_QCOM_UBWC) != 0) {
+		NAMI_ATOMIC_STORE_REL(&sweet_ubwc_disp,
+		    (want & NAMI_DISP_MOD_QCOM_UBWC) != 0 ? 1 : 0);
+	}
+	NAMI_DISP_UNLOCK();
+	return 0;
+}
+
+/* --------------------------------------------------------------------------
+ * Geometry, GPU row stride, scanout slot length, and refresh-rate list (DSP-24)
+ * -------------------------------------------------------------------------- */
+
+uint32_t
+nami_display_calc_gpu_rowbytes(uint32_t width, uint32_t row_align)
+{
+	if (width == 0u) {
+		return 0u;
+	}
+	uint32_t align = row_align != 0u ? row_align : 64u;
+	uint64_t raw = (uint64_t)width * 4ULL;
+	uint64_t aligned;
+	if ((align & (align - 1u)) == 0u) {
+		aligned = (raw + (uint64_t)align - 1ULL) & ~((uint64_t)align - 1ULL);
+	} else {
+		aligned = ((raw + (uint64_t)align - 1ULL) / (uint64_t)align) * (uint64_t)align;
+	}
+	if (aligned > 0xffffffffULL) {
+		return 0xffffffffu;
+	}
+	return (uint32_t)aligned;
+}
+
+uint64_t
+nami_display_calc_slot_len(uint32_t panel_w, uint32_t panel_h,
+    uint32_t logical_w, uint32_t logical_h,
+    uint32_t row_align, uint32_t supported_mods, bool compress_enabled)
+{
+	const uint64_t page_sz = 0x4000ULL;
+	bool want_comp = compress_enabled && ((supported_mods & NAMI_DISP_MOD_COMPRESSED) != 0u);
+	uint64_t base_min = want_comp ? NAMI_DISPLAY_SLOT_LEN_COMP_MIN : NAMI_DISPLAY_SLOT_LEN_LINEAR_MIN;
+	uint32_t w = panel_w > logical_w ? panel_w : logical_w;
+	uint32_t h = panel_h > logical_h ? panel_h : logical_h;
+	if (w == 0u || h == 0u) {
+		return base_min;
+	}
+	uint32_t align = row_align != 0u ? row_align : 64u;
+	uint64_t need;
+	if (want_comp) {
+		/*
+		 * Compressed scanout (UBWC/AFBC/AFRC/DCC): tile-aligned height (16-row macrotile /
+		 * superblock), >=256 B row pitch, plus metadata/header plane (>=128 KiB, or 16 B per
+		 * 16x16 superblock rounded to 4 KiB).
+		 */
+		uint32_t comp_align = align > 256u ? align : 256u;
+		uint64_t row = (uint64_t)nami_display_calc_gpu_rowbytes(w, comp_align);
+		uint64_t h_aligned = ((uint64_t)h + 15ULL) & ~15ULL;
+		uint64_t blocks = (((uint64_t)w + 15ULL) / 16ULL) * (((uint64_t)h + 15ULL) / 16ULL);
+		uint64_t meta = blocks * 16ULL;
+		if (meta < 0x20000ULL) {
+			meta = 0x20000ULL;
+		}
+		meta = (meta + 0xfffULL) & ~0xfffULL;
+		need = row * h_aligned + meta;
+	} else {
+		uint64_t row = (uint64_t)nami_display_calc_gpu_rowbytes(w, align);
+		need = row * (uint64_t)h;
+	}
+	need = (need + page_sz - 1ULL) & ~(page_sz - 1ULL);
+	return need > base_min ? need : base_min;
+}
+
+uint64_t
+nami_display_hz_to_period_ns(uint32_t hz)
+{
+	if (hz == 0u) {
+		hz = 60u;
+	}
+	return (1000000000ULL + (uint64_t)(hz / 2u)) / (uint64_t)hz;
+}
+
+uint32_t
+nami_display_hz_to_period_us(uint32_t hz)
+{
+	if (hz == 0u) {
+		hz = 60u;
+	}
+	return (uint32_t)((1000000ULL + (uint64_t)(hz / 2u)) / (uint64_t)hz);
+}
+
+uint32_t
+nami_display_hz_to_period_ms(uint32_t hz)
+{
+	if (hz == 0u) {
+		hz = 60u;
+	}
+	uint32_t ms = 1000u / hz;
+	return ms > 0u ? ms : 1u;
+}
+
+static void
+nami_disp_refresh_insert(struct nami_display_refresh_list *list, uint32_t hz, uint64_t period_ns)
+{
+	if (hz < 10u || hz > 480u) {
+		return;
+	}
+	uint64_t pns = period_ns != 0u ? period_ns : nami_display_hz_to_period_ns(hz);
+	for (uint32_t i = 0; i < list->count; i++) {
+		if (list->rates[i] == hz) {
+			if (period_ns != 0u) {
+				list->period_ns[i] = period_ns;
+			}
+			return;
+		}
+	}
+	if (list->count >= NAMI_DISPLAY_MAX_REFRESH_RATES) {
+		return;
+	}
+	uint32_t pos = list->count;
+	while (pos > 0u && list->rates[pos - 1u] > hz) {
+		list->rates[pos] = list->rates[pos - 1u];
+		list->period_ns[pos] = list->period_ns[pos - 1u];
+		pos--;
+	}
+	list->rates[pos] = hz;
+	list->period_ns[pos] = pns;
+	list->count++;
+}
+
+void
+nami_display_build_refresh_list(const struct nami_panel_mode *modes, uint32_t nmodes,
+    uint32_t cap_max_hz, uint32_t board_hz, struct nami_display_refresh_list *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	memset(out, 0, sizeof(*out));
+	if (modes != NULL) {
+		for (uint32_t i = 0; i < nmodes; i++) {
+			nami_disp_refresh_insert(out, modes[i].refresh_hz, modes[i].nominal_period_ns);
+		}
+	}
+	if (out->count == 0u) {
+		nami_disp_refresh_insert(out, 60u, 0u);
+		if (cap_max_hz >= 10u && cap_max_hz <= 480u && cap_max_hz != 60u) {
+			nami_disp_refresh_insert(out, cap_max_hz, 0u);
+		} else if (board_hz >= 10u && board_hz <= 480u && board_hz != 60u) {
+			nami_disp_refresh_insert(out, board_hz, 0u);
+		}
+	}
+}
+
+bool
+nami_display_refresh_list_contains(const struct nami_display_refresh_list *list, uint32_t hz)
+{
+	if (list == NULL || hz == 0u) {
+		return false;
+	}
+	for (uint32_t i = 0; i < list->count && i < NAMI_DISPLAY_MAX_REFRESH_RATES; i++) {
+		if (list->rates[i] == hz) {
+			return true;
+		}
+	}
+	return false;
+}
+
+uint32_t
+nami_display_refresh_list_max(const struct nami_display_refresh_list *list)
+{
+	if (list == NULL || list->count == 0u) {
+		return 60u;
+	}
+	uint32_t idx = list->count > NAMI_DISPLAY_MAX_REFRESH_RATES ?
+	    NAMI_DISPLAY_MAX_REFRESH_RATES - 1u : list->count - 1u;
+	return list->rates[idx] != 0u ? list->rates[idx] : 60u;
+}
+
+uint64_t
+nami_display_refresh_list_period_ns(const struct nami_display_refresh_list *list, uint32_t hz)
+{
+	if (list != NULL && hz != 0u) {
+		for (uint32_t i = 0; i < list->count && i < NAMI_DISPLAY_MAX_REFRESH_RATES; i++) {
+			if (list->rates[i] == hz && list->period_ns[i] != 0u) {
+				return list->period_ns[i];
+			}
+		}
+	}
+	return nami_display_hz_to_period_ns(hz);
+}
+
+uint32_t
+nami_display_refresh_list_pick(const struct nami_display_refresh_list *list,
+    uint32_t requested_hz, bool has_request)
+{
+	if (list == NULL || list->count == 0u) {
+		return 60u;
+	}
+	if (!has_request) {
+		return nami_display_refresh_list_max(list);
+	}
+	if (nami_display_refresh_list_contains(list, requested_hz)) {
+		return requested_hz;
+	}
+	if (nami_display_refresh_list_contains(list, 60u)) {
+		return 60u;
+	}
+	return list->rates[0] != 0u ? list->rates[0] : 60u;
 }
 
 int
@@ -882,6 +1168,13 @@ sysctl_nami_ubwc_disp SYSCTL_HANDLER_ARGS
 		return ENOTSUP;
 	}
 	NAMI_ATOMIC_STORE_REL(&sweet_ubwc_disp, v);
+	if (v != 0) {
+		nami_disp_mod_force_on |= NAMI_DISP_MOD_QCOM_UBWC;
+		nami_disp_mod_force_off &= ~NAMI_DISP_MOD_QCOM_UBWC;
+	} else {
+		nami_disp_mod_force_off |= NAMI_DISP_MOD_QCOM_UBWC;
+		nami_disp_mod_force_on &= ~NAMI_DISP_MOD_QCOM_UBWC;
+	}
 	if (nami_disp_caps_cur.valid != 0) {
 		if (v != 0) {
 			nami_disp_caps_cur.enabled_mods |= NAMI_DISP_MOD_QCOM_UBWC;
@@ -895,6 +1188,25 @@ sysctl_nami_ubwc_disp SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_nami_display, OID_AUTO, ubwc_disp, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     0, 0, sysctl_nami_ubwc_disp, "I",
     "SWEET SURF: new display surfaces UBWC-ready, compressed once hakios-metal asks (1111, needs boot-arg sweetubwc; default 0)");
+
+static int
+sysctl_nami_display_mods SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint32_t v = nami_display_enabled_mods();
+	int changed = 0;
+	int e = sysctl_io_number(req, (int)v, sizeof(v), &v, &changed);
+	if (e != 0 || !changed) {
+		return e;
+	}
+	if (proc_suser(req->p) != 0) {
+		return EPERM;
+	}
+	return nami_display_mods_set_mask(v);
+}
+SYSCTL_PROC(_nami_display, OID_AUTO, mods, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    0, 0, sysctl_nami_display_mods, "IU",
+    "DSP-24: enabled vendor-neutral scanout modifier bitmask (NAMI_DISP_MOD_*)");
 
 static int
 sysctl_nami_display_caps SYSCTL_HANDLER_ARGS
@@ -1426,10 +1738,13 @@ nami_display_reset_for_test(void)
 	nami_panel_reset_for_test();
 	NAMI_ATOMIC_STORE_REL(&nami_disp_ops, NULL);
 	NAMI_ATOMIC_STORE_REL(&nami_dpu_cur, NULL);
+	nami_dpu_cur_is_fallback = false;
 	NAMI_ATOMIC_STORE_REL(&nami_surf_mod_cur, NULL);
 	NAMI_ATOMIC_STORE_REL(&nami_fb_hw_cur, NULL);
 	NAMI_ATOMIC_STORE_REL(&nami_disp_frames_presented, 0ULL);
 	memset(&nami_disp_caps_cur, 0, sizeof(nami_disp_caps_cur));
+	nami_disp_mod_force_on = 0u;
+	nami_disp_mod_force_off = 0u;
 	memset(&nami_warm_fb_state, 0, sizeof(nami_warm_fb_state));
 	memset(nami_dpu_slots, 0, sizeof(nami_dpu_slots));
 	memset(nami_surf_mod_slots, 0, sizeof(nami_surf_mod_slots));

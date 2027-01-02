@@ -15,16 +15,13 @@
 #include <sys/errno.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
-#include "nami_sysctl.h"
 #include <kern/clock.h>
-#include <kern/kalloc.h>
-#include <kern/locks.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
-#include "SweetMotion.h"
+#include "nami_motion.h"
 #include "nami_kpi.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
@@ -138,8 +135,7 @@ struct sns_stream {
 	int last_error;
 };
 
-static LCK_GRP_DECLARE(ss_grp, "sweet-sensors");
-static LCK_MTX_DECLARE(ss_mtx, &ss_grp);
+static nami_kpi_mtx_t ss_mtx;
 
 static int ss_enabled;
 static int ss_ready_cnt;
@@ -207,11 +203,6 @@ ss_sleep_ms(unsigned ms)
 
 /* ---- sysctls ---- */
 
-SYSCTL_INT(_nami_input, OID_AUTO, sensors_kernel, CTLFLAG_RD | CTLFLAG_LOCKED, &ss_enabled, 0,
-    "redfin 1306: kernel ADSP SEE sensor bridge active");
-SYSCTL_INT(_nami_input, OID_AUTO, sensors_ready, CTLFLAG_RD | CTLFLAG_LOCKED, &ss_ready_cnt, 0,
-    "redfin 1306: online SEE sensors (0..6)");
-
 static int
 sysctl_gyro_deg SYSCTL_HANDLER_ARGS
 {
@@ -227,8 +218,6 @@ sysctl_gyro_deg SYSCTL_HANDLER_ARGS
 	}
 	return e;
 }
-SYSCTL_PROC(_nami_input, OID_AUTO, gyro_deg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
-    sysctl_gyro_deg, "I", "redfin 1510: 1 = gyro HID events in deg/s (default), 0 = rad/s");
 
 static int
 sysctl_sensors_cal SYSCTL_HANDLER_ARGS
@@ -245,8 +234,6 @@ sysctl_sensors_cal SYSCTL_HANDLER_ARGS
 	}
 	return e;
 }
-SYSCTL_PROC(_nami_input, OID_AUTO, sensors_cal, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
-    sysctl_sensors_cal, "I", "redfin 1510: ADSP SEE cal streams (bit 0 mag_cal, bit 1 gyro_cal; default 3)");
 
 static int
 sysctl_sensors_dm SYSCTL_HANDLER_ARGS
@@ -271,8 +258,6 @@ sysctl_sensors_dm SYSCTL_HANDLER_ARGS
 	}
 	return e;
 }
-SYSCTL_PROC(_nami_input, OID_AUTO, sensors_devmotion, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
-    sysctl_sensors_dm, "I", "redfin 1511: 1 = feed DeviceMotion {0xff0c,4/8} from gyro+accel+mag (2 = reset fit)");
 
 static int
 sysctl_mag_zflip SYSCTL_HANDLER_ARGS
@@ -292,8 +277,6 @@ sysctl_mag_zflip SYSCTL_HANDLER_ARGS
 	}
 	return e;
 }
-SYSCTL_PROC(_nami_input, OID_AUTO, mag_zflip, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
-    sysctl_mag_zflip, "I", "redfin 1511: 1 = negate LIS2MDL Z axis for right-handed frame (default 1)");
 
 static int
 sysctl_sweet_spu SYSCTL_HANDLER_ARGS
@@ -310,8 +293,6 @@ sysctl_sweet_spu SYSCTL_HANDLER_ARGS
 	}
 	return e;
 }
-SYSCTL_PROC(_nami_input, OID_AUTO, spu, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
-    sysctl_sweet_spu, "I", "SEN-05: 1 = ADSP SEE FIFO batching + SNS_DELIVERY_NO_WAKEUP (default 1), 0 = legacy");
 
 static int
 sysctl_sensors_demand SYSCTL_HANDLER_ARGS
@@ -331,8 +312,6 @@ sysctl_sensors_demand SYSCTL_HANDLER_ARGS
 	}
 	return e;
 }
-SYSCTL_PROC(_nami_input, OID_AUTO, sensors_demand, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
-    sysctl_sensors_demand, "I", "PWR-02: 1 = gate unconfigured streaming sensors & batch ALS to ReportInterval (default 1), 0 = legacy");
 
 /*
  * DSP-22: the TCS3701 light sensor sits under the OLED. The ADSP driver keeps the panel's own light out of its
@@ -349,8 +328,6 @@ int sweet_als_sync = 3;
 /* Diagnostics: 1 = every raw light sample on the klog ("SWEET ALSR: ms.us clear"): with the TE2 window moved into the
  * lit part of the frame (p te2 RISE FALL) the sensor is a 90 Hz photometer of the panel itself. */
 static int sweet_als_raw = 0;
-SYSCTL_INT(_nami_input, OID_AUTO, als_raw, CTLFLAG_RW | CTLFLAG_LOCKED, &sweet_als_raw, 0,
-    "DSP-22: 1 = log every raw ALS sample (panel photometer, with p te2)");
 
 static int
 sysctl_als_sync SYSCTL_HANDLER_ARGS
@@ -367,8 +344,6 @@ sysctl_als_sync SYSCTL_HANDLER_ARGS
 	}
 	return e;
 }
-SYSCTL_PROC(_nami_input, OID_AUTO, als_sync, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
-    sysctl_als_sync, "I", "DSP-22: 1 = tell the under-display ALS the panel state/level/Hz, 2 = panel TE2 pulse for its integration window (default 3)");
 
 static int
 sysctl_als_sync_state SYSCTL_HANDLER_ARGS
@@ -380,8 +355,6 @@ sysctl_als_sync_state SYSCTL_HANDLER_ARGS
 	    ss.disp_sends, ss.disp_acks);
 	return nami_kpi_sysctl_io_string(req, buf, sizeof(buf), 0, NULL);
 }
-SYSCTL_PROC(_nami_input, OID_AUTO, als_sync_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
-    sysctl_als_sync_state, "A", "DSP-22: display info for the ALS: current, last sent, counters");
 
 static int
 sysctl_sns_stats SYSCTL_HANDLER_ARGS
@@ -425,8 +398,6 @@ sysctl_sns_stats SYSCTL_HANDLER_ARGS
 	}
 	return SYSCTL_OUT(req, buf, (size_t)at + 1);
 }
-SYSCTL_PROC(_nami_input, OID_AUTO, sensors_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
-    sysctl_sns_stats, "A", "redfin 1306/1510: kernel SEE sensor stats");
 
 /* ---- integer NanoPB ---- */
 
@@ -1519,13 +1490,13 @@ sweet_sensors_qrtr_deliver(uint32_t from_node __unused, uint32_t from_port __unu
 		return false;
 	}
 	unsigned idx = to_port - SNS_KPORT_BASE;
-	struct sns_rx_item *it = kalloc_data(sizeof(*it) + length, Z_WAITOK);
-	lck_mtx_lock(&ss_mtx);
+	struct sns_rx_item *it = nami_kpi_alloc(sizeof(*it) + length);
+	nami_kpi_mtx_lock(ss_mtx);
 	if (!it || ss.rx_bytes + length > SNS_RX_MAX_BYTES) {
 		ss.rx_drops++;
-		lck_mtx_unlock(&ss_mtx);
+		nami_kpi_mtx_unlock(ss_mtx);
 		if (it) {
-			kfree_data(it, sizeof(*it) + length);
+			nami_kpi_free(it, sizeof(*it) + length);
 		}
 		return true;
 	}
@@ -1542,14 +1513,14 @@ sweet_sensors_qrtr_deliver(uint32_t from_node __unused, uint32_t from_port __unu
 	ss.rx_bytes += length;
 	ss.qrtr_rx++;
 	wakeup(&ss.chan);
-	lck_mtx_unlock(&ss_mtx);
+	nami_kpi_mtx_unlock(ss_mtx);
 	return true;
 }
 
 static struct sns_rx_item *
 ss_rx_pop(void)
 {
-	lck_mtx_lock(&ss_mtx);
+	nami_kpi_mtx_lock(ss_mtx);
 	struct sns_rx_item *it = ss.rx_head;
 	if (it) {
 		ss.rx_head = it->next;
@@ -1558,7 +1529,7 @@ ss_rx_pop(void)
 		}
 		ss.rx_bytes -= it->length;
 	}
-	lck_mtx_unlock(&ss_mtx);
+	nami_kpi_mtx_unlock(ss_mtx);
 	return it;
 }
 
@@ -1567,7 +1538,7 @@ ss_rx_flush(void)
 {
 	struct sns_rx_item *it;
 	while ((it = ss_rx_pop()) != NULL) {
-		kfree_data(it, sizeof(*it) + it->length);
+		nami_kpi_free(it, sizeof(*it) + it->length);
 	}
 }
 
@@ -1591,13 +1562,13 @@ ss_drain(int wait_idx, uint16_t wait_txn, bool *got_resp)
 				rc = -1;
 			}
 			*got_resp = true;
-			kfree_data(it, sizeof(*it) + it->length);
+			nami_kpi_free(it, sizeof(*it) + it->length);
 			return rc;
 		}
 		if (idx < SNS_NTOTAL) {
 			sns_handle_qmi(&ss.st[idx], it->data, it->length);
 		}
-		kfree_data(it, sizeof(*it) + it->length);
+		nami_kpi_free(it, sizeof(*it) + it->length);
 	}
 	return 0;
 }
@@ -1631,9 +1602,9 @@ ss_request_ex(struct sns_stream *s, uint32_t msg_id, const uint8_t *pl, size_t p
 		uint64_t dl;
 		clock_interval_to_deadline((unsigned)MIN(end - now, 250ULL), NSEC_PER_MSEC, &dl);
 		(void)assert_wait_deadline(&ss.chan, THREAD_UNINT, dl);
-		lck_mtx_lock(&ss_mtx);
+		nami_kpi_mtx_lock(ss_mtx);
 		bool more = (ss.rx_head != NULL) || ss.adsp_reset;
-		lck_mtx_unlock(&ss_mtx);
+		nami_kpi_mtx_unlock(ss_mtx);
 		if (!more) {
 			(void)thread_block(THREAD_CONTINUE_NULL);
 		} else {
@@ -1666,9 +1637,9 @@ ss_wait_flag(struct sns_stream *s, volatile int *flag)
 		uint64_t dl;
 		clock_interval_to_deadline((unsigned)MIN(end - now, 250ULL), NSEC_PER_MSEC, &dl);
 		(void)assert_wait_deadline(&ss.chan, THREAD_UNINT, dl);
-		lck_mtx_lock(&ss_mtx);
+		nami_kpi_mtx_lock(ss_mtx);
 		bool more = (ss.rx_head != NULL) || ss.adsp_reset;
-		lck_mtx_unlock(&ss_mtx);
+		nami_kpi_mtx_unlock(ss_mtx);
 		if (!more) {
 			(void)thread_block(THREAD_CONTINUE_NULL);
 		} else {
@@ -1735,10 +1706,10 @@ ss_send_display(void)
 {
 	struct sns_stream *s = &ss.st[SNS_IDX_DISPLAY];
 	uint32_t on = (uint32_t)sweet_als_sync & 1u;
-	lck_mtx_lock(&ss_mtx);
+	nami_kpi_mtx_lock(ss_mtx);
 	bool known = ss.disp_known;
 	uint32_t status = ss.disp_status, level = ss.disp_level, hz = ss.disp_hz;
-	lck_mtx_unlock(&ss_mtx);
+	nami_kpi_mtx_unlock(ss_mtx);
 	if (!s->node || !known || (!on && !ss.disp_sent)) {
 		return;
 	}
@@ -2049,10 +2020,10 @@ ss_thread(__unused void *param, __unused wait_result_t wr)
 	for (;;) {
 		uint32_t node = 0, port = 0, ver = 0;
 		if (!redwood_qrtr_connected(NULL) || !redwood_qrtr_server(SNS_QMI_SERVICE, 0, &node, &port, &ver)) {
-			lck_mtx_lock(&ss_mtx);
+			nami_kpi_mtx_lock(ss_mtx);
 			ss.adsp_reset = false;
 			(void)assert_wait(&ss.chan, THREAD_UNINT);
-			lck_mtx_unlock(&ss_mtx);
+			nami_kpi_mtx_unlock(ss_mtx);
 			if (!redwood_qrtr_connected(NULL) || !redwood_qrtr_server(SNS_QMI_SERVICE, 0, &node, &port, &ver)) {
 				(void)thread_block(THREAD_CONTINUE_NULL);
 			} else {
@@ -2101,11 +2072,11 @@ ss_thread(__unused void *param, __unused wait_result_t wr)
 			bool dummy = false;
 			(void)ss_drain(-1, 0, &dummy);
 
-			lck_mtx_lock(&ss_mtx);
+			nami_kpi_mtx_lock(ss_mtx);
 			bool dirty = ss.demand_dirty;
 			bool rst = ss.adsp_reset;
 			ss.demand_dirty = false;
-			lck_mtx_unlock(&ss_mtx);
+			nami_kpi_mtx_unlock(ss_mtx);
 
 			if (rst || !redwood_qrtr_connected(NULL)) {
 				ss.resets++;
@@ -2177,7 +2148,7 @@ ss_thread(__unused void *param, __unused wait_result_t wr)
 				wait_ms = 5000u;
 			}
 
-			lck_mtx_lock(&ss_mtx);
+			nami_kpi_mtx_lock(ss_mtx);
 			bool have_work = (ss.rx_head != NULL) || ss.demand_dirty || ss.adsp_reset;
 			if (!have_work) {
 				if (wait_ms > 0) {
@@ -2188,7 +2159,7 @@ ss_thread(__unused void *param, __unused wait_result_t wr)
 					(void)assert_wait(&ss.chan, THREAD_UNINT);
 				}
 			}
-			lck_mtx_unlock(&ss_mtx);
+			nami_kpi_mtx_unlock(ss_mtx);
 			if (!have_work) {
 				(void)thread_block(THREAD_CONTINUE_NULL);
 			}
@@ -2202,17 +2173,17 @@ sweet_sensors_wake(void)
 	if (!ss_enabled) {
 		return;
 	}
-	lck_mtx_lock(&ss_mtx);
+	nami_kpi_mtx_lock(ss_mtx);
 	ss.demand_dirty = true;
 	wakeup(&ss.chan);
-	lck_mtx_unlock(&ss_mtx);
+	nami_kpi_mtx_unlock(ss_mtx);
 }
 
 /* DSP-22: SweetFramebuffer: the panel's state (0 off, 1 on), DCS 0x51 level and refresh rate */
 void
 sweet_sensors_display(uint32_t status, uint32_t level, uint32_t hz)
 {
-	lck_mtx_lock(&ss_mtx);
+	nami_kpi_mtx_lock(ss_mtx);
 	bool same = ss.disp_known && ss.disp_status == status && ss.disp_hz == hz &&
 	    ss_disp_range(ss.disp_level) == ss_disp_range(level);
 	ss.disp_known = true;
@@ -2223,7 +2194,7 @@ sweet_sensors_display(uint32_t status, uint32_t level, uint32_t hz)
 		ss.demand_dirty = true;
 		wakeup(&ss.chan);
 	}
-	lck_mtx_unlock(&ss_mtx);
+	nami_kpi_mtx_unlock(ss_mtx);
 }
 
 void
@@ -2232,12 +2203,12 @@ sweet_sensors_adsp_notify(void)
 	if (!ss_enabled) {
 		return;
 	}
-	lck_mtx_lock(&ss_mtx);
+	nami_kpi_mtx_lock(ss_mtx);
 	if (!redwood_qrtr_connected(NULL)) {
 		ss.adsp_reset = true;
 	}
 	wakeup(&ss.chan);
-	lck_mtx_unlock(&ss_mtx);
+	nami_kpi_mtx_unlock(ss_mtx);
 }
 
 void
@@ -2279,6 +2250,33 @@ static const struct nami_sensor_ops qcom_sensor_ops = {
 static void
 sweet_sensors_startup(void)
 {
+	if (ss_mtx == NULL) {
+		ss_mtx = nami_kpi_mtx_alloc("sweet-sensors");
+	}
+	(void)nami_kpi_sysctl_add_int("input", "sensors_kernel", NAMI_SYSCTL_RD, &ss_enabled,
+	    "redfin 1306: kernel ADSP SEE sensor bridge active");
+	(void)nami_kpi_sysctl_add_int("input", "sensors_ready", NAMI_SYSCTL_RD, &ss_ready_cnt,
+	    "redfin 1306: online SEE sensors (0..6)");
+	(void)nami_kpi_sysctl_add_proc("input", "gyro_deg", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_gyro_deg,
+	    "redfin 1510: 1 = gyro HID events in deg/s (default), 0 = rad/s");
+	(void)nami_kpi_sysctl_add_proc("input", "sensors_cal", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_sensors_cal,
+	    "redfin 1510: ADSP SEE cal streams (bit 0 mag_cal, bit 1 gyro_cal; default 3)");
+	(void)nami_kpi_sysctl_add_proc("input", "sensors_devmotion", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_sensors_dm,
+	    "redfin 1511: 1 = feed DeviceMotion {0xff0c,4/8} from gyro+accel+mag (2 = reset fit)");
+	(void)nami_kpi_sysctl_add_proc("input", "mag_zflip", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_mag_zflip,
+	    "redfin 1511: 1 = negate LIS2MDL Z axis for right-handed frame (default 1)");
+	(void)nami_kpi_sysctl_add_proc("input", "spu", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_sweet_spu,
+	    "SEN-05: 1 = ADSP SEE FIFO batching + SNS_DELIVERY_NO_WAKEUP (default 1), 0 = legacy");
+	(void)nami_kpi_sysctl_add_proc("input", "sensors_demand", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_sensors_demand,
+	    "PWR-02: 1 = gate unconfigured streaming sensors & batch ALS to ReportInterval (default 1), 0 = legacy");
+	(void)nami_kpi_sysctl_add_int("input", "als_raw", NAMI_SYSCTL_RW, &sweet_als_raw,
+	    "DSP-22: 1 = log every raw ALS sample (panel photometer, with p te2)");
+	(void)nami_kpi_sysctl_add_proc("input", "als_sync", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_als_sync,
+	    "DSP-22: 1 = tell the under-display ALS the panel state/level/Hz, 2 = panel TE2 pulse for its integration window (default 3)");
+	(void)nami_kpi_sysctl_add_proc("input", "als_sync_state", NAMI_SYSCTL_RD, "A", NULL, 0, sysctl_als_sync_state,
+	    "DSP-22: display info for the ALS: current, last sent, counters");
+	(void)nami_kpi_sysctl_add_proc("input", "sensors_stats", NAMI_SYSCTL_RD, "A", NULL, 0, sysctl_sns_stats,
+	    "redfin 1306/1510: kernel SEE sensor stats");
 	nami_sensors_register(&qcom_sensor_ops);
 	sweet_sensors_init();
 }

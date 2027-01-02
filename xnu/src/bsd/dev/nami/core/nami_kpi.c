@@ -6,10 +6,12 @@
  */
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 
+#include <sys/conf.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
 #include <sys/proc_internal.h>
+#include <sys/select.h>
 #include <sys/sockio.h>
 #include <sys/sysctl.h>
 #include <sys/ubc_internal.h>
@@ -31,6 +33,7 @@
 #include <vm/vm_shared_region.h>
 #include <vm/vm_shared_region_xnu.h>
 #include <kern/processor.h>
+#include <libkern/crypto/aes.h>
 #include <os/atomic_private.h>
 #include "nami_fdt.h"
 #include "nami_iface.h"
@@ -446,6 +449,57 @@ nami_kpi_strnstr(const char *s, const char *find, size_t slen)
 		return NULL;
 	}
 	return strnstr(s, find, slen);
+}
+
+/*
+ * cdevsw_setkqueueok: in Private.exports (not BSDKernel.exports), while cdevsw_add
+ * is public; portable character device drivers (e.g. /dev/qrtr in QcomIPC) enable
+ * kqueue/kevent readiness via this wrapper (SYS-83).
+ */
+int
+nami_kpi_cdevsw_setkqueueok(int maj, const struct cdevsw *csw, int extra_flags)
+{
+	return cdevsw_setkqueueok(maj, csw, extra_flags);
+}
+
+/*
+ * nami_kpi_selinfo_alloc / nami_kpi_selinfo_free: selrecord()/selwakeup()/selthreadclear()
+ * are in BSDKernel.exports, but struct selinfo layout is KERNEL_PRIVATE (SYS-83).
+ */
+struct selinfo *
+nami_kpi_selinfo_alloc(void)
+{
+	return kalloc_type(struct selinfo, Z_WAITOK | Z_ZERO);
+}
+
+void
+nami_kpi_selinfo_free(struct selinfo *si)
+{
+	if (si != NULL) {
+		selthreadclear(si);
+		kfree_type(struct selinfo, si);
+	}
+}
+
+/*
+ * nami_kpi_aes128_cbc_decrypt: aes_decrypt_key128() and aes_decrypt_cbc() live in
+ * Unsupported.exports; portable Wi-Fi drivers (WPA2 RFC 3394 GTK unwrap) call this
+ * thin wrapper instead (SYS-83). Passing iv == NULL uses a zero IV (single-block ECB).
+ */
+int
+nami_kpi_aes128_cbc_decrypt(const uint8_t key[16], const uint8_t iv[16],
+    const uint8_t *in, uint8_t *out, size_t blocks)
+{
+	if (key == NULL || in == NULL || out == NULL || blocks == 0 || blocks > UINT32_MAX) {
+		return EINVAL;
+	}
+	aes_decrypt_ctx dk[1];
+	int rc = aes_decrypt_key128(key, dk);
+	if (rc == 0) {
+		rc = aes_decrypt_cbc(in, iv, (unsigned int)blocks, out, dk);
+	}
+	memset(dk, 0, sizeof(dk));
+	return rc;
 }
 
 /*

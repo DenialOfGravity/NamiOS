@@ -64,7 +64,6 @@
  */
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <kern/clock.h>
-#include <kern/locks.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <libkern/libkern.h>
@@ -75,8 +74,7 @@
 #include <sys/systm.h>
 #include "nami_audio.h"
 #include <sys/sysctl.h>
-#include "nami_sysctl.h"
-#include <sys/redwood_audio.h>
+#include "nami_redwood_audio.h"
 #include "nami_kpi.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
@@ -266,8 +264,7 @@ voice_event(uint8_t service, uint16_t port, uint32_t opcode, uint32_t token, con
 	}
 	return true;
 }
-static LCK_GRP_DECLARE(voice_lock_group, "sweet-voice");
-static LCK_MTX_DECLARE(thread_lock, &voice_lock_group);
+static nami_kpi_mtx_t thread_lock;
 
 static const char *
 dsp_error(uint32_t status)
@@ -937,12 +934,12 @@ sysctl_voice(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int
 	if (v < 0 || v > 2) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&thread_lock);
+	nami_kpi_mtx_lock(thread_lock);
 	if (!thread_up && v != 0) {
 		thread_t thread;
 
 		if (kernel_thread_start(voice_thread, NULL, &thread) != KERN_SUCCESS) {
-			lck_mtx_unlock(&thread_lock);
+			nami_kpi_mtx_unlock(thread_lock);
 			SAY("no thread\n");
 			return ENOMEM;
 		}
@@ -950,15 +947,13 @@ sysctl_voice(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int
 		thread_up = true;
 		redwood_adsp_apr_events_voice(voice_event);    /* 1066 */
 	}
-	lck_mtx_unlock(&thread_lock);
+	nami_kpi_mtx_unlock(thread_lock);
 	SAY("kern.sweet_voice = %d (%s; was %d)\n", v, v == 0 ? "off" : v == 1 ? "earpiece" : "speaker", voice_target);
 	auto_owned = false;     /* 1074: set by hand: kern.sweet_voice_auto leaves this session alone */
 	voice_target = v;
 	thread_wakeup(&voice_wake);
 	return 0;
 }
-SYSCTL_PROC(_nami_audio, OID_AUTO, voice, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_voice, "I",
-    "redfin 1065: in-call audio through the ADSP voice services: 0 off (default), 1 earpiece, 2 speaker");
 
 /*
  * 1074: the automatic trigger (kern.sweet_voice_auto in sweet_qmux.c, from the modem's VOICE call states; called on a
@@ -975,10 +970,10 @@ sweet_voice_auto(int target, const char *why)
 	if (target < 0 || target > 2) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&thread_lock);
+	nami_kpi_mtx_lock(thread_lock);
 	if (target != 0) {
 		if (voice_target != 0 && !auto_owned) {
-			lck_mtx_unlock(&thread_lock);
+			nami_kpi_mtx_unlock(thread_lock);
 			SAY("auto: %s, but kern.sweet_voice %d was set by hand: left alone\n", why, voice_target);
 			return 0;
 		}
@@ -986,7 +981,7 @@ sweet_voice_auto(int target, const char *why)
 			thread_t thread;
 
 			if (kernel_thread_start(voice_thread, NULL, &thread) != KERN_SUCCESS) {
-				lck_mtx_unlock(&thread_lock);
+				nami_kpi_mtx_unlock(thread_lock);
 				SAY("auto: no thread\n");
 				return ENOMEM;
 			}
@@ -1023,7 +1018,7 @@ sweet_voice_auto(int target, const char *why)
 			wake = true;
 		}
 	}
-	lck_mtx_unlock(&thread_lock);
+	nami_kpi_mtx_unlock(thread_lock);
 	if (wake) {
 		thread_wakeup(&voice_wake);
 	}
@@ -1044,16 +1039,6 @@ sysctl_voice_number(__unused struct sysctl_oid *oidp, void *arg1, int arg2, stru
 	}
 	return e;
 }
-SYSCTL_PROC(_nami_audio, OID_AUTO, voice_opts, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &voice_opts, 0, sysctl_voice_number, "I",
-    "redfin 1065: variants (bits): 1 no dual control, 2 as CVD<2.2, 4 no media formats, 8 MFC 2 ch, 16 cal topologies, "
-    "32 destroy CVS, 64 RX format 1 ch/16 bit; 1066: 128 MVM activity events, 256 CVS RX DTMF detection, 512 RX unmute, "
-    "1024 TTY mode 0");
-SYSCTL_PROC(_nami_audio, OID_AUTO, voice_vsid, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &voice_vsid, 1, sysctl_voice_number, "I",
-    "redfin 1065: the VSID the passive sessions are named after (0x11C05000 VoiceMMode1; 0 = \"default modem voice\")");
-SYSCTL_PROC(_nami_audio, OID_AUTO, voice_below_ear, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &below_ear, 2, sysctl_voice_number,
-    "I", "redfin 1065: earpiece amplifier level, 1/8 dB under Android's (default 240; never under 48)");
-SYSCTL_PROC(_nami_audio, OID_AUTO, voice_below_spk, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &below_speaker, 3,
-    sysctl_voice_number, "I", "redfin 1065: speaker amplifier level, 1/8 dB under Android's (default 160; never under 48)");
 
 /* ---- 1090: the voice proxy's switches ---- */
 static int
@@ -1073,9 +1058,6 @@ sysctl_voice_proxy(__unused struct sysctl_oid *oidp, __unused void *arg1, __unus
 	    v == 1 ? "proxy loopback" : "proxy PCM via /dev/redwood-voice", voice_state != 0 ? ", the running call keeps its path" : "");
 	return 0;
 }
-SYSCTL_PROC(_nami_audio, OID_AUTO, voice_proxy, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_voice_proxy, "I",
-    "redfin 1090/1091: 0 direct path (default), 1 the call's CVP on the AFE RT proxy ports, PCM looped through the AP, 2 the same "
-    "with the PCM through /dev/redwood-voice (userland); next call");
 
 static int
 sysctl_voice_proxy_opts(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
@@ -1089,15 +1071,12 @@ sysctl_voice_proxy_opts(__unused struct sysctl_oid *oidp, __unused void *arg1, _
 	}
 	return e;
 }
-SYSCTL_PROC(_nami_audio, OID_AUTO, voice_proxy_opts, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_voice_proxy_opts,
-    "I", "redfin 1090/1095: bits 1 CVP created on the proxy ports (the default since 1095), 2 8 kHz (default 16 kHz), 4 host-PCM probe "
-    "(status only), 8 switch to the proxy ports after START_VOICE (1090 without 1)");
 
 /* ---- 1086: route and gains ---- */
 static void
 route_set(int route, bool from_ios)
 {
-	lck_mtx_lock(&thread_lock);
+	nami_kpi_mtx_lock(thread_lock);
 	voice_route = route;
 	route_ios_at = from_ios ? mach_absolute_time() : 0;
 	if (route != 0 && voice_target != 0 && voice_target != route) {
@@ -1105,7 +1084,7 @@ route_set(int route, bool from_ios)
 		    route == 2 ? "speaker" : "earpiece", from_ios ? ", from iOS" : "");
 		voice_target = route;
 	}
-	lck_mtx_unlock(&thread_lock);
+	nami_kpi_mtx_unlock(thread_lock);
 	thread_wakeup(&voice_wake);
 }
 
@@ -1139,8 +1118,6 @@ sysctl_voice_route(__unused struct sysctl_oid *oidp, __unused void *arg1, __unus
 	route_set(v, false);
 	return 0;
 }
-SYSCTL_PROC(_nami_audio, OID_AUTO, voice_route, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
-    sysctl_voice_route, "I", "redfin 1086: 0 unset (default), 1 earpiece, 2 speaker: switches a running call; the next auto call's mode");
 
 static int
 sysctl_voice_gain(__unused struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
@@ -1166,12 +1143,9 @@ sysctl_voice_gain(__unused struct sysctl_oid *oidp, void *arg1, int arg2, struct
 	}
 	return 0;
 }
-SYSCTL_PROC(_nami_audio, OID_AUTO, voice_gain_rx, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gain_rx_db, 0,
-    sysctl_voice_gain, "I", "redfin 1086: call amplifier level, dB relative to below_ear/below_spk (default 0, -30..24; cap 6 dB under Android's)");
-SYSCTL_PROC(_nami_audio, OID_AUTO, voice_gain_tx, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &gain_tx_db, 1,
-    sysctl_voice_gain, "I", "redfin 1086: call mic ADC gain, dB relative to boot-arg micgain (default 0, -12..24)");
 
 #include "nami_startup.h"
+extern void sweet_vproxy_early_init(void);
 static const struct nami_voice_path_ops sweet_voice_path_ops = {   /* SYS-62: what the modem driver asks of the audio */
 	NAMI_OPS_INIT(NAMI_VOICE_PATH_OPS_ABI_VERSION, struct nami_voice_path_ops),
 	.auto_route = sweet_voice_auto,
@@ -1182,6 +1156,34 @@ static const struct nami_voice_path_ops sweet_voice_path_ops = {   /* SYS-62: wh
 static void
 sweet_voice_register_hooks(void)
 {
+	if (thread_lock == NULL) {
+		thread_lock = nami_kpi_mtx_alloc("sweet-voice");
+	}
+	(void)nami_kpi_sysctl_add_proc("audio", "voice", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_voice,
+	    "redfin 1065: in-call audio through the ADSP voice services: 0 off (default), 1 earpiece, 2 speaker");
+	(void)nami_kpi_sysctl_add_proc("audio", "voice_opts", NAMI_SYSCTL_RW, "I", &voice_opts, 0, sysctl_voice_number,
+	    "redfin 1065: variants (bits): 1 no dual control, 2 as CVD<2.2, 4 no media formats, 8 MFC 2 ch, 16 cal topologies, "
+	    "32 destroy CVS, 64 RX format 1 ch/16 bit; 1066: 128 MVM activity events, 256 CVS RX DTMF detection, 512 RX unmute, "
+	    "1024 TTY mode 0");
+	(void)nami_kpi_sysctl_add_proc("audio", "voice_vsid", NAMI_SYSCTL_RW, "I", &voice_vsid, 1, sysctl_voice_number,
+	    "redfin 1065: the VSID the passive sessions are named after (0x11C05000 VoiceMMode1; 0 = \"default modem voice\")");
+	(void)nami_kpi_sysctl_add_proc("audio", "voice_below_ear", NAMI_SYSCTL_RW, "I", &below_ear, 2, sysctl_voice_number,
+	    "redfin 1065: earpiece amplifier level, 1/8 dB under Android's (default 240; never under 48)");
+	(void)nami_kpi_sysctl_add_proc("audio", "voice_below_spk", NAMI_SYSCTL_RW, "I", &below_speaker, 3, sysctl_voice_number,
+	    "redfin 1065: speaker amplifier level, 1/8 dB under Android's (default 160; never under 48)");
+	(void)nami_kpi_sysctl_add_proc("audio", "voice_proxy", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_voice_proxy,
+	    "redfin 1090/1091: 0 direct path (default), 1 the call's CVP on the AFE RT proxy ports, PCM looped through the AP, 2 the same "
+	    "with the PCM through /dev/redwood-voice (userland); next call");
+	(void)nami_kpi_sysctl_add_proc("audio", "voice_proxy_opts", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_voice_proxy_opts,
+	    "redfin 1090/1095: bits 1 CVP created on the proxy ports (the default since 1095), 2 8 kHz (default 16 kHz), 4 host-PCM probe "
+	    "(status only), 8 switch to the proxy ports after START_VOICE (1090 without 1)");
+	(void)nami_kpi_sysctl_add_proc("audio", "voice_route", NAMI_SYSCTL_RW | NAMI_SYSCTL_ANYBODY, "I", NULL, 0,
+	    sysctl_voice_route, "redfin 1086: 0 unset (default), 1 earpiece, 2 speaker: switches a running call; the next auto call's mode");
+	(void)nami_kpi_sysctl_add_proc("audio", "voice_gain_rx", NAMI_SYSCTL_RW | NAMI_SYSCTL_ANYBODY, "I", &gain_rx_db, 0,
+	    sysctl_voice_gain, "redfin 1086: call amplifier level, dB relative to below_ear/below_spk (default 0, -30..24; cap 6 dB under Android's)");
+	(void)nami_kpi_sysctl_add_proc("audio", "voice_gain_tx", NAMI_SYSCTL_RW | NAMI_SYSCTL_ANYBODY, "I", &gain_tx_db, 1,
+	    sysctl_voice_gain, "redfin 1086: call mic ADC gain, dB relative to boot-arg micgain (default 0, -12..24)");
+	sweet_vproxy_early_init();
 	nami_audio_register_voice_route(sweet_voice_route_from_ios);
 	(void)nami_audio_register_voice_path(&sweet_voice_path_ops);
 }

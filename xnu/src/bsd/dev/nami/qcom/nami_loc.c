@@ -26,13 +26,9 @@
 #include <sys/fcntl.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
-#include "nami_sysctl.h"
 #include <sys/uio.h>
 #include <sys/vnode.h>
-#include <sys/vnode_internal.h>
 #include <kern/clock.h>
-#include <kern/kalloc.h>
-#include <kern/locks.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
@@ -148,8 +144,7 @@ static int sweetlock = 1;
 static bool loc_active = false;
 static int loc_reload_req = 0;
 
-static LCK_GRP_DECLARE(loc_grp, "sweet-loc");
-static LCK_MTX_DECLARE(loc_lock, &loc_grp);
+static nami_kpi_mtx_t loc_lock;
 static bool loc_wake_flag = false;
 
 struct loc_pkt {
@@ -334,9 +329,9 @@ sweet_loc_wake(void)
 	if (!loc_active) {
 		return;
 	}
-	lck_mtx_lock(&loc_lock);
+	nami_kpi_mtx_lock(loc_lock);
 	loc_wake_locked();
-	lck_mtx_unlock(&loc_lock);
+	nami_kpi_mtx_unlock(loc_lock);
 }
 
 bool
@@ -345,9 +340,9 @@ sweet_loc_on(void)
 	if (!loc_active) {
 		return false;
 	}
-	lck_mtx_lock(&loc_lock);
+	nami_kpi_mtx_lock(loc_lock);
 	bool on = on_present && w_pds;
-	lck_mtx_unlock(&loc_lock);
+	nami_kpi_mtx_unlock(loc_lock);
 	return on;
 }
 
@@ -470,12 +465,12 @@ norm_path(const char *in, char *out, size_t n)
 static bool
 loc_vfs_exists(const char *path)
 {
-	if (rootvnode == NULLVP) {
+	if (!nami_kpi_rootfs_ready()) {
 		return false;
 	}
 	char p[192];
 	norm_path(path, p, sizeof(p));
-	vfs_context_t ctx = vfs_context_kernel();
+	vfs_context_t ctx = nami_kpi_vfs_context_kernel();
 	vnode_t vp = NULLVP;
 	if (vnode_lookup(p, 0, &vp, ctx) != 0) {
 		return false;
@@ -487,12 +482,12 @@ loc_vfs_exists(const char *path)
 static int
 loc_vfs_stat(const char *path, long long *size_out, long long *mtime_out)
 {
-	if (rootvnode == NULLVP) {
+	if (!nami_kpi_rootfs_ready()) {
 		return ENOENT;
 	}
 	char p[192];
 	norm_path(path, p, sizeof(p));
-	vfs_context_t ctx = vfs_context_kernel();
+	vfs_context_t ctx = nami_kpi_vfs_context_kernel();
 	vnode_t vp = NULLVP;
 	int e = vnode_lookup(p, 0, &vp, ctx);
 	if (e != 0) {
@@ -524,12 +519,12 @@ static uint8_t *
 loc_read_file(const char *path, size_t *out_len, size_t max_len)
 {
 	*out_len = 0;
-	if (rootvnode == NULLVP) {
+	if (!nami_kpi_rootfs_ready()) {
 		return NULL;
 	}
 	char p[192];
 	norm_path(path, p, sizeof(p));
-	vfs_context_t ctx = vfs_context_kernel();
+	vfs_context_t ctx = nami_kpi_vfs_context_kernel();
 	vnode_t vp = NULLVP;
 	if (vnode_lookup(p, 0, &vp, ctx) != 0) {
 		return NULL;
@@ -542,7 +537,7 @@ loc_read_file(const char *path, size_t *out_len, size_t max_len)
 		return NULL;
 	}
 	size_t sz = (size_t)va.va_data_size;
-	uint8_t *buf = kalloc_data(sz + 1, Z_WAITOK);
+	uint8_t *buf = nami_kpi_alloc(sz + 1);
 	if (!buf) {
 		vnode_put(vp);
 		return NULL;
@@ -552,7 +547,7 @@ loc_read_file(const char *path, size_t *out_len, size_t max_len)
 	    vfs_context_ucred(ctx), &left, vfs_context_proc(ctx));
 	vnode_put(vp);
 	if (e != 0 || left != 0) {
-		kfree_data(buf, sz + 1);
+		nami_kpi_free(buf, sz + 1);
 		return NULL;
 	}
 	buf[sz] = 0;
@@ -563,12 +558,12 @@ loc_read_file(const char *path, size_t *out_len, size_t max_len)
 static int
 loc_write_file(const char *path, const char *str, size_t len)
 {
-	if (rootvnode == NULLVP) {
+	if (!nami_kpi_rootfs_ready()) {
 		return ENOENT;
 	}
 	char p[192];
 	norm_path(path, p, sizeof(p));
-	vfs_context_t ctx = vfs_context_kernel();
+	vfs_context_t ctx = nami_kpi_vfs_context_kernel();
 	vnode_t vp = NULLVP;
 	int err = vnode_open(p, O_CREAT | O_TRUNC | FWRITE, 0644, 0, &vp, ctx);
 	if (err) {
@@ -594,7 +589,7 @@ loc_write_file(const char *path, const char *str, size_t len)
 static void
 loc_unlink_file(const char *path)
 {
-	if (rootvnode == NULLVP) {
+	if (!nami_kpi_rootfs_ready()) {
 		return;
 	}
 	char p[192];
@@ -785,9 +780,9 @@ pds_ind_flush_locked(void)
 	pdsemu_state_ind_sent(&pds, svc, trk);
 	pds.nind++;
 	status_dirty = 1;
-	lck_mtx_unlock(&loc_lock);
+	nami_kpi_mtx_unlock(loc_lock);
 	sweet_qmux_pds_ind(pipe, sess_id, cid, PDS_SVC_STATE_IND, b, n);
-	lck_mtx_lock(&loc_lock);
+	nami_kpi_mtx_lock(loc_lock);
 	LOC_SAY("PDS: GPS_SERVICE_STATE_IND (pipe %u sess %u cid %u): svc %u, trk %u\n", pipe, sess_id, cid, svc, trk);
 }
 
@@ -799,7 +794,7 @@ sweet_loc_pds_request(uint32_t pipe, uint32_t sess_id, unsigned cid, const uint8
 	if (!loc_active) {
 		return 0;
 	}
-	lck_mtx_lock(&loc_lock);
+	nami_kpi_mtx_lock(loc_lock);
 	/* TEL-12: always serve consistent stateful PDS replies + GPS_SERVICE_STATE_IND even when loc.on is
 	 * absent; otherwise static PDS 0x0020 (tracking=INACTIVE) makes locationd request a hard baseband
 	 * reset every 35 s under real ABM boot. LOC hardware still starts only when on_present && w_pds. */
@@ -817,7 +812,7 @@ sweet_loc_pds_request(uint32_t pipe, uint32_t sess_id, unsigned cid, const uint8
 			loc_wake_locked();
 		}
 	}
-	lck_mtx_unlock(&loc_lock);
+	nami_kpi_mtx_unlock(loc_lock);
 	return mine;
 }
 
@@ -827,14 +822,14 @@ sweet_loc_pds_gone(uint32_t pipe, uint32_t sess_id)
 	if (!loc_active) {
 		return;
 	}
-	lck_mtx_lock(&loc_lock);
+	nami_kpi_mtx_lock(loc_lock);
 	if (pds_inited && pds.client.valid && pds.client.pipe == pipe && pds.client.sess == sess_id) {
 		pds.client.valid = 0;
 		pds.auto_on = 0;
 		status_dirty = 1;
 		loc_wake_locked();
 	}
-	lck_mtx_unlock(&loc_lock);
+	nami_kpi_mtx_unlock(loc_lock);
 }
 
 void
@@ -843,7 +838,7 @@ sweet_loc_pds_cid(int alloc, uint32_t pipe, uint32_t sess_id, unsigned cid)
 	if (!loc_active) {
 		return;
 	}
-	lck_mtx_lock(&loc_lock);
+	nami_kpi_mtx_lock(loc_lock);
 	if (!alloc && pds_inited && pds.client.valid && pds.client.pipe == pipe && pds.client.sess == sess_id &&
 	    pds.client.cid == cid) {
 		pds.client.valid = 0;
@@ -851,7 +846,7 @@ sweet_loc_pds_cid(int alloc, uint32_t pipe, uint32_t sess_id, unsigned cid)
 		status_dirty = 1;
 		loc_wake_locked();
 	}
-	lck_mtx_unlock(&loc_lock);
+	nami_kpi_mtx_unlock(loc_lock);
 }
 
 /* ---- QRTR ingress from sweet_bb.c ---- */
@@ -862,11 +857,11 @@ sweet_loc_qrtr_enqueue(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t 
 	if (!loc_active || n > 65536u) {
 		return;
 	}
-	struct loc_pkt *p = kalloc_data(sizeof(*p) + n, Z_WAITOK);
+	struct loc_pkt *p = nami_kpi_alloc(sizeof(*p) + n);
 	if (!p) {
-		lck_mtx_lock(&loc_lock);
+		nami_kpi_mtx_lock(loc_lock);
 		pkt_q_drop++;
-		lck_mtx_unlock(&loc_lock);
+		nami_kpi_mtx_unlock(loc_lock);
 		return;
 	}
 	p->next = NULL;
@@ -875,11 +870,11 @@ sweet_loc_qrtr_enqueue(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t 
 	if (n) {
 		memcpy(p->d, d, n);
 	}
-	lck_mtx_lock(&loc_lock);
+	nami_kpi_mtx_lock(loc_lock);
 	if (pkt_q_cnt >= LOC_Q_MAX) {
 		pkt_q_drop++;
-		lck_mtx_unlock(&loc_lock);
-		kfree_data(p, sizeof(*p) + n);
+		nami_kpi_mtx_unlock(loc_lock);
+		nami_kpi_free(p, sizeof(*p) + n);
 		return;
 	}
 	if (pkt_last) {
@@ -890,7 +885,7 @@ sweet_loc_qrtr_enqueue(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t 
 	pkt_last = p;
 	pkt_q_cnt++;
 	loc_wake_locked();
-	lck_mtx_unlock(&loc_lock);
+	nami_kpi_mtx_unlock(loc_lock);
 }
 
 /* ---- Engine lock encoding / storage ---- */
@@ -975,7 +970,7 @@ lk_word(int w)
 static bool
 parse_ll(const char *s, const char *key, long long *out)
 {
-	const char *p = strnstr(s, key, 256);
+	const char *p = nami_kpi_strnstr(s, key, 256);
 	if (!p) {
 		return false;
 	}
@@ -1003,7 +998,7 @@ lk_load_ex(const char *path, struct lk_file *lf)
 	const char *s = (const char *)buf;
 	long long m = 0, t = 0, k = 0, e = 0, m1 = 0, m2 = 0;
 	if (!parse_ll(s, "mask=", &m)) {
-		kfree_data(buf, n + 1);
+		nami_kpi_free(buf, n + 1);
 		return -2;
 	}
 	(void)parse_ll(s, "tries=", &t);
@@ -1011,7 +1006,7 @@ lk_load_ex(const char *path, struct lk_file *lf)
 	(void)parse_ll(s, "efs=", &e);
 	(void)parse_ll(s, "m1=", &m1);
 	(void)parse_ll(s, "m2=", &m2);
-	kfree_data(buf, n + 1);
+	nami_kpi_free(buf, n + 1);
 	bzero(lf, sizeof(*lf));
 	lf->mask = (uint64_t)m;
 	lf->tries = (unsigned)t;
@@ -1422,7 +1417,7 @@ static int
 qmi_send_loc(uint16_t txn, uint16_t id, const uint8_t *tl, uint32_t tn)
 {
 	uint32_t tot = 7u + tn;
-	uint8_t *buf = kalloc_data(tot, Z_WAITOK);
+	uint8_t *buf = nami_kpi_alloc(tot);
 	if (!buf) {
 		return -1;
 	}
@@ -1437,7 +1432,7 @@ qmi_send_loc(uint16_t txn, uint16_t id, const uint8_t *tl, uint32_t tn)
 		memcpy(buf + 7, tl, tn);
 	}
 	int e = sbb_qrtr_send(SBB_QRTR_DATA, SBB_LOC_PORT, srv_node, srv_port, buf, tot);
-	kfree_data(buf, tot);
+	nami_kpi_free(buf, tot);
 	return e;
 }
 
@@ -1506,7 +1501,7 @@ static void
 xtra_free(void)
 {
 	if (xt.buf) {
-		kfree_data(xt.buf, xt.size);
+		nami_kpi_free(xt.buf, xt.size);
 		xt.buf = NULL;
 	}
 }
@@ -1560,13 +1555,13 @@ xtra_prepare(const char *why)
 		return 0;
 	}
 	/* Shrink buffer from rsz+1 down to exact size for kfree_data(xt.buf, xt.size) */
-	uint8_t *exact = kalloc_data(rsz, Z_WAITOK);
+	uint8_t *exact = nami_kpi_alloc(rsz);
 	if (!exact) {
-		kfree_data(b, rsz + 1);
+		nami_kpi_free(b, rsz + 1);
 		return 0;
 	}
 	memcpy(exact, b, rsz);
-	kfree_data(b, rsz + 1);
+	nami_kpi_free(b, rsz + 1);
 	xtra_free();
 	xt.buf = exact;
 	xt.size = (uint32_t)rsz;
@@ -1591,7 +1586,7 @@ xtra_send_part(void)
 	}
 	uint32_t off = (xt.next - 1u) * LOC_XTRA_PART;
 	uint32_t len = xt.size - off < LOC_XTRA_PART ? xt.size - off : LOC_XTRA_PART;
-	uint8_t *tl = kalloc_data(LOC_XTRA_PART + 64u, Z_WAITOK);
+	uint8_t *tl = nami_kpi_alloc(LOC_XTRA_PART + 64u);
 	if (!tl) {
 		xtra_end(0, "oom");
 		return 0;
@@ -1612,7 +1607,7 @@ xtra_send_part(void)
 
 	uint16_t txn = alloc_txn();
 	int se = qmi_send_loc(txn, xt.msg, tl, o);
-	kfree_data(tl, LOC_XTRA_PART + 64u);
+	nami_kpi_free(tl, LOC_XTRA_PART + 64u);
 	if (se != 0) {
 		xtra_end(0, "send failed");
 		return 0;
@@ -1751,18 +1746,18 @@ session_stop(const char *why)
 static void
 pds_refusal_report(void)
 {
-	lck_mtx_lock(&loc_lock);
+	nami_kpi_mtx_lock(loc_lock);
 	if (!refusal_report_pending) {
-		lck_mtx_unlock(&loc_lock);
+		nami_kpi_mtx_unlock(loc_lock);
 		return;
 	}
 	if (pds_lockmask < 0 && lockread_state == 1) {
-		lck_mtx_unlock(&loc_lock);
+		nami_kpi_mtx_unlock(loc_lock);
 		return;
 	}
 	if (!pds.client.valid || !pds.auto_on) {
 		refusal_report_pending = 0;
-		lck_mtx_unlock(&loc_lock);
+		nami_kpi_mtx_unlock(loc_lock);
 		return;
 	}
 	uint8_t st = (pds_lockmask >= 0 && ((uint64_t)pds_lockmask & 0x1u)) ? PDS_STATUS_ENG_LOCKED : PDS_STATUS_FAILURE;
@@ -1772,7 +1767,7 @@ pds_refusal_report(void)
 	uint32_t pipe = pds.client.pipe, sess_id = pds.client.sess, cid = pds.client.cid;
 	refusal_report_pending = 0;
 	pds.nind++;
-	lck_mtx_unlock(&loc_lock);
+	nami_kpi_mtx_unlock(loc_lock);
 	sweet_qmux_pds_ind(pipe, sess_id, cid, PDS_EVENT_REPORT, b, o);
 	LOC_SAY("PDS: EVENT_REPORT session status %u (%s)\n", st, st == PDS_STATUS_ENG_LOCKED ? "engine locked" : "failure");
 }
@@ -2236,7 +2231,7 @@ read_on(void)
 	if (fb) {
 		memcpy(b, fb, r);
 		b[r] = 0;
-		kfree_data(fb, r + 1);
+		nami_kpi_free(fb, r + 1);
 	} else {
 		/* Treat empty existing file as present (with no words) */
 		present = loc_vfs_exists(LOC_ON_PATH);
@@ -2244,15 +2239,15 @@ read_on(void)
 	if (on_checked && present == on_present && strcmp(b, on_text) == 0) {
 		return;
 	}
-	lck_mtx_lock(&loc_lock);
+	nami_kpi_mtx_lock(loc_lock);
 	on_checked = 1;
 	on_present = present;
 	strlcpy(on_text, b, sizeof(on_text));
 	on_gen++;
 	const char *w;
-	w_probe = strnstr(b, "probe=1", sizeof(b)) != NULL;
-	w_pds = strnstr(b, "pds=1", sizeof(b)) != NULL;
-	w_session = (w = strnstr(b, "session=", sizeof(b))) != NULL ? (int)strtol(w + 8, NULL, 10) : 0;
+	w_probe = nami_kpi_strnstr(b, "probe=1", sizeof(b)) != NULL;
+	w_pds = nami_kpi_strnstr(b, "pds=1", sizeof(b)) != NULL;
+	w_session = (w = nami_kpi_strnstr(b, "session=", sizeof(b))) != NULL ? (int)strtol(w + 8, NULL, 10) : 0;
 	if (w_session < 0) {
 		w_session = 0;
 	}
@@ -2260,7 +2255,7 @@ read_on(void)
 		w_session = 600;
 	}
 	w_unlock = 0;
-	if ((w = strnstr(b, "unlock=", sizeof(b))) != NULL) {
+	if ((w = nami_kpi_strnstr(b, "unlock=", sizeof(b))) != NULL) {
 		size_t k = word_len(w + 7);
 		if (k == 2 && strncmp(w + 7, "mi", 2) == 0) {
 			w_unlock = 1;
@@ -2273,7 +2268,7 @@ read_on(void)
 		}
 	}
 	w_client = 0;
-	if ((w = strnstr(b, "client=", sizeof(b))) != NULL) {
+	if ((w = nami_kpi_strnstr(b, "client=", sizeof(b))) != NULL) {
 		size_t k = word_len(w + 7);
 		if (k == 3 && strncmp(w + 7, "afw", 3) == 0) {
 			w_client = LOC_CLIENT_AFW;
@@ -2281,16 +2276,16 @@ read_on(void)
 			w_client = LOC_CLIENT_NFW;
 		}
 	}
-	w_clientid = strnstr(b, "clientid=1", sizeof(b)) != NULL;
-	w_opmode = strnstr(b, "opmode=standalone", sizeof(b)) != NULL;
-	w_start_android = strnstr(b, "start=android", sizeof(b)) != NULL;
-	w_lockev = strnstr(b, "lockev=1", sizeof(b)) != NULL;
-	w_time = strnstr(b, "time=1", sizeof(b)) != NULL;
-	w_master = strnstr(b, "master=1", sizeof(b)) != NULL;
-	w_measconfig = strnstr(b, "measconfig=1", sizeof(b)) != NULL;
-	w_xtramsg = strnstr(b, "xtramsg=35", sizeof(b)) != NULL ? 0x35 : 0;
+	w_clientid = nami_kpi_strnstr(b, "clientid=1", sizeof(b)) != NULL;
+	w_opmode = nami_kpi_strnstr(b, "opmode=standalone", sizeof(b)) != NULL;
+	w_start_android = nami_kpi_strnstr(b, "start=android", sizeof(b)) != NULL;
+	w_lockev = nami_kpi_strnstr(b, "lockev=1", sizeof(b)) != NULL;
+	w_time = nami_kpi_strnstr(b, "time=1", sizeof(b)) != NULL;
+	w_master = nami_kpi_strnstr(b, "master=1", sizeof(b)) != NULL;
+	w_measconfig = nami_kpi_strnstr(b, "measconfig=1", sizeof(b)) != NULL;
+	w_xtramsg = nami_kpi_strnstr(b, "xtramsg=35", sizeof(b)) != NULL ? 0x35 : 0;
 	w_xtra[0] = 0;
-	if ((w = strnstr(b, "xtra=", sizeof(b))) != NULL) {
+	if ((w = nami_kpi_strnstr(b, "xtra=", sizeof(b))) != NULL) {
 		size_t k = word_len(w + 5);
 		if (w[5] == '/' && k < sizeof(w_xtra)) {
 			memcpy(w_xtra, w + 5, k);
@@ -2298,7 +2293,7 @@ read_on(void)
 		}
 	}
 	w_timeunc = 5000;
-	if ((w = strnstr(b, "timeunc=", sizeof(b))) != NULL) {
+	if ((w = nami_kpi_strnstr(b, "timeunc=", sizeof(b))) != NULL) {
 		w_timeunc = (uint32_t)strtoul(w + 8, NULL, 10);
 	}
 	if (w_timeunc < 20) {
@@ -2307,7 +2302,7 @@ read_on(void)
 	if (w_timeunc > 60000) {
 		w_timeunc = 60000;
 	}
-	w_pdsraw = strnstr(b, "pdsform=raw", sizeof(b)) != NULL;
+	w_pdsraw = nami_kpi_strnstr(b, "pdsform=raw", sizeof(b)) != NULL;
 	if (w_pds && !w_pdsraw) {
 		if (!w_client) {
 			w_client = LOC_CLIENT_AFW;
@@ -2323,7 +2318,7 @@ read_on(void)
 	after_drop = 0;
 	fails = 0;
 	status_dirty = 1;
-	lck_mtx_unlock(&loc_lock);
+	nami_kpi_mtx_unlock(loc_lock);
 	LOC_SAY("loc.on %s:%s%s%s%s%s\n", present ? "present" : "absent",
 	    w_probe ? " probe=1" : "", w_pds ? " pds=1" : "",
 	    w_unlock ? " " : "", w_unlock ? lk_word(w_unlock) : "",
@@ -2342,7 +2337,7 @@ write_status(void)
 		loc_unlink_file(LOC_STATUS_PATH);
 		return;
 	}
-	char *buf = kalloc_data(2048, Z_WAITOK);
+	char *buf = nami_kpi_alloc(2048);
 	if (!buf) {
 		return;
 	}
@@ -2350,7 +2345,7 @@ write_status(void)
 	bool has_kept = loc_vfs_exists(LOCK_KEPT_PATH);
 	int o = 0;
 	size_t n = 2048;
-	lck_mtx_lock(&loc_lock);
+	nami_kpi_mtx_lock(loc_lock);
 	o += snprintf(buf + o, n - (size_t)o,
 	    "loc: kernel t+%llus server %s, words%s%s session=%d, %s, session %s%s, interval %u ms, fixes %u (good %u), pds ind %u, engine %s, svs %u, fails %d\n",
 	    (unsigned long long)(now_ms() / 1000u), srv_up ? "up" : "down",
@@ -2400,12 +2395,12 @@ write_status(void)
 		    st_refused, st_err, st_tries, START_TRIES_MAX, st_gave_up ? " (given up)" : "",
 		    pds_lockmask < 0 ? "unknown" : ((uint64_t)pds_lockmask & 1u) ? "locked" : "unlocked");
 	}
-	lck_mtx_unlock(&loc_lock);
+	nami_kpi_mtx_unlock(loc_lock);
 	if (o > 0) {
 		size_t wl = (size_t)o < n ? (size_t)o : n - 1;
 		(void)loc_write_file(LOC_STATUS_PATH, buf, wl);
 	}
-	kfree_data(buf, 2048);
+	nami_kpi_free(buf, 2048);
 }
 
 /* ---- QMI RX handlers ---- */
@@ -2449,14 +2444,14 @@ on_position(const uint8_t *tl, uint32_t tn)
 	if (!n) {
 		return;
 	}
-	lck_mtx_lock(&loc_lock);
+	nami_kpi_mtx_lock(loc_lock);
 	int valid = pds.client.valid;
 	uint32_t pipe = pds.client.pipe, sess_id = pds.client.sess, cid = pds.client.cid;
 	if (valid) {
 		pds.nind++;
 		pds.nfix++;
 	}
-	lck_mtx_unlock(&loc_lock);
+	nami_kpi_mtx_unlock(loc_lock);
 	if (!valid) {
 		return;
 	}
@@ -2851,7 +2846,7 @@ loc_poll_step(void)
 	if (now >= next_check || loc_reload_req) {
 		loc_reload_req = 0;
 		if (!fs_ready) {
-			if (rootvnode != NULLVP && loc_vfs_exists("/private/var/local")) {
+			if (nami_kpi_rootfs_ready() && loc_vfs_exists("/private/var/local")) {
 				fs_ready = 1;
 				next_check = now + 10000;
 				read_on();
@@ -2893,7 +2888,7 @@ loc_poll_step(void)
 
 	int want_pds = 0, want_test = 0, hold = lk_hold(), allow_pds = 0;
 	uint32_t ivl = 1000;
-	lck_mtx_lock(&loc_lock);
+	nami_kpi_mtx_lock(loc_lock);
 	if (!pds_inited) {
 		pdsemu_init(&pds);
 		pds_inited = 1;
@@ -2928,7 +2923,7 @@ loc_poll_step(void)
 			loc_enqueue(LOC_GET_XTRA_SOURCE, NULL, 0, 1, "GET_XTRA_SOURCE");
 		}
 	}
-	lck_mtx_unlock(&loc_lock);
+	nami_kpi_mtx_unlock(loc_lock);
 
 	if (sess == 0 || sess == 3) {
 		if (sess == 3 && !cur.busy && !qn) {
@@ -2961,9 +2956,9 @@ loc_poll_step(void)
 	if (lockread_state == 1 && !(cur.busy && cur.id == LOC_GET_ENGINE_LOCK && !cur.lk) && !lk_get_queued()) {
 		lockread_state = 2;
 	}
-	lck_mtx_lock(&loc_lock);
+	nami_kpi_mtx_lock(loc_lock);
 	pds_ind_flush_locked();
-	lck_mtx_unlock(&loc_lock);
+	nami_kpi_mtx_unlock(loc_lock);
 	pds_refusal_report();
 	write_status();
 }
@@ -3014,7 +3009,7 @@ loc_thread(__unused void *param, __unused wait_result_t wr)
 	LOC_SAY("worker thread up (SBB_LOC_PORT %#x)\n", SBB_LOC_PORT);
 	for (;;) {
 		for (unsigned k = 0; k < 64; k++) {
-			lck_mtx_lock(&loc_lock);
+			nami_kpi_mtx_lock(loc_lock);
 			struct loc_pkt *p = pkt_first;
 			if (p) {
 				pkt_first = p->next;
@@ -3023,25 +3018,24 @@ loc_thread(__unused void *param, __unused wait_result_t wr)
 				}
 				pkt_q_cnt--;
 			}
-			lck_mtx_unlock(&loc_lock);
+			nami_kpi_mtx_unlock(loc_lock);
 			if (!p) {
 				break;
 			}
 			loc_handle_pkt(p);
-			kfree_data(p, sizeof(*p) + p->n);
+			nami_kpi_free(p, sizeof(*p) + p->n);
 		}
 		loc_poll_step();
 
 		uint64_t wait_ms = next_sleep_ms();
-		struct timespec ts;
-		ts.tv_sec = (long)(wait_ms / 1000u);
-		ts.tv_nsec = (long)((wait_ms % 1000u) * 1000000u);
-		lck_mtx_lock(&loc_lock);
+		uint64_t dl = 0;
+		clock_interval_to_deadline((uint32_t)wait_ms, NSEC_PER_MSEC, &dl);
+		nami_kpi_mtx_lock(loc_lock);
 		if (!pkt_first && !loc_wake_flag) {
-			(void)msleep(&loc_wake_flag, &loc_lock, PZERO, "sweetloc", &ts);
+			(void)nami_kpi_mtx_sleep_deadline(loc_lock, &loc_wake_flag, THREAD_UNINT, dl);
 		}
 		loc_wake_flag = false;
-		lck_mtx_unlock(&loc_lock);
+		nami_kpi_mtx_unlock(loc_lock);
 	}
 }
 
@@ -3054,8 +3048,6 @@ sysctl_loc_kernel SYSCTL_HANDLER_ARGS
 	int v = loc_active ? 1 : 0;
 	return nami_kpi_sysctl_io_number(req, v, sizeof(v), &v, NULL);
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, loc_kernel, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_loc_kernel, "I",
-    "redfin 1307: 1 = kernel QMI LOC + PDS bridge owns GNSS (sweetlocd unnecessary)");
 
 static int
 sysctl_loc_reload SYSCTL_HANDLER_ARGS
@@ -3072,8 +3064,6 @@ sysctl_loc_reload SYSCTL_HANDLER_ARGS
 	}
 	return e;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, loc_reload, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_loc_reload, "I",
-    "redfin 1307: write 1 to re-read /var/local/loc.on immediately");
 
 static int
 sysctl_loc_stats SYSCTL_HANDLER_ARGS
@@ -3081,7 +3071,7 @@ sysctl_loc_stats SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	char buf[384];
 	int n;
-	lck_mtx_lock(&loc_lock);
+	nami_kpi_mtx_lock(loc_lock);
 	n = snprintf(buf, sizeof(buf),
 	    "active %d srv %d(%u:%x) | on %d pds %d lock %s(%s) time %d xtra %s | "
 	    "sess %d own %d | fix %u(good %u) ind %u sv %u | req %u clk %u xinj %u drop %u qdrop %u",
@@ -3089,14 +3079,27 @@ sysctl_loc_stats SYSCTL_HANDLER_ARGS
 	    w_time, xt.state == 2 ? "done" : xt.state == 1 ? "sending" : w_xtra[0] ? "idle" : "off",
 	    sess, sess_owner, nfix_all, nfix_good, npos_sent, last_nsv,
 	    pds_inited ? pds.nreq : 0u, n_time_ok, xt.n_inj, dropped, pkt_q_drop);
-	lck_mtx_unlock(&loc_lock);
+	nami_kpi_mtx_unlock(loc_lock);
 	if (n < 0) {
 		n = 0;
 	}
 	return SYSCTL_OUT(req, buf, (size_t)n + 1);
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, loc_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_loc_stats, "A",
-    "redfin 1307: kernel GNSS bridge state and counters");
+
+void sweet_loc_early_init(void);
+void
+sweet_loc_early_init(void)
+{
+	if (loc_lock == NULL) {
+		loc_lock = nami_kpi_mtx_alloc("sweet-loc");
+	}
+	(void)nami_kpi_sysctl_add_proc("net", "loc_kernel", NAMI_SYSCTL_RD, "I", NULL, 0, sysctl_loc_kernel,
+	    "redfin 1307: 1 = kernel QMI LOC + PDS bridge owns GNSS (sweetlocd unnecessary)");
+	(void)nami_kpi_sysctl_add_proc("net", "loc_reload", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_loc_reload,
+	    "redfin 1307: write 1 to re-read /var/local/loc.on immediately");
+	(void)nami_kpi_sysctl_add_proc("net", "loc_stats", NAMI_SYSCTL_RD, "A", NULL, 0, sysctl_loc_stats,
+	    "redfin 1307: kernel GNSS bridge state and counters");
+}
 
 void
 sweet_loc_init(void)

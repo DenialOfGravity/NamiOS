@@ -27,10 +27,8 @@
 #include <sys/proc.h>
 #include <sys/socket.h>
 #include <sys/sysctl.h>
-#include "nami_sysctl.h"
 #include <netinet/in.h>
-#include <kern/locks.h>
-#include <kern/kalloc.h>
+#include <kern/clock.h>
 #include <kern/thread.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
@@ -67,8 +65,7 @@ struct ims_pkt {
 	uint8_t d[];
 };
 
-static LCK_GRP_DECLARE(ims_grp, "sweet_ims");
-static LCK_MTX_DECLARE(ims_lock, &ims_grp);
+static nami_kpi_mtx_t ims_lock;
 static struct ims_pkt *ims_first, *ims_last;
 static uint32_t ims_q_count, ims_q_dropped;
 static bool ims_wake_flag, ims_ready;
@@ -111,10 +108,10 @@ sweet_ims_wake(void)
 	if (!ims_ready) {
 		return;
 	}
-	lck_mtx_lock(&ims_lock);
+	nami_kpi_mtx_lock(ims_lock);
 	ims_wake_flag = true;
 	wakeup(&ims_wake_flag);
-	lck_mtx_unlock(&ims_lock);
+	nami_kpi_mtx_unlock(ims_lock);
 }
 
 void
@@ -123,7 +120,7 @@ sweet_ims_enqueue(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n)
 	if (!ims_ready || n > 8192) {
 		return;
 	}
-	struct ims_pkt *p = kalloc_data(sizeof(*p) + n, Z_WAITOK);
+	struct ims_pkt *p = nami_kpi_alloc(sizeof(*p) + n);
 	if (p == NULL) {
 		return;
 	}
@@ -133,7 +130,7 @@ sweet_ims_enqueue(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n)
 	if (n) {
 		memcpy(p->d, d, n);
 	}
-	lck_mtx_lock(&ims_lock);
+	nami_kpi_mtx_lock(ims_lock);
 	if (ims_q_count < 128) {
 		if (ims_last != NULL) {
 			ims_last->next = p;
@@ -148,16 +145,16 @@ sweet_ims_enqueue(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n)
 	} else {
 		ims_q_dropped++;
 	}
-	lck_mtx_unlock(&ims_lock);
+	nami_kpi_mtx_unlock(ims_lock);
 	if (p != NULL) {
-		kfree_data(p, sizeof(*p) + n);
+		nami_kpi_free(p, sizeof(*p) + n);
 	}
 }
 
 static struct ims_pkt *
 ims_pop(void)
 {
-	lck_mtx_lock(&ims_lock);
+	nami_kpi_mtx_lock(ims_lock);
 	struct ims_pkt *p = ims_first;
 	if (p != NULL) {
 		ims_first = p->next;
@@ -166,7 +163,7 @@ ims_pop(void)
 		}
 		ims_q_count--;
 	}
-	lck_mtx_unlock(&ims_lock);
+	nami_kpi_mtx_unlock(ims_lock);
 	return p;
 }
 
@@ -660,7 +657,7 @@ ims_thread(__unused void *param, __unused wait_result_t wr)
 		struct ims_pkt *p;
 		while ((p = ims_pop()) != NULL) {
 			ims_handle(&p->h, p->d, p->n);
-			kfree_data(p, sizeof(*p) + p->n);
+			nami_kpi_free(p, sizeof(*p) + p->n);
 		}
 		if (up && ims_on && !announced) {
 			uint32_t vi;
@@ -698,15 +695,20 @@ ims_thread(__unused void *param, __unused wait_result_t wr)
 				conn_failed(cn, "no answer in time");
 			}
 		}
-		lck_mtx_lock(&ims_lock);
+		nami_kpi_mtx_lock(ims_lock);
 		if (!ims_wake_flag && ims_first == NULL) {
-			struct timespec ts = { .tv_sec = 0, .tv_nsec = 250 * 1000 * 1000 };
 			bool idle = (conns[0].st == C_IDLE || conns[0].st == C_UP) &&
 			    (conns[1].st == C_IDLE || conns[1].st == C_UP) && ims_on == (int)announced;
-			(void)msleep(&ims_wake_flag, &ims_lock, PZERO, "sweetims", idle ? NULL : &ts);
+			if (idle) {
+				(void)nami_kpi_mtx_sleep(ims_lock, &ims_wake_flag, THREAD_UNINT);
+			} else {
+				uint64_t dl = 0;
+				clock_interval_to_deadline(250, NSEC_PER_MSEC, &dl);
+				(void)nami_kpi_mtx_sleep_deadline(ims_lock, &ims_wake_flag, THREAD_UNINT, dl);
+			}
 		}
 		ims_wake_flag = false;
-		lck_mtx_unlock(&ims_lock);
+		nami_kpi_mtx_unlock(ims_lock);
 	}
 }
 
@@ -740,8 +742,6 @@ sysctl_ims_on SYSCTL_HANDLER_ARGS
 	}
 	return e;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, ims, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_ims_on, "I",
-    "TEL-06: serve the modem's IMS data requests (VoLTE); 0 = withdraw the service, the modem leaves IMS");
 
 static int
 sysctl_ims_state SYSCTL_HANDLER_ARGS
@@ -761,6 +761,17 @@ sysctl_ims_state SYSCTL_HANDLER_ARGS
 	    reg_tech, svc_voice, svc_sms, n_req, n_up, n_fail, n_lost, ims_q_dropped);
 	return SYSCTL_OUT(req, s, strlen(s) + 1);
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, ims_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_ims_state, "A",
-    "TEL-06: the modem's IMS connection and registration (registration 2 = registered; voice/sms 2 = available)");
+
+void sweet_ims_early_init(void);
+void
+sweet_ims_early_init(void)
+{
+	if (ims_lock == NULL) {
+		ims_lock = nami_kpi_mtx_alloc("sweet_ims");
+	}
+	(void)nami_kpi_sysctl_add_proc("net", "ims", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_ims_on,
+	    "TEL-06: serve the modem's IMS data requests (VoLTE); 0 = withdraw the service, the modem leaves IMS");
+	(void)nami_kpi_sysctl_add_proc("net", "ims_state", NAMI_SYSCTL_RD, "A", NULL, 0, sysctl_ims_state,
+	    "TEL-06: the modem's IMS connection and registration (registration 2 = registered; voice/sms 2 = available)");
+}
 #endif /* ARM64_BOARD_CONFIG_NAMI */

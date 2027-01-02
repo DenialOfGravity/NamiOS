@@ -51,20 +51,16 @@
  */
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <kern/clock.h>
-#include <kern/locks.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include <libkern/libkern.h>
-#include <libkern/OSAtomic.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
-#include <vm/memory_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
-#include "nami_sysctl.h"
-#include <sys/redwood_audio.h>
+#include "nami_redwood_audio.h"
 
 extern kern_return_t thread_terminate(thread_t thread);
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
@@ -125,8 +121,7 @@ static uint64_t vp_audio_sid_bits;
 #define DL_RING_SLIP            1440            /* 30 ms: the least fill over a second above it -> -1 sample per frame */
 #define PACED_LINES_S           30              /* 1 s lines for the first 30 s (ringback included) */
 
-static LCK_GRP_DECLARE(vproxy_lock_group, "sweet-vproxy");
-static LCK_MTX_DECLARE(stats_lock, &vproxy_lock_group);
+static nami_kpi_mtx_t stats_lock;
 
 static struct {
 	vm_offset_t va;
@@ -146,7 +141,7 @@ static int vp_gain_db[2];                       /* kern.sweet_voice_proxy_gain_d
 /* 1450 (TEL-04): live uplink mute and in-band Q.23 DTMF synthesis */
 static int vp_mute;                             /* kern.sweet_voice_mute: 0 unmuted (default), 1 uplink PCM zeroed */
 static int vp_ul_dtmf = 1;                      /* kern.sweet_voice_proxy_dtmf: 1 in-band uplink DTMF synthesis (default), 0 off */
-static LCK_MTX_DECLARE(ul_dtmf_lock, &vproxy_lock_group);
+static nami_kpi_mtx_t ul_dtmf_lock;
 static char ul_dtmf_q[32];
 static uint8_t ul_dtmf_head, ul_dtmf_tail;
 static bool ul_dtmf_cont;
@@ -275,17 +270,17 @@ px_events(__unused uint8_t service, __unused uint16_t port, uint32_t opcode, uin
 	if ((token & 0xff000000u) == DL_TOKEN && payload[0] == AFE_PORT_DATA_CMD_RT_PROXY_PORT_READ_V2 && (token & 0xff) < SLOTS) {
 		dl_at[token & 0xff] = mach_absolute_time();
 		if (payload[1] != 0) {
-			OSBitOrAtomic(1u << (token & 0xff), &dl_bad);
+			__atomic_fetch_or(&dl_bad, 1u << (token & 0xff), __ATOMIC_RELEASE);
 		}
-		OSBitOrAtomic(1u << (token & 0xff), &dl_done);
+		__atomic_fetch_or(&dl_done, 1u << (token & 0xff), __ATOMIC_RELEASE);
 		thread_wakeup(&px_wake);
 		return true;
 	}
 	if ((token & 0xff000000u) == UL_TOKEN && payload[0] == AFE_PORT_DATA_CMD_RT_PROXY_PORT_WRITE_V2 && (token & 0xff) < SLOTS) {
 		if (payload[1] != 0) {
-			OSBitOrAtomic(1u << (token & 0xff), &ul_bad);
+			__atomic_fetch_or(&ul_bad, 1u << (token & 0xff), __ATOMIC_RELEASE);
 		}
-		OSBitOrAtomic(1u << (token & 0xff), &ul_done);
+		__atomic_fetch_or(&ul_done, 1u << (token & 0xff), __ATOMIC_RELEASE);
 		thread_wakeup(&px_wake);
 		return true;
 	}
@@ -842,7 +837,7 @@ ul_dtmf_lookup(char ch, int *row, int *col)
 void
 sweet_vproxy_ul_dtmf(uint32_t msg, const char *digits, uint32_t ndigits)
 {
-	lck_mtx_lock(&ul_dtmf_lock);
+	nami_kpi_mtx_lock(ul_dtmf_lock);
 	if (msg == 0x0029 && digits && ndigits >= 1) {
 		int r, c;
 		if (ul_dtmf_lookup(digits[0], &r, &c)) {
@@ -870,7 +865,7 @@ sweet_vproxy_ul_dtmf(uint32_t msg, const char *digits, uint32_t ndigits)
 			}
 		}
 	}
-	lck_mtx_unlock(&ul_dtmf_lock);
+	nami_kpi_mtx_unlock(ul_dtmf_lock);
 }
 
 static uint32_t
@@ -879,7 +874,7 @@ ul_dtmf_mix(volatile int16_t *dst, uint32_t n, uint32_t rate, uint32_t peak)
 	int row, col;
 	uint32_t ph_lo, ph_hi;
 
-	lck_mtx_lock(&ul_dtmf_lock);
+	nami_kpi_mtx_lock(ul_dtmf_lock);
 	if (!ul_dtmf_cont && ul_dtmf_rem_ms == 0 && ul_dtmf_head != ul_dtmf_tail) {
 		char ch = ul_dtmf_q[ul_dtmf_head];
 		ul_dtmf_head = (uint8_t)((ul_dtmf_head + 1) % sizeof(ul_dtmf_q));
@@ -931,7 +926,7 @@ ul_dtmf_mix(volatile int16_t *dst, uint32_t n, uint32_t rate, uint32_t peak)
 			ul_dtmf_rem_ms -= 10;
 		}
 	}
-	lck_mtx_unlock(&ul_dtmf_lock);
+	nami_kpi_mtx_unlock(ul_dtmf_lock);
 	return peak;
 }
 
@@ -1137,10 +1132,10 @@ px_thread(__unused void *parameter, __unused wait_result_t result)
 				stats_format(line, sizeof(line), "1s", &cw, queued);
 				SAY("%s\n", line);
 			}
-			lck_mtx_lock(&stats_lock);
+			nami_kpi_mtx_lock(stats_lock);
 			win_add(&ct, &cw);
 			stats_format(stats_text, sizeof(stats_text), "call so far", &ct, queued);
-			lck_mtx_unlock(&stats_lock);
+			nami_kpi_mtx_unlock(stats_lock);
 			win_reset(&cw);
 		}
 		assert_wait_timeout((event_t)&px_wake, THREAD_UNINT, 10, NSEC_PER_MSEC);
@@ -1151,10 +1146,10 @@ px_thread(__unused void *parameter, __unused wait_result_t result)
 			thread_block(THREAD_CONTINUE_NULL);
 		}
 	}
-	lck_mtx_lock(&stats_lock);
+	nami_kpi_mtx_lock(stats_lock);
 	win_add(&ct, &cw);
 	win_reset(&cw);
-	lck_mtx_unlock(&stats_lock);
+	nami_kpi_mtx_unlock(stats_lock);
 	__atomic_store_n(&thread_runs, false, __ATOMIC_RELEASE);
 	thread_wakeup(&thread_runs);
 	thread_terminate(current_thread());
@@ -1311,10 +1306,10 @@ px_thread_paced(__unused void *parameter, __unused wait_result_t result)
 				stats_format(line, sizeof(line), "1s", &cw, queued);
 				SAY("%s\n", line);
 			}
-			lck_mtx_lock(&stats_lock);
+			nami_kpi_mtx_lock(stats_lock);
 			win_add(&ct, &cw);
 			stats_format(stats_text, sizeof(stats_text), "call so far", &ct, queued);
-			lck_mtx_unlock(&stats_lock);
+			nami_kpi_mtx_unlock(stats_lock);
 			win_reset(&cw);
 		}
 
@@ -1327,10 +1322,10 @@ px_thread_paced(__unused void *parameter, __unused wait_result_t result)
 			thread_block(THREAD_CONTINUE_NULL);
 		}
 	}
-	lck_mtx_lock(&stats_lock);
+	nami_kpi_mtx_lock(stats_lock);
 	win_add(&ct, &cw);
 	win_reset(&cw);
-	lck_mtx_unlock(&stats_lock);
+	nami_kpi_mtx_unlock(stats_lock);
 	__atomic_store_n(&thread_runs, false, __ATOMIC_RELEASE);
 	thread_wakeup(&thread_runs);
 	thread_terminate(current_thread());
@@ -1358,13 +1353,13 @@ sweet_vproxy_run(void)
 	tone_on = false;
 	tone_onset_mach = 0;
 	dtmf_last_ms = 0x7fffffff;
-	lck_mtx_lock(&ul_dtmf_lock);
+	nami_kpi_mtx_lock(ul_dtmf_lock);
 	ul_dtmf_head = ul_dtmf_tail = 0;
 	ul_dtmf_cont = false;
 	ul_dtmf_row = ul_dtmf_col = -1;
 	ul_dtmf_rem_ms = 0;
 	ul_dtmf_ph_lo = ul_dtmf_ph_hi = 0;
-	lck_mtx_unlock(&ul_dtmf_lock);
+	nami_kpi_mtx_unlock(ul_dtmf_lock);
 	paced = __atomic_load_n(&vp_pace, __ATOMIC_RELAXED) != 0; /* 1095: kern.sweet_voice_proxy_pace, read once per call */
 	dl_last_ok = false;
 	call_began_us = now_us();
@@ -1411,7 +1406,7 @@ sweet_vproxy_stop(const char *why)
 		__atomic_store_n(&stop_req, true, __ATOMIC_RELEASE);
 		thread_wakeup(&px_wake);
 		for (unsigned ms = 0; ms < 1500 && __atomic_load_n(&thread_runs, __ATOMIC_ACQUIRE); ms += 10) {
-			delay_for_interval(10, NSEC_PER_MSEC);
+			nami_kpi_sleep_ms(10);
 		}
 		still_running = __atomic_load_n(&thread_runs, __ATOMIC_ACQUIRE);
 		if (still_running) {
@@ -1427,10 +1422,10 @@ sweet_vproxy_stop(const char *why)
 			uint32_t ring, queued, under, periods;
 
 			redwood_sound_call_state(&ring, &queued, &under, &periods);
-			lck_mtx_lock(&stats_lock);
+			nami_kpi_mtx_lock(stats_lock);
 			stats_format(line, sizeof(line), "call end", &ct, queued);
 			strlcpy(stats_text, line, sizeof(stats_text));
-			lck_mtx_unlock(&stats_lock);
+			nami_kpi_mtx_unlock(stats_lock);
 			SAY("%s (%llu s; DTMF latency last %d ms; AFE events start %u stop %u low %u high %u)\n", line,
 			    (now_us() - call_began_us) / 1000000, dtmf_last_ms == 0x7fffffff ? 0 : dtmf_last_ms, ev_start, ev_stop, ev_lwm,
 			    ev_hwm);
@@ -1449,13 +1444,11 @@ sysctl_stats SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	char b[sizeof(stats_text)];
 
-	lck_mtx_lock(&stats_lock);
+	nami_kpi_mtx_lock(stats_lock);
 	strlcpy(b, stats_text[0] ? stats_text : "no call on the proxy yet", sizeof(b));
-	lck_mtx_unlock(&stats_lock);
+	nami_kpi_mtx_unlock(stats_lock);
 	return SYSCTL_OUT(req, b, strlen(b) + 1);
 }
-SYSCTL_PROC(_nami_audio, OID_AUTO, voice_proxy_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_stats, "A",
-    "redfin 1090: the voice proxy's counters (this call so far, or the last call's totals)");
 
 /* 1095 */
 static int
@@ -1475,8 +1468,6 @@ sysctl_pace SYSCTL_HANDLER_ARGS
 	    v ? "paced: one read/write per 10 ms period" : "1090: re-sent on each answer");
 	return 0;
 }
-SYSCTL_PROC(_nami_audio, OID_AUTO, voice_proxy_pace, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_pace, "I",
-    "redfin 1095: 1 (default) the proxy's reads/writes paced at one per 10 ms period, 0 = 1090 (re-sent on each answer)");
 
 static int
 sysctl_gain SYSCTL_HANDLER_ARGS
@@ -1494,10 +1485,6 @@ sysctl_gain SYSCTL_HANDLER_ARGS
 	SAY("kern.sweet_voice_proxy_gain_%s = %+d dB (live)\n", dir ? "ul" : "dl", v);
 	return 0;
 }
-SYSCTL_PROC(_nami_audio, OID_AUTO, voice_proxy_gain_dl, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, (void *)0, 0, sysctl_gain, "I",
-    "redfin 1095: downlink gain in dB on the proxy path (-24..+24, default 0)");
-SYSCTL_PROC(_nami_audio, OID_AUTO, voice_proxy_gain_ul, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, (void *)1, 0, sysctl_gain, "I",
-    "redfin 1095: uplink gain in dB on the proxy path (-24..+24, default 0)");
 
 /* 1450 (TEL-04) */
 int
@@ -1525,8 +1512,28 @@ sysctl_vp_flag SYSCTL_HANDLER_ARGS
 	}
 	return 0;
 }
-SYSCTL_PROC(_nami_audio, OID_AUTO, voice_mute, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, &vp_mute, 0,
-    sysctl_vp_flag, "I", "redfin 1450 (TEL-04): mute uplink (0 unmuted default, 1 muted on both CVS direct and proxy paths)");
-SYSCTL_PROC(_nami_audio, OID_AUTO, voice_proxy_dtmf, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &vp_ul_dtmf, 0,
-    sysctl_vp_flag, "I", "redfin 1450 (TEL-04): synthesize Q.23 in-band DTMF tones onto uplink PCM (1 default, 0 off)");
+
+void sweet_vproxy_early_init(void);
+void
+sweet_vproxy_early_init(void)
+{
+	if (stats_lock == NULL) {
+		stats_lock = nami_kpi_mtx_alloc("sweet-vproxy-stats");
+	}
+	if (ul_dtmf_lock == NULL) {
+		ul_dtmf_lock = nami_kpi_mtx_alloc("sweet-vproxy-dtmf");
+	}
+	(void)nami_kpi_sysctl_add_proc("audio", "voice_proxy_stats", NAMI_SYSCTL_RD, "A", NULL, 0, sysctl_stats,
+	    "redfin 1090: the voice proxy's counters (this call so far, or the last call's totals)");
+	(void)nami_kpi_sysctl_add_proc("audio", "voice_proxy_pace", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_pace,
+	    "redfin 1095: 1 (default) the proxy's reads/writes paced at one per 10 ms period, 0 = 1090 (re-sent on each answer)");
+	(void)nami_kpi_sysctl_add_proc("audio", "voice_proxy_gain_dl", NAMI_SYSCTL_RW, "I", (void *)0, 0, sysctl_gain,
+	    "redfin 1095: downlink gain in dB on the proxy path (-24..+24, default 0)");
+	(void)nami_kpi_sysctl_add_proc("audio", "voice_proxy_gain_ul", NAMI_SYSCTL_RW, "I", (void *)1, 0, sysctl_gain,
+	    "redfin 1095: uplink gain in dB on the proxy path (-24..+24, default 0)");
+	(void)nami_kpi_sysctl_add_proc("audio", "voice_mute", NAMI_SYSCTL_RW | NAMI_SYSCTL_ANYBODY, "I", &vp_mute, 0,
+	    sysctl_vp_flag, "redfin 1450 (TEL-04): mute uplink (0 unmuted default, 1 muted on both CVS direct and proxy paths)");
+	(void)nami_kpi_sysctl_add_proc("audio", "voice_proxy_dtmf", NAMI_SYSCTL_RW, "I", &vp_ul_dtmf, 0,
+	    sysctl_vp_flag, "redfin 1450 (TEL-04): synthesize Q.23 in-band DTMF tones onto uplink PCM (1 default, 0 off)");
+}
 #endif /* ARM64_BOARD_CONFIG_NAMI */

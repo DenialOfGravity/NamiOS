@@ -18,13 +18,9 @@
 #include <sys/fcntl.h>
 #include <sys/proc.h>
 #include <sys/sysctl.h>
-#include "nami_sysctl.h"
 #include <sys/uio.h>
 #include <sys/vnode.h>
-#include <sys/vnode_internal.h>
 #include <kern/clock.h>
-#include <kern/kalloc.h>
-#include <kern/locks.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
@@ -37,6 +33,7 @@
 #include "nami_bt_vsc.h"
 #include "nami_qcom_soc.h"
 #include "nami_bus.h"
+#include "nami_kpi.h"
 
 extern kern_return_t kernel_thread_start(thread_continue_t, void *, thread_t *);
 extern void thread_deallocate(thread_t);
@@ -121,9 +118,8 @@ struct bt_tlv_info {
 	uint32_t nvm_off, nvm_len;
 };
 
-static LCK_GRP_DECLARE(bt_grp, "sweet-bt");
-static LCK_MTX_DECLARE(bt_tx_mtx, &bt_grp);
-static LCK_MTX_DECLARE(bt_mtx, &bt_grp);
+static nami_kpi_mtx_t bt_tx_mtx;
+static nami_kpi_mtx_t bt_mtx;
 
 static int bt_ready_state;
 static int bt_vsc_mode = 1;
@@ -223,8 +219,6 @@ sysctl_bt_kernel SYSCTL_HANDLER_ARGS
 	int v = nami_bt_kernel_mode() ? 1 : 0;
 	return SYSCTL_OUT(req, &v, sizeof(v));
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, bt_kernel, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_bt_kernel, "I",
-    "redfin 1305: kernel BT bridge active");
 
 static int
 sysctl_bt_ready SYSCTL_HANDLER_ARGS
@@ -233,23 +227,6 @@ sysctl_bt_ready SYSCTL_HANDLER_ARGS
 	int v = bt_ready_state;
 	return SYSCTL_OUT(req, &v, sizeof(v));
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, bt_ready, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_bt_ready, "I",
-    "redfin 1305: kernel BT readiness (0 init, 1 ready, <0 err)");
-
-SYSCTL_INT(_nami_net, OID_AUTO, bt_vsc, CTLFLAG_RW | CTLFLAG_LOCKED, &bt_vsc_mode, 0,
-    "redfin 1305: BT VSC shim mode (0 off, 1 rules, 2 catch-all)");
-SYSCTL_INT(_nami_net, OID_AUTO, bt_compat, CTLFLAG_RW | CTLFLAG_LOCKED, &bt_compat_mode, 0,
-    "redfin 1305: BT HCI compat CC fixups (0 off, 1 on)");
-SYSCTL_INT(_nami_net, OID_AUTO, bt_fwd_vendor, CTLFLAG_RW | CTLFLAG_LOCKED, &bt_fwd_vendor, 0,
-    "redfin 1305: BT forward vendor cmds (0 off, 1 on)");
-SYSCTL_INT(_nami_net, OID_AUTO, bt_sco_refuse, CTLFLAG_RW | CTLFLAG_LOCKED, &bt_sco_refuse, 0,
-    "redfin 1470 (TEL-06a): refuse SCO/eSCO setup and drop H4_SCO packets (1 default, 0 pass through)");
-SYSCTL_INT(_nami_net, OID_AUTO, bt_sco, CTLFLAG_RW | CTLFLAG_LOCKED, &bt_sco_hci, 0,
-    "redfin 1480 (TEL-06b): HFP SCO over HCI via 0x043d/0x043e Data_Path=0 (1 default on, 0 off)");
-SYSCTL_INT(_nami_net, OID_AUTO, bt_jam_sec, CTLFLAG_RW | CTLFLAG_LOCKED, &bt_jam_sec, 0,
-    "redfin 1470 (TEL-06a): WCN3998 jam watchdog timeout in seconds (5 default, 0 off)");
-SYSCTL_INT(_nami_net, OID_AUTO, bt_trace, CTLFLAG_RW | CTLFLAG_LOCKED, &bt_trace, 0,
-    "NET-04: HCI packet trace to klog (0 off, 1 on)");
 
 static void
 bt_trace_pkt(const char *tag, uint8_t type, const uint8_t *data, unsigned len)
@@ -278,13 +255,11 @@ sysctl_bt_recover SYSCTL_HANDLER_ARGS
 	if (v != 1) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&bt_mtx);
+	nami_kpi_mtx_lock(bt_mtx);
 	bt_trigger_recover_locked("sysctl");
-	lck_mtx_unlock(&bt_mtx);
+	nami_kpi_mtx_unlock(bt_mtx);
 	return 0;
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, bt_recover, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_bt_recover, "I",
-    "redfin 1470 (TEL-06a): write 1 to force WCN3998 reset and re-init without reboot");
 
 static int
 sysctl_bt_stats SYSCTL_HANDLER_ARGS
@@ -292,12 +267,12 @@ sysctl_bt_stats SYSCTL_HANDLER_ARGS
 #pragma unused(oidp, arg1, arg2)
 	char buf[512];
 	uint32_t cur_baud = 0, cur_os = 0;
-	lck_mtx_lock(&bt_tx_mtx);
+	nami_kpi_mtx_lock(bt_tx_mtx);
 	if (bt.uart != NULL) {
 		cur_baud = nami_uart_get_baud(bt.uart);
 		(void)nami_uart_get_param(bt.uart, NAMI_UART_PARAM_OVERSAMPLING, &cur_os);
 	}
-	lck_mtx_unlock(&bt_tx_mtx);
+	nami_kpi_mtx_unlock(bt_tx_mtx);
 	int n = snprintf(buf, sizeof(buf),
 	    "ready %d | baud %u os %u | soc %#x rom %#x patch %#x | bd %02x:%02x:%02x:%02x:%02x:%02x | "
 	    "host %lluB/%lluP ctrl %lluP fake %u fix %u | ibs fd=%llu fe=%llu fc=%llu ack=%llu wtx=%llu junk=%llu | "
@@ -321,18 +296,16 @@ sysctl_bt_stats SYSCTL_HANDLER_ARGS
 	    (unsigned long long)bt.n_hwerr, (unsigned long long)bt.diag_drop);
 	return SYSCTL_OUT(req, buf, (size_t)n + 1);
 }
-SYSCTL_PROC(_nami_net, OID_AUTO, bt_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, sysctl_bt_stats, "A",
-    "redfin 1305: kernel BT bridge counters");
 
 /* ---- VFS helpers ---- */
 
 static bool
 bt_vfs_exists(const char *path)
 {
-	if (rootvnode == NULLVP) {
+	if (!nami_kpi_rootfs_ready()) {
 		return false;
 	}
-	vfs_context_t ctx = vfs_context_kernel();
+	vfs_context_t ctx = nami_kpi_vfs_context_kernel();
 	vnode_t vp = NULLVP;
 	if (vnode_lookup(path, 0, &vp, ctx) != 0) {
 		return false;
@@ -345,10 +318,10 @@ static uint8_t *
 bt_read_file(const char *path, size_t *out_len, size_t max_len)
 {
 	*out_len = 0;
-	if (rootvnode == NULLVP) {
+	if (!nami_kpi_rootfs_ready()) {
 		return NULL;
 	}
-	vfs_context_t ctx = vfs_context_kernel();
+	vfs_context_t ctx = nami_kpi_vfs_context_kernel();
 	vnode_t vp = NULLVP;
 	if (vnode_lookup(path, 0, &vp, ctx) != 0) {
 		return NULL;
@@ -361,7 +334,7 @@ bt_read_file(const char *path, size_t *out_len, size_t max_len)
 		return NULL;
 	}
 	size_t sz = (size_t)va.va_data_size;
-	uint8_t *buf = kalloc_data(sz, Z_WAITOK);
+	uint8_t *buf = nami_kpi_alloc(sz);
 	if (!buf) {
 		vnode_put(vp);
 		return NULL;
@@ -371,7 +344,7 @@ bt_read_file(const char *path, size_t *out_len, size_t max_len)
 	    vfs_context_ucred(ctx), &left, vfs_context_proc(ctx));
 	vnode_put(vp);
 	if (e != 0 || left != 0) {
-		kfree_data(buf, sz);
+		nami_kpi_free(buf, sz);
 		return NULL;
 	}
 	*out_len = sz;
@@ -381,13 +354,16 @@ bt_read_file(const char *path, size_t *out_len, size_t max_len)
 static int
 bt_write_pid_file(const char *path, const char *str)
 {
-	vfs_context_t ctx = vfs_context_kernel();
+	vfs_context_t ctx = nami_kpi_vfs_context_kernel();
 	vnode_t vp = NULLVP;
 	int err = vnode_open(path, O_CREAT | O_TRUNC | FWRITE, 0644, 0, &vp, ctx);
 	if (err) {
 		return err;
 	}
-	(void)vnode_setsize(vp, 0, 0, ctx);
+	struct vnode_attr va_trunc;
+	VATTR_INIT(&va_trunc);
+	VATTR_SET(&va_trunc, va_data_size, 0);
+	(void)vnode_setattr(vp, &va_trunc, ctx);
 	int resid = 0;
 	int len = (int)strlen(str);
 	err = vn_rdwr(UIO_WRITE, vp, (caddr_t)__DECONST(char *, str), len, 0, UIO_SYSSPACE, IO_UNIT,
@@ -441,7 +417,7 @@ bt_wland_mv(const char *res, uint32_t def)
 			break;
 		}
 	}
-	kfree_data(b, n);
+	nami_kpi_free(b, n);
 	return def;
 }
 
@@ -647,23 +623,23 @@ bt_h4_feed(struct bt_h4 *p, uint8_t *c)
 static int
 bt_uart_tx(const uint8_t *buf, unsigned n)
 {
-	lck_mtx_lock(&bt_tx_mtx);
+	nami_kpi_mtx_lock(bt_tx_mtx);
 	if (!bt.uart) {
-		lck_mtx_unlock(&bt_tx_mtx);
+		nami_kpi_mtx_unlock(bt_tx_mtx);
 		return ENXIO;
 	}
 	int e = nami_uart_write(bt.uart, buf, n);
-	lck_mtx_unlock(&bt_tx_mtx);
+	nami_kpi_mtx_unlock(bt_tx_mtx);
 	return e;
 }
 
 static void
 bt_uart_close_locked_tx(void)
 {
-	lck_mtx_lock(&bt_tx_mtx);
+	nami_kpi_mtx_lock(bt_tx_mtx);
 	nami_uart_port_t *u = bt.uart;
 	bt.uart = NULL;
-	lck_mtx_unlock(&bt_tx_mtx);
+	nami_kpi_mtx_unlock(bt_tx_mtx);
 	if (u != NULL) {
 		nami_uart_close(u);
 	}
@@ -682,20 +658,20 @@ bt_ibs_handle_clean(uint8_t c, bool bridge)
 	if (c == IBS_WAKE_IND) {
 		uint8_t a = IBS_WAKE_ACK;
 		(void)bt_uart_tx(&a, 1);
-		lck_mtx_lock(&bt_mtx);
+		nami_kpi_mtx_lock(bt_mtx);
 		bt.n_wake_ack++;
 		bt.peer_asleep = false;
 		wakeup(&bt.wake_chan);
-		lck_mtx_unlock(&bt_mtx);
+		nami_kpi_mtx_unlock(bt_mtx);
 	} else if (c == IBS_SLEEP_IND) {
-		lck_mtx_lock(&bt_mtx);
+		nami_kpi_mtx_lock(bt_mtx);
 		bt.peer_asleep = true;
-		lck_mtx_unlock(&bt_mtx);
+		nami_kpi_mtx_unlock(bt_mtx);
 	} else if (c == IBS_WAKE_ACK) {
-		lck_mtx_lock(&bt_mtx);
+		nami_kpi_mtx_lock(bt_mtx);
 		bt.peer_asleep = false;
 		wakeup(&bt.wake_chan);
-		lck_mtx_unlock(&bt_mtx);
+		nami_kpi_mtx_unlock(bt_mtx);
 	}
 }
 
@@ -1106,7 +1082,7 @@ qca_download(const char *path, const struct bt_qca_ver *v, int baud_idx)
 	struct bt_tlv_info ti;
 	if (tlv_parse(buf, n, &ti) != 0) {
 		BT_SAY("bad TLV header in %s\n", path);
-		kfree_data(buf, n);
+		nami_kpi_free(buf, n);
 		return -1;
 	}
 	int mode = 0;
@@ -1160,7 +1136,7 @@ qca_download(const char *path, const struct bt_qca_ver *v, int baud_idx)
 	if (!rc) {
 		BT_SAY("%s: %u segments in %llu ms\n", path, segs, (unsigned long long)(bt_now_ms() - t0));
 	}
-	kfree_data(buf, n);
+	nami_kpi_free(buf, n);
 	return rc;
 }
 
@@ -1363,11 +1339,11 @@ bt_trigger_recover_locked(const char *why)
 	bt.recovering = true;
 	bt.recover_req++;
 	BT_SAY("recovery requested (%s, req #%u)\n", why, bt.recover_req);
-	lck_mtx_unlock(&bt_mtx);
+	nami_kpi_mtx_unlock(bt_mtx);
 	if (bt.uart) {
 		nami_uart_shutdown(bt.uart);
 	}
-	lck_mtx_lock(&bt_mtx);
+	nami_kpi_mtx_lock(bt_mtx);
 	wakeup(&bt.wd_chan);
 }
 
@@ -1389,31 +1365,31 @@ bt_hci_send_bridge(uint8_t type, const uint8_t *data, unsigned len)
 	if (len > H4_MAX) {
 		return;
 	}
-	lck_mtx_lock(&bt_mtx);
+	nami_kpi_mtx_lock(bt_mtx);
 	if (bt.ibs_on && bt.peer_asleep) {
 		uint8_t w = IBS_WAKE_IND;
 		uint64_t end = bt_now_ms() + 100u;
 		while (bt.peer_asleep && bt_now_ms() < end) {
 			bt.n_wake_tx++;
-			lck_mtx_unlock(&bt_mtx);
+			nami_kpi_mtx_unlock(bt_mtx);
 			(void)bt_uart_tx(&w, 1);
-			lck_mtx_lock(&bt_mtx);
+			nami_kpi_mtx_lock(bt_mtx);
 			if (!bt.peer_asleep) {
 				break;
 			}
 			uint64_t dl;
 			clock_interval_to_deadline(10u, NSEC_PER_MSEC, &dl);
 			(void)assert_wait_deadline(&bt.wake_chan, THREAD_UNINT, dl);
-			lck_mtx_unlock(&bt_mtx);
+			nami_kpi_mtx_unlock(bt_mtx);
 			(void)thread_block(THREAD_CONTINUE_NULL);
-			lck_mtx_lock(&bt_mtx);
+			nami_kpi_mtx_lock(bt_mtx);
 		}
 		if (bt.peer_asleep) {
 			bt.peer_asleep = false;
 		}
 	}
 	bt.n_tx++;
-	lck_mtx_unlock(&bt_mtx);
+	nami_kpi_mtx_unlock(bt_mtx);
 
 	uint8_t pkt[1 + H4_MAX];
 	pkt[0] = type;
@@ -1436,14 +1412,14 @@ bt_sync_set_le_rand_addr(const uint8_t addr[6])
 	cmd[2] = 0x06u;
 	memcpy(cmd + 3, addr, 6);
 
-	lck_mtx_lock(&bt_mtx);
+	nami_kpi_mtx_lock(bt_mtx);
 	bt.internal_rand_pending = true;
 	bt.internal_rand_st = 0xffu;
-	lck_mtx_unlock(&bt_mtx);
+	nami_kpi_mtx_unlock(bt_mtx);
 
 	bt_hci_send_bridge(H4_CMD, cmd, sizeof(cmd));
 
-	lck_mtx_lock(&bt_mtx);
+	nami_kpi_mtx_lock(bt_mtx);
 	uint64_t end = bt_now_ms() + 300u;
 	while (bt.internal_rand_pending && !bt.recovering) {
 		uint64_t now = bt_now_ms();
@@ -1454,15 +1430,15 @@ bt_sync_set_le_rand_addr(const uint8_t addr[6])
 		uint64_t dl;
 		clock_interval_to_deadline((uint32_t)(end - now), NSEC_PER_MSEC, &dl);
 		(void)assert_wait_deadline(&bt.rand_chan, THREAD_UNINT, dl);
-		lck_mtx_unlock(&bt_mtx);
+		nami_kpi_mtx_unlock(bt_mtx);
 		(void)thread_block(THREAD_CONTINUE_NULL);
-		lck_mtx_lock(&bt_mtx);
+		nami_kpi_mtx_lock(bt_mtx);
 	}
 	uint8_t st = bt.internal_rand_st;
 	if (st == 0x00u) {
 		bt.le_rand_addr_set = true;
 	}
-	lck_mtx_unlock(&bt_mtx);
+	nami_kpi_mtx_unlock(bt_mtx);
 	if (bt_trace || st != 0x00u) {
 		BT_SAY("internal LE_Set_Random_Address %02x:%02x:%02x:%02x:%02x:%02x -> status %#02x\n",
 		    addr[5], addr[4], addr[3], addr[2], addr[1], addr[0], st);
@@ -1525,11 +1501,11 @@ bt_sco_send_from_rx(const uint8_t *sco_data, unsigned len)
 	uint8_t pkt[1 + H4_MAX];
 	pkt[0] = H4_SCO;
 	memcpy(pkt + 1, sco_data, len);
-	lck_mtx_lock(&bt_mtx);
+	nami_kpi_mtx_lock(bt_mtx);
 	bt.peer_asleep = false;
 	bt.n_tx++;
 	uint64_t n = ++bt.sco_tx_pkts;
-	lck_mtx_unlock(&bt_mtx);
+	nami_kpi_mtx_unlock(bt_mtx);
 	if (n <= 4) {
 		BT_SAY("SCO TX #%llu handle %#04x len %u (RX-clocked)\n", (unsigned long long)n,
 		    len >= 2 ? (unsigned)(le16(sco_data) & 0x0fffu) : 0u, len);
@@ -1596,27 +1572,27 @@ bt_sco_handle_rx_msbc(const uint8_t *data, unsigned len)
 				host_pkt[2] = (uint8_t)((handle >> 8) & 0x0fu);
 				host_pkt[3] = (uint8_t)(MSBC_SAMPLES * 2u);
 				memcpy(host_pkt + 4, pcm, MSBC_SAMPLES * 2u);
-				lck_mtx_lock(&bt_mtx);
+				nami_kpi_mtx_lock(bt_mtx);
 				bt.sco_rx_decoded++;
-				lck_mtx_unlock(&bt_mtx);
+				nami_kpi_mtx_unlock(bt_mtx);
 			} else {
 				uint16_t eh = handle | (2u << 12); /* Packet_Status_Flag = lost/erroneous */
 				host_pkt[1] = (uint8_t)(eh & 0xffu);
 				host_pkt[2] = (uint8_t)(eh >> 8);
 				host_pkt[3] = (uint8_t)(MSBC_SAMPLES * 2u);
 				memset(host_pkt + 4, 0, MSBC_SAMPLES * 2u);
-				lck_mtx_lock(&bt_mtx);
+				nami_kpi_mtx_lock(bt_mtx);
 				bt.sco_rx_bad_crc++;
-				lck_mtx_unlock(&bt_mtx);
+				nami_kpi_mtx_unlock(bt_mtx);
 			}
 			nami_bt_to_host(host_pkt, sizeof(host_pkt));
 			sent_rx = true;
 		}
 	} else {
 		bt.sco_rx_acc_len = 0;
-		lck_mtx_lock(&bt_mtx);
+		nami_kpi_mtx_lock(bt_mtx);
 		bt.sco_rx_bad_crc++;
-		lck_mtx_unlock(&bt_mtx);
+		nami_kpi_mtx_unlock(bt_mtx);
 	}
 	if (!sent_rx && psf != 0) {
 		uint8_t host_pkt[1 + 3 + MSBC_SAMPLES * 2u];
@@ -1631,12 +1607,12 @@ bt_sco_handle_rx_msbc(const uint8_t *data, unsigned len)
 
 	/* 2. RX-clocked TX: pop 240B PCM -> encode 60B H2+mSBC -> send exact 63B H4_SCO to WCN3998 */
 	int16_t tx_pcm[MSBC_SAMPLES];
-	lck_mtx_lock(&bt_mtx);
+	nami_kpi_mtx_lock(bt_mtx);
 	bool active = (bt.sco_handle != 0 && bt.sco_handle == handle);
 	if (active) {
 		(void)bt_sco_tx_pop_locked((uint8_t *)tx_pcm, sizeof(tx_pcm));
 	}
-	lck_mtx_unlock(&bt_mtx);
+	nami_kpi_mtx_unlock(bt_mtx);
 	if (active) {
 		uint8_t tx_sco[3 + MSBC_H2_LEN];
 		tx_sco[0] = (uint8_t)(handle & 0xffu);
@@ -1667,12 +1643,12 @@ bt_sco_handle_rx_cvsd(const uint8_t *data, unsigned len)
 	/* 2. RX-clocked TX: pop plen bytes of 8 kHz Linear PCM -> send to WCN3998 */
 	unsigned chunk = (plen >= 2u && plen <= 240u) ? (plen & ~1u) : 120u;
 	uint8_t tx_sco[3 + 240];
-	lck_mtx_lock(&bt_mtx);
+	nami_kpi_mtx_lock(bt_mtx);
 	bool active = (bt.sco_handle != 0 && bt.sco_handle == handle);
 	if (active) {
 		(void)bt_sco_tx_pop_locked(tx_sco + 3, chunk);
 	}
-	lck_mtx_unlock(&bt_mtx);
+	nami_kpi_mtx_unlock(bt_mtx);
 	if (active) {
 		tx_sco[0] = (uint8_t)(handle & 0xffu);
 		tx_sco[1] = (uint8_t)((handle >> 8) & 0x0fu);
@@ -1687,12 +1663,12 @@ bt_handle_host_pkt(const struct bt_h4 *cp)
 	if (cp->type == H4_SCO) {
 		if (bt_sco_hci) {
 			unsigned plen = cp->got > 3 ? (unsigned)(cp->got - 3u) : 0u;
-			lck_mtx_lock(&bt_mtx);
+			nami_kpi_mtx_lock(bt_mtx);
 			uint64_t n = ++bt.sco_tx_host_pkts;
 			if (plen > 0) {
 				bt_sco_tx_push_locked(cp->data + 3, plen);
 			}
-			lck_mtx_unlock(&bt_mtx);
+			nami_kpi_mtx_unlock(bt_mtx);
 			if (n <= 4) {
 				BT_SAY("SCO host TX #%llu handle %#04x pcm %uB (queued)\n", (unsigned long long)n,
 				    cp->got >= 2 ? (unsigned)(le16(cp->data) & 0x0fffu) : 0u, plen);
@@ -1700,9 +1676,9 @@ bt_handle_host_pkt(const struct bt_h4 *cp)
 			return;
 		}
 		if (bt_sco_refuse) {
-			lck_mtx_lock(&bt_mtx);
+			nami_kpi_mtx_lock(bt_mtx);
 			uint32_t d = ++bt.sco_dropped_tx;
-			lck_mtx_unlock(&bt_mtx);
+			nami_kpi_mtx_unlock(bt_mtx);
 			if (d <= 8) {
 				BT_SAY("dropped TX H4_SCO packet #%u (%u bytes)\n", d, cp->got);
 			}
@@ -1716,12 +1692,12 @@ bt_handle_host_pkt(const struct bt_h4 *cp)
 		bool has_sub = cp->got > 3 && cp->data[2] > 0;
 		uint8_t sub = has_sub ? cp->data[3] : 0;
 
-		lck_mtx_lock(&bt_mtx);
+		nami_kpi_mtx_lock(bt_mtx);
 		bt.last_op = op;
 		bt.last_has_sub = has_sub;
 		bt.last_sub = sub;
 		bt.host_pkts++;
-		lck_mtx_unlock(&bt_mtx);
+		nami_kpi_mtx_unlock(bt_mtx);
 
 		if (bt_sco_hci && op == OP_SETUP_SYNC_CONN && cp->got >= 20) {
 			uint8_t enh[3 + 59];
@@ -1735,7 +1711,7 @@ bt_handle_host_pkt(const struct bt_h4 *cp)
 			enh[3] = cp->data[3];
 			enh[4] = cp->data[4];
 			bt_fill_enh_sco_body(enh + 5, cp->data + 5, max_lat, vs, retx, pt);
-			lck_mtx_lock(&bt_mtx);
+			nami_kpi_mtx_lock(bt_mtx);
 			bt.sco_xlate_orig = OP_SETUP_SYNC_CONN;
 			bt.sco_xlate_sent = OP_ENH_SETUP_SYNC_CONN;
 			bt.sco_xlate_cnt++;
@@ -1745,7 +1721,7 @@ bt_handle_host_pkt(const struct bt_h4 *cp)
 			if (bt_jam_sec > 0) {
 				wakeup(&bt.wd_chan);
 			}
-			lck_mtx_unlock(&bt_mtx);
+			nami_kpi_mtx_unlock(bt_mtx);
 			BT_SAY("SCO 0x0428 -> 0x043d (HCI path=0, vs %#04x, lat %u, pt %#04x)\n", vs, max_lat, pt);
 			bt_hci_send_bridge(H4_CMD, enh, sizeof(enh));
 			return;
@@ -1761,7 +1737,7 @@ bt_handle_host_pkt(const struct bt_h4 *cp)
 			enh[2] = 63u;
 			memcpy(enh + 3, cp->data + 3, 6); /* BD_ADDR */
 			bt_fill_enh_sco_body(enh + 9, cp->data + 9, max_lat, vs, retx, pt);
-			lck_mtx_lock(&bt_mtx);
+			nami_kpi_mtx_lock(bt_mtx);
 			bt.sco_xlate_orig = OP_ACCEPT_SYNC_CONN;
 			bt.sco_xlate_sent = OP_ENH_ACCEPT_SYNC_CONN;
 			bt.sco_xlate_cnt++;
@@ -1771,7 +1747,7 @@ bt_handle_host_pkt(const struct bt_h4 *cp)
 			if (bt_jam_sec > 0) {
 				wakeup(&bt.wd_chan);
 			}
-			lck_mtx_unlock(&bt_mtx);
+			nami_kpi_mtx_unlock(bt_mtx);
 			BT_SAY("SCO 0x0429 -> 0x043e (HCI path=0, vs %#04x, lat %u, pt %#04x)\n", vs, max_lat, pt);
 			bt_hci_send_bridge(H4_CMD, enh, sizeof(enh));
 			return;
@@ -1786,14 +1762,14 @@ bt_handle_host_pkt(const struct bt_h4 *cp)
 				enh[dp_off] = 0x00u;
 				enh[dp_off + 1u] = 0x00u;
 			}
-			lck_mtx_lock(&bt_mtx);
+			nami_kpi_mtx_lock(bt_mtx);
 			bt.sco_last_ms = bt_now_ms();
 			bt.cmd_pending_op = op;
 			bt.cmd_pending_ms = bt_now_ms();
 			if (bt_jam_sec > 0) {
 				wakeup(&bt.wd_chan);
 			}
-			lck_mtx_unlock(&bt_mtx);
+			nami_kpi_mtx_unlock(bt_mtx);
 			bt_hci_send_bridge(H4_CMD, enh, n);
 			return;
 		}
@@ -1806,9 +1782,9 @@ bt_handle_host_pkt(const struct bt_h4 *cp)
 				ho += snprintf(hex + ho, sizeof(hex) - (size_t)ho, "%s%02x", i ? " " : "", cp->data[3 + i]);
 			}
 			hex[ho] = '\0';
-			lck_mtx_lock(&bt_mtx);
+			nami_kpi_mtx_lock(bt_mtx);
 			bt.sco_refused_cmd++;
-			lck_mtx_unlock(&bt_mtx);
+			nami_kpi_mtx_unlock(bt_mtx);
 			BT_SAY("SCO cmd %#04x len %u refused (0x1a): %s%s\n", op, plen, hex, plen > show ? " ..." : "");
 			bt_local_cs(op, 0x1au); /* Unsupported Remote Feature / LMP Feature */
 			return;
@@ -1856,7 +1832,7 @@ bt_handle_host_pkt(const struct bt_h4 *cp)
 			bt_fake_cc(op, has_sub, sub);
 			return;
 		}
-		lck_mtx_lock(&bt_mtx);
+		nami_kpi_mtx_lock(bt_mtx);
 		bt.cmd_pending_op = op;
 		bt.cmd_pending_ms = bt_now_ms();
 		if (op == OP_HCI_RESET) {
@@ -1880,7 +1856,7 @@ bt_handle_host_pkt(const struct bt_h4 *cp)
 				need_rand = true;
 			}
 		}
-		lck_mtx_unlock(&bt_mtx);
+		nami_kpi_mtx_unlock(bt_mtx);
 		if (need_rand) {
 			uint8_t sra[6];
 			for (int i = 0; i < 6; i++) {
@@ -1890,7 +1866,7 @@ bt_handle_host_pkt(const struct bt_h4 *cp)
 			bt_sync_set_le_rand_addr(sra);
 		}
 	} else if (cp->type == H4_ACL) {
-		lck_mtx_lock(&bt_mtx);
+		nami_kpi_mtx_lock(bt_mtx);
 		if (bt.acl_inflight == 0) {
 			bt.acl_stuck_ms = bt_now_ms();
 		}
@@ -1898,7 +1874,7 @@ bt_handle_host_pkt(const struct bt_h4 *cp)
 		if (bt_jam_sec > 0) {
 			wakeup(&bt.wd_chan);
 		}
-		lck_mtx_unlock(&bt_mtx);
+		nami_kpi_mtx_unlock(bt_mtx);
 	}
 	bt_hci_send_bridge(cp->type, cp->data, cp->got);
 }
@@ -1908,24 +1884,24 @@ bt_handle_ctrl_pkt(uint8_t type, const uint8_t *data, uint16_t len)
 {
 	bt_trace_pkt("RX", type, data, len);
 	if (type == H4_ACL && len >= 2 && (le16(data) & 0x0fffu) == 0x0edcu) {
-		lck_mtx_lock(&bt_mtx);
+		nami_kpi_mtx_lock(bt_mtx);
 		bt.diag_drop++;
-		lck_mtx_unlock(&bt_mtx);
+		nami_kpi_mtx_unlock(bt_mtx);
 		return;
 	}
 	if (type == H4_SCO) {
 		if (!bt_sco_hci && bt_sco_refuse) {
-			lck_mtx_lock(&bt_mtx);
+			nami_kpi_mtx_lock(bt_mtx);
 			bt.sco_dropped_rx++;
-			lck_mtx_unlock(&bt_mtx);
+			nami_kpi_mtx_unlock(bt_mtx);
 			return;
 		}
-		lck_mtx_lock(&bt_mtx);
+		nami_kpi_mtx_lock(bt_mtx);
 		bt.n_rx++;
 		bt.ctrl_pkts++;
 		uint64_t n = ++bt.sco_rx_pkts;
 		bool is_msbc = bt.sco_is_msbc;
-		lck_mtx_unlock(&bt_mtx);
+		nami_kpi_mtx_unlock(bt_mtx);
 		if (n <= 4) {
 			unsigned p = len > 3 ? (len - 3u) : 0u;
 			BT_SAY("SCO RX #%llu handle %#04x len %u psf %u msbc %d [%02x %02x %02x %02x %02x %02x]\n",
@@ -1946,7 +1922,7 @@ bt_handle_ctrl_pkt(uint8_t type, const uint8_t *data, uint16_t len)
 	}
 	bool swallow = false;
 	uint16_t rewrite_cs_op = 0;
-	lck_mtx_lock(&bt_mtx);
+	nami_kpi_mtx_lock(bt_mtx);
 	bt.n_rx++;
 	bt.ctrl_pkts++;
 	uint16_t lop = bt.last_op;
@@ -2031,7 +2007,7 @@ bt_handle_ctrl_pkt(uint8_t type, const uint8_t *data, uint16_t len)
 			}
 		}
 	}
-	lck_mtx_unlock(&bt_mtx);
+	nami_kpi_mtx_unlock(bt_mtx);
 	if (swallow) {
 		return;
 	}
@@ -2050,10 +2026,10 @@ bt_handle_ctrl_pkt(uint8_t type, const uint8_t *data, uint16_t len)
 		rej[2] = 7u;
 		memcpy(rej + 3, data + 2, 6);
 		rej[9] = 0x13u; /* Remote User Terminated Connection */
-		lck_mtx_lock(&bt_mtx);
+		nami_kpi_mtx_lock(bt_mtx);
 		bt.sco_refused_req++;
 		bt.internal_reject_pending = true;
-		lck_mtx_unlock(&bt_mtx);
+		nami_kpi_mtx_unlock(bt_mtx);
 		BT_SAY("remote %s Connection_Request rejected (0x13)\n", data[11] == 0x02u ? "eSCO" : "SCO");
 		bt_hci_send_bridge(H4_CMD, rej, sizeof(rej));
 		return;
@@ -2117,12 +2093,12 @@ bt_tx_thread(__unused void *param, __unused wait_result_t wr)
 		if (nami_bt_from_host(buf, sizeof(buf), &n) != 0) {
 			break;
 		}
-		lck_mtx_lock(&bt_mtx);
+		nami_kpi_mtx_lock(bt_mtx);
 		while (bt.recovering) {
 			(void)assert_wait(&bt.rec_chan, THREAD_UNINT);
-			lck_mtx_unlock(&bt_mtx);
+			nami_kpi_mtx_unlock(bt_mtx);
 			(void)thread_block(THREAD_CONTINUE_NULL);
-			lck_mtx_lock(&bt_mtx);
+			nami_kpi_mtx_lock(bt_mtx);
 		}
 		bool stale = (bt.recover_gen != seen_gen);
 		if (stale) {
@@ -2133,7 +2109,7 @@ bt_tx_thread(__unused void *param, __unused wait_result_t wr)
 			bt.wait_host_reset = false;
 			wait_rst = false;
 		}
-		lck_mtx_unlock(&bt_mtx);
+		nami_kpi_mtx_unlock(bt_mtx);
 		if (stale) {
 			/* Discard pre-recovery bytes pulled from h2b before WCN3998 reset */
 			continue;
@@ -2149,9 +2125,9 @@ bt_tx_thread(__unused void *param, __unused wait_result_t wr)
 			if (r == 1) {
 				if (wait_rst) {
 					if (bt.tx.type == H4_CMD && bt.tx.got >= 3 && le16(bt.tx.data) == OP_HCI_RESET) {
-						lck_mtx_lock(&bt_mtx);
+						nami_kpi_mtx_lock(bt_mtx);
 						bt.wait_host_reset = false;
-						lck_mtx_unlock(&bt_mtx);
+						nami_kpi_mtx_unlock(bt_mtx);
 						wait_rst = false;
 					} else {
 						/* Drop stale pre-reset packet until bluetoothd sends HCI_Reset */
@@ -2170,14 +2146,14 @@ static void
 bt_wd_thread(__unused void *param, __unused wait_result_t wr)
 {
 	BT_SAY("jam watchdog thread started (zero-poll idle, timeout %d s)\n", bt_jam_sec);
-	lck_mtx_lock(&bt_mtx);
+	nami_kpi_mtx_lock(bt_mtx);
 	for (;;) {
 		int sec = bt_jam_sec;
 		if (sec <= 0 || bt.recovering || (bt.cmd_pending_ms == 0 && bt.acl_inflight == 0)) {
 			(void)assert_wait(&bt.wd_chan, THREAD_UNINT);
-			lck_mtx_unlock(&bt_mtx);
+			nami_kpi_mtx_unlock(bt_mtx);
 			(void)thread_block(THREAD_CONTINUE_NULL);
-			lck_mtx_lock(&bt_mtx);
+			nami_kpi_mtx_lock(bt_mtx);
 			continue;
 		}
 		uint64_t lim = (uint64_t)sec * 1000ULL;
@@ -2199,9 +2175,9 @@ bt_wd_thread(__unused void *param, __unused wait_result_t wr)
 		uint64_t dl;
 		clock_interval_to_deadline((uint32_t)rem, NSEC_PER_MSEC, &dl);
 		(void)assert_wait_deadline(&bt.wd_chan, THREAD_UNINT, dl);
-		lck_mtx_unlock(&bt_mtx);
+		nami_kpi_mtx_unlock(bt_mtx);
 		(void)thread_block(THREAD_CONTINUE_NULL);
-		lck_mtx_lock(&bt_mtx);
+		nami_kpi_mtx_lock(bt_mtx);
 	}
 }
 
@@ -2286,18 +2262,18 @@ bt_main_thread(__unused void *param, __unused wait_result_t wr)
 	bt_ready_state = 1;
 	for (;;) {
 		bt_rx_loop();
-		lck_mtx_lock(&bt_mtx);
+		nami_kpi_mtx_lock(bt_mtx);
 		bool do_rec = bt.recovering;
-		lck_mtx_unlock(&bt_mtx);
+		nami_kpi_mtx_unlock(bt_mtx);
 		if (!do_rec) {
 			break;
 		}
 		BT_SAY("recovery: resetting WCN3998 and re-running bring-up\n");
 		bt_ready_state = 0;
 		/* Wait briefly for any in-flight TX to leave bt_uart_tx, then reset parser/state. */
-		lck_mtx_lock(&bt_tx_mtx);
-		lck_mtx_unlock(&bt_tx_mtx);
-		lck_mtx_lock(&bt_mtx);
+		nami_kpi_mtx_lock(bt_tx_mtx);
+		nami_kpi_mtx_unlock(bt_tx_mtx);
+		nami_kpi_mtx_lock(bt_mtx);
 		memset(&bt.rx, 0, sizeof(bt.rx));
 		memset(&bt.tx, 0, sizeof(bt.tx));
 		bt.rpos = bt.rlen = 0;
@@ -2315,11 +2291,11 @@ bt_main_thread(__unused void *param, __unused wait_result_t wr)
 		bt.sco_tx_head = 0;
 		bt.sco_tx_tail = 0;
 		bt.sco_rx_acc_len = 0;
-		lck_mtx_unlock(&bt_mtx);
+		nami_kpi_mtx_unlock(bt_mtx);
 		bt_sleep_ms(50);
 		if (bt_bringup() == 0) {
 			static const uint8_t hw_err[4] = { H4_EVT, EV_HW_ERROR, 0x01u, 0x00u };
-			lck_mtx_lock(&bt_mtx);
+			nami_kpi_mtx_lock(bt_mtx);
 			bt.recover_cnt++;
 			bt.recover_gen++;
 			bt.wait_host_reset = true;
@@ -2327,17 +2303,17 @@ bt_main_thread(__unused void *param, __unused wait_result_t wr)
 			bt.recovering = false;
 			bt_ready_state = 1;
 			wakeup(&bt.rec_chan);
-			lck_mtx_unlock(&bt_mtx);
+			nami_kpi_mtx_unlock(bt_mtx);
 			BT_SAY("recovery #%u ok: notifying bluetoothd (EV_HW_ERROR)\n", bt.recover_cnt);
 			nami_bt_to_host(hw_err, sizeof(hw_err));
 		} else {
 			bt_uart_close_locked_tx();
-			lck_mtx_lock(&bt_mtx);
+			nami_kpi_mtx_lock(bt_mtx);
 			bt.recover_fail++;
 			bt.recovering = false;
 			bt_ready_state = -1;
 			wakeup(&bt.rec_chan);
-			lck_mtx_unlock(&bt_mtx);
+			nami_kpi_mtx_unlock(bt_mtx);
 			BT_SAY("recovery FAILED (#%u)\n", bt.recover_fail);
 			break;
 		}
@@ -2368,6 +2344,34 @@ sweet_bt_start(void)
 static void
 sweet_bt_autostart(void)
 {
+	if (bt_tx_mtx == NULL) {
+		bt_tx_mtx = nami_kpi_mtx_alloc("sweet-bt-tx");
+	}
+	if (bt_mtx == NULL) {
+		bt_mtx = nami_kpi_mtx_alloc("sweet-bt");
+	}
+	(void)nami_kpi_sysctl_add_proc("net", "bt_kernel", NAMI_SYSCTL_RD, "I", NULL, 0, sysctl_bt_kernel,
+	    "redfin 1305: kernel BT bridge active");
+	(void)nami_kpi_sysctl_add_proc("net", "bt_ready", NAMI_SYSCTL_RD, "I", NULL, 0, sysctl_bt_ready,
+	    "redfin 1305: kernel BT readiness (0 init, 1 ready, <0 err)");
+	(void)nami_kpi_sysctl_add_int("net", "bt_vsc", NAMI_SYSCTL_RW, &bt_vsc_mode,
+	    "redfin 1305: BT VSC shim mode (0 off, 1 rules, 2 catch-all)");
+	(void)nami_kpi_sysctl_add_int("net", "bt_compat", NAMI_SYSCTL_RW, &bt_compat_mode,
+	    "redfin 1305: BT HCI compat CC fixups (0 off, 1 on)");
+	(void)nami_kpi_sysctl_add_int("net", "bt_fwd_vendor", NAMI_SYSCTL_RW, &bt_fwd_vendor,
+	    "redfin 1305: BT forward vendor cmds (0 off, 1 on)");
+	(void)nami_kpi_sysctl_add_int("net", "bt_sco_refuse", NAMI_SYSCTL_RW, &bt_sco_refuse,
+	    "redfin 1470 (TEL-06a): refuse SCO/eSCO setup and drop H4_SCO packets (1 default, 0 pass through)");
+	(void)nami_kpi_sysctl_add_int("net", "bt_sco", NAMI_SYSCTL_RW, &bt_sco_hci,
+	    "redfin 1480 (TEL-06b): HFP SCO over HCI via 0x043d/0x043e Data_Path=0 (1 default on, 0 off)");
+	(void)nami_kpi_sysctl_add_int("net", "bt_jam_sec", NAMI_SYSCTL_RW, &bt_jam_sec,
+	    "redfin 1470 (TEL-06a): WCN3998 jam watchdog timeout in seconds (5 default, 0 off)");
+	(void)nami_kpi_sysctl_add_int("net", "bt_trace", NAMI_SYSCTL_RW, &bt_trace,
+	    "NET-04: HCI packet trace to klog (0 off, 1 on)");
+	(void)nami_kpi_sysctl_add_proc("net", "bt_recover", NAMI_SYSCTL_RW, "I", NULL, 0, sysctl_bt_recover,
+	    "redfin 1470 (TEL-06a): write 1 to force WCN3998 reset and re-init without reboot");
+	(void)nami_kpi_sysctl_add_proc("net", "bt_stats", NAMI_SYSCTL_RD, "A", NULL, 0, sysctl_bt_stats,
+	    "redfin 1305: kernel BT bridge counters");
 	if (nami_bt_kernel_mode()) {
 		sweet_bt_start();
 	}

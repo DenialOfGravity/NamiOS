@@ -94,26 +94,20 @@
  */
 #if defined(ARM64_BOARD_CONFIG_NAMI)
 #include <kern/clock.h>
-#include <kern/kalloc.h>
-#include <kern/locks.h>
 #include <kern/thread.h>
 #include <kern/sched_prim.h>
 #include "nami_runtime.h"
 #include <libkern/libkern.h>
-#include <os/atomic_private.h>
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
-#include <vm/memory_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <sys/kauth.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/systm.h>
 #include <sys/vnode.h>
-#include <sys/vnode_internal.h>
-#include <vm/vm_kern.h>
-#include <vm/vm_kern_xnu.h>
-#include <sys/redwood_audio.h>
+#include "nami_redwood_audio.h"
 /* (0950: /dev/redwood-fastrpc) */
 #include <sys/param.h>
 #include <sys/conf.h>
@@ -125,14 +119,10 @@
 #include <sys/dirent.h>
 #include <sys/vnode_if.h>
 #include <miscfs/devfs/devfs.h>
-#include <vm/pmap.h>
-#include <arm/caches_internal.h>
 #include <sys/sysctl.h>
-#include "nami_sysctl.h"                 /* (0956: kern.sweet_adsp_services) */
 #include "nami_qcom_soc.h"              /* QcomSoC versioned interface (SYS-64) */
 #include "nami_qcom_ipc.h"              /* QcomIPC versioned interface (SYS-72) */
 #include "nami_kpi.h"
-extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 /* VFS ops via nami_runtime.h */
 
 #if defined(ARM64_BOARD_CONFIG_NAMI)
@@ -154,10 +144,7 @@ redwood_battery_report(const struct redwood_battery_state *state)
 }
 #endif
 
-extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
-
-static LCK_GRP_DECLARE(adsp_lock_group, "redwood-adsp");
 
 #define STEPS                   11
 
@@ -196,7 +183,7 @@ loader_log_putc(__unused char c)
 {
 }
 
-static LCK_MTX_DECLARE(say_lock, &adsp_lock_group);
+static nami_kpi_mtx_t say_lock;
 static bool quiet;
 
 static void
@@ -208,14 +195,14 @@ say_line(const char *line, bool aloud)
 		}
 		return;
 	}
-	lck_mtx_lock(&say_lock);
+	nami_kpi_mtx_lock(say_lock);
 	if (!quiet || aloud) {
 		for (const char *c = line; *c != 0; c++) {
 			loader_log_putc(*c);
 		}
 	}
 	printf("%s", line);
-	lck_mtx_unlock(&say_lock);
+	nami_kpi_mtx_unlock(say_lock);
 }
 
 static int say(const char *format, ...) __printflike(1, 2);
@@ -253,13 +240,17 @@ tell(const char *format, ...)
 static void
 sleep_us(uint32_t us)
 {
-	delay_for_interval(us, NSEC_PER_USEC);
+	if (us >= 1000u) {
+		nami_kpi_sleep_ms(us / 1000u);
+	} else if (us > 0u) {
+		nami_kpi_delay_us(us);
+	}
 }
 
 static void
 sleep_ms(uint32_t ms)
 {
-	delay_for_interval(ms, NSEC_PER_MSEC);
+	nami_kpi_sleep_ms(ms);
 }
 
 static uint64_t
@@ -321,7 +312,7 @@ need(struct block *b)
 			return;
 		}
 		b->phys = (uint32_t)pa;
-		b->base = ml_io_map((vm_offset_t)pa, b->size);
+		b->base = nami_kpi_io_map(pa, b->size, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 	}
 }
 
@@ -720,7 +711,7 @@ static volatile uint64_t adsp_last_act_us;
 static void
 adsp_wake(void)
 {
-	os_atomic_store(&adsp_link_wake, 1u, release);
+	__atomic_store_n(&adsp_link_wake, 1u, __ATOMIC_RELEASE);
 	thread_wakeup(&adsp_link_chan);
 }
 
@@ -833,7 +824,7 @@ mailbox_send(const char *text)
 	bool sent = false;
 
 	if (!leaving) {
-		lck_mtx_lock(&redwood_aop_mailbox_lock);
+		nami_qcom_ipc_aop_lock();
 	}
 	if (our_box == 0 && (leaving || !mailbox_open())) {
 		goto out;
@@ -860,7 +851,7 @@ mailbox_send(const char *text)
 	sent = true;
 out:
 	if (!leaving) {
-		lck_mtx_unlock(&redwood_aop_mailbox_lock);
+		nami_qcom_ipc_aop_unlock();
 	}
 	return sent;
 }
@@ -1087,13 +1078,13 @@ static const uint8_t *
 root_file(const char *name, uint64_t *size)
 {
 	char path[64];
-	vfs_context_t context = vfs_context_kernel();
+	vfs_context_t context = nami_kpi_vfs_context_kernel();
 	vnode_t vnode = NULLVP;
 	struct vnode_attr attributes;
 	uint8_t *data;
 	int left = 0, error;
 
-	if (rootvnode == NULLVP) {
+	if (!nami_kpi_rootfs_ready()) {
 		return NULL;
 	}
 	snprintf(path, sizeof(path), "/private/var/local/fw/%s", name);
@@ -1107,7 +1098,7 @@ root_file(const char *name, uint64_t *size)
 		vnode_put(vnode);
 		return NULL;
 	}
-	data = kalloc_data(attributes.va_data_size, Z_WAITOK);
+	data = nami_kpi_alloc(attributes.va_data_size);
 	if (data == NULL) {
 		vnode_put(vnode);
 		return NULL;
@@ -1117,7 +1108,7 @@ root_file(const char *name, uint64_t *size)
 	vnode_put(vnode);
 	if (error != 0 || left != 0) {
 		printf("adsp: %u: %s: read error %d, %d bytes left\n", step, path, error, left);
-		kfree_data(data, attributes.va_data_size);
+		nami_kpi_free(data, attributes.va_data_size);
 		return NULL;
 	}
 	*size = attributes.va_data_size;
@@ -1138,7 +1129,7 @@ redwood_adsp_fw_free(const uint8_t *data, uint64_t size)
 {
 	uint8_t *ours = __DECONST(uint8_t *, data);
 
-	kfree_data(ours, size);
+	nami_kpi_free(ours, size);
 }
 
 /* A file of /private/var/local/fw on the root (Android's /vendor/firmware, tools/redfin-install-adsp.sh). */
@@ -1186,13 +1177,13 @@ image_forget(void)
 	if (image.header != NULL) {
 		void *data = (void *)(uintptr_t)image.header;
 
-		kfree_data(data, image.header_size);
+		nami_kpi_free(data, image.header_size);
 	}
 	for (unsigned s = 0; s < image.segments; s++) {
 		if (image.segment[s].file != NULL) {
 			void *data = (void *)(uintptr_t)image.segment[s].file;
 
-			kfree_data(data, image.segment[s].file_size);
+			nami_kpi_free(data, image.segment[s].file_size);
 		}
 	}
 	bzero(&image, sizeof(image));
@@ -1287,9 +1278,9 @@ step_mailbox(void)
 	bool open;
 
 	announce("open the mailbox to the always-on processor, unless it is open: words of its message memory, and its doorbell");
-	lck_mtx_lock(&redwood_aop_mailbox_lock);
+	nami_qcom_ipc_aop_lock();
 	open = mailbox_open();
-	lck_mtx_unlock(&redwood_aop_mailbox_lock);
+	nami_qcom_ipc_aop_unlock();
 	return open;
 }
 
@@ -1307,7 +1298,7 @@ step_mailbox(void)
 #define SCM_VALUE_AND_BUFFER    (2 | 2 << 6)
 #define SCM_INTERRUPTED         1
 
-static LCK_MTX_DECLARE(dsp_lock, &adsp_lock_group);     /* the DSP being started or stopped */
+static nami_kpi_mtx_t dsp_lock;     /* the DSP being started or stopped */
 static bool rails_asked;                /* our request for its rails stands (until it asks for its own, or is shut down) */
 static bool dsp_started;
 static bool stopped_by_its_word;
@@ -1490,7 +1481,7 @@ step_header(void)
 	}
 
 	announce("hand the image's header to TrustZone to check its signature (image 1), in a page of ours");
-	if (kmem_alloc_external(kernel_map, &page, PAGE_SIZE) != KERN_SUCCESS) {
+	if (nami_kpi_kmem_alloc(&page, PAGE_SIZE, NAMI_KMEM_ZERO) != KERN_SUCCESS) {
 		printf("adsp: %u: no memory\n", step);
 		return false;
 	}
@@ -1608,7 +1599,7 @@ our_item_alloc(uint32_t partition, uint32_t item, uint32_t wanted)
 	uint32_t owner = ~0u, at;
 	bool made = false;
 
-	lck_mtx_lock(&redwood_smem_alloc_lock);         /* (the Wi-Fi's start allocates under the same hardware lock) */
+	nami_qcom_ipc_smem_lock();         /* (the Wi-Fi's start allocates under the same hardware lock) */
 	need(&smem_lock);
 	printf("adsp: %u: about to take the lock (%#x), write an entry for item %u with %u bytes behind it at the partition's mark, "
 	    "move the mark by %u, and release the lock\n", step, smem_lock.phys + LOCK_OWNER, item, item_size, need_bytes);
@@ -1623,7 +1614,7 @@ our_item_alloc(uint32_t partition, uint32_t item, uint32_t wanted)
 	}
 	if (owner != LOCK_US) {
 		printf("adsp: %u: THE LOCK IS HELD BY PROCESSOR %u AND STAYS SO FOR A SECOND: nothing is written\n", step, owner);
-		lck_mtx_unlock(&redwood_smem_alloc_lock);
+		nami_qcom_ipc_smem_unlock();
 		return false;
 	}
 	if (!smem_peek(partition, &header, sizeof(header)) || header.free_uncached > header.free_cached ||
@@ -1658,7 +1649,7 @@ our_item_alloc(uint32_t partition, uint32_t item, uint32_t wanted)
 out:
 	wr(smem_lock.base + LOCK_OWNER, 0);
 	printf("adsp: %u: the lock is released (it reads %u)\n", step, rd(smem_lock.base + LOCK_OWNER));
-	lck_mtx_unlock(&redwood_smem_alloc_lock);
+	nami_qcom_ipc_smem_unlock();
 	return made;
 }
 
@@ -1807,16 +1798,16 @@ step_start(void)
 	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_SMP2P);
 	put(&ipcc, "listened for", IPCC_ENABLE, IPCC_LPASS << 16 | IPCC_GLINK);
 	bzero(&doorbell, sizeof(doorbell));
-	lck_mtx_lock(&dsp_lock);
+	nami_kpi_mtx_lock(dsp_lock);
 	if (!rails(384)) {
-		lck_mtx_unlock(&dsp_lock);
+		nami_kpi_mtx_unlock(dsp_lock);
 		return false;
 	}
 	rails_asked = true;
 	if (!mailbox_send("{class: image, res: load_state, name: adsp, val: on}")) {
 		rails(0);
 		rails_asked = false;
-		lck_mtx_unlock(&dsp_lock);
+		nami_kpi_mtx_unlock(dsp_lock);
 		return false;
 	}
 	result = scm("to authenticate the audio DSP's image and start it", SCM_PAS_AUTH_AND_RESET, SCM_ONE_VALUE, PAS_ADSP, 0, 0,
@@ -1829,11 +1820,11 @@ step_start(void)
 		mailbox_send("{class: image, res: load_state, name: adsp, val: off}");
 		rails(0);
 		rails_asked = false;
-		lck_mtx_unlock(&dsp_lock);
+		nami_kpi_mtx_unlock(dsp_lock);
 		return false;
 	}
 	dsp_started = true;
-	lck_mtx_unlock(&dsp_lock);
+	nami_kpi_mtx_unlock(dsp_lock);
 	printf("adsp: %u: TRUSTZONE HAS AUTHENTICATED THE IMAGE AND LET THE AUDIO DSP OUT OF RESET; watching for %u s\n", step,
 	    wait_seconds);
 	limit = started + wait_seconds * 1000000ull;
@@ -1866,12 +1857,12 @@ step_start(void)
 				handed_over = true;
 				printf("adsp: %u: the DSP says it has asked for its own power (bit 2), %llu.%03llu ms after the start: ours is "
 				    "given back\n", step, (now - started) / 1000, (now - started) % 1000);
-				lck_mtx_lock(&dsp_lock);
+				nami_kpi_mtx_lock(dsp_lock);
 				if (rails_asked) {
 					rails(0);
 					rails_asked = false;
 				}
-				lck_mtx_unlock(&dsp_lock);
+				nami_kpi_mtx_unlock(dsp_lock);
 			}
 			if (state & DSP_FATAL) {
 				printf("adsp: %u: THE AUDIO DSP SAYS IT HAS GIVEN UP\n", step);
@@ -1977,7 +1968,7 @@ struct glink_channel {
 	struct glink_packet *first, *last;      /* received, in order */
 };
 
-static LCK_MTX_DECLARE(glink_lock, &adsp_lock_group);
+static nami_kpi_mtx_t glink_lock;
 static struct {
 	uint32_t descriptor, ours, ours_size, theirs, theirs_size;
 	bool up, broken;
@@ -2164,7 +2155,7 @@ glink_offer(struct glink_channel *channel, uint32_t size)
 		return false;
 	}
 	if (channel->our_intents[i].data == NULL || channel->our_intents[i].size != size) {
-		channel->our_intents[i].data = kalloc_data(size, Z_WAITOK | Z_ZERO);
+		channel->our_intents[i].data = nami_kpi_alloc(size);
 	}
 	if (channel->our_intents[i].data == NULL) {
 		return false;
@@ -2349,7 +2340,7 @@ glink_pump(void)
 			channel->our_intents[intent].fill += words[0];
 			glink_advance(length);
 			if (words[1] == 0) {
-				struct glink_packet *packet = kalloc_data(sizeof(*packet) + channel->our_intents[intent].fill, Z_WAITOK);
+				struct glink_packet *packet = nami_kpi_alloc(sizeof(*packet) + channel->our_intents[intent].fill);
 
 				if (packet != NULL) {
 					packet->next = NULL;
@@ -2417,15 +2408,15 @@ glink_send(struct glink_channel *channel, const void *data, uint32_t length)
 	bool asked = false, fits;
 	int found = -1;
 
-	lck_mtx_lock(&glink_lock);
+	nami_kpi_mtx_lock(glink_lock);
 	if (glink.up && length + sizeof(header) + 8 > glink.ours_size - GLINK_RESERVE) {
-		lck_mtx_unlock(&glink_lock);
+		nami_kpi_mtx_unlock(glink_lock);
 		return EMSGSIZE;
 	}
 	for (unsigned waited = 0;; waited++) {
 		glink_pump();
 		if (!glink.up || !channel->open || glink.broken) {
-			lck_mtx_unlock(&glink_lock);
+			nami_kpi_mtx_unlock(glink_lock);
 			return ENOTCONN;
 		}
 		found = -1;
@@ -2466,17 +2457,17 @@ glink_send(struct glink_channel *channel, const void *data, uint32_t length)
 				printf("SWEET QLOG: IPCRTR: %u bytes NOT SENT after %u ms: %u intents of the DSP's (%u in use, the biggest %u "
 				    "bytes), %u bytes of room in our queue\n", length, waited, there, busy, biggest, glink_room());
 			}
-			lck_mtx_unlock(&glink_lock);
+			nami_kpi_mtx_unlock(glink_lock);
 			return found < 0 ? ENOBUFS : EAGAIN;
 		}
-		lck_mtx_unlock(&glink_lock);
+		nami_kpi_mtx_unlock(glink_lock);
 		sleep_ms(1);
-		lck_mtx_lock(&glink_lock);
+		nami_kpi_mtx_lock(glink_lock);
 	}
 	channel->their_intents[found].in_use = true;
 	header.message.param2 = channel->their_intents[found].id;
 	glink_put(&header, sizeof(header), data, length);
-	lck_mtx_unlock(&glink_lock);
+	nami_kpi_mtx_unlock(glink_lock);
 	return 0;
 }
 
@@ -2539,7 +2530,7 @@ qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to
 	struct qrtr_header *packet;
 	int error;
 
-	packet = kalloc_data(sizeof(*packet) + padded, Z_WAITOK | Z_ZERO);
+	packet = nami_kpi_alloc(sizeof(*packet) + padded);
 	if (packet == NULL) {
 		return ENOMEM;
 	}
@@ -2553,7 +2544,7 @@ qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to
 	memcpy(packet + 1, data, length);
 	error = glink_send(&glink.channel[CHANNEL_QRTR], packet, (uint32_t)sizeof(*packet) + padded);
 	qlog_packet(">", packet, data, length, error);
-	kfree_data(packet, sizeof(*packet) + padded);
+	nami_kpi_free(packet, sizeof(*packet) + padded);
 	qrtr_out += error == 0;
 	return error;
 }
@@ -2924,7 +2915,7 @@ static redwood_apr_events_t apr_events; /* the sound's (redwood_sound.c): what n
 static redwood_apr_events_t apr_events_second;  /* the microphones' (redwood_mic.c) */
 static redwood_apr_events_t apr_events_voice;   /* 1066: the voice services' (sweet_voice.c), MVM/CVS/CVP only */
 static redwood_apr_events_t apr_events_proxy;   /* 1090: the voice proxy's (sweet_vproxy.c), AFE only; NULL unless a call runs on it */
-static LCK_MTX_DECLARE(apr_lock, &adsp_lock_group);     /* one question at a time */
+static nami_kpi_mtx_t apr_lock;     /* one question at a time */
 
 /* A packet from the DSP's audio services. From the link's thread. */
 static void
@@ -3047,7 +3038,7 @@ redwood_adsp_apr_ports(uint8_t service, uint16_t from_port, uint16_t port, uint3
 		apr_out += error == 0;
 		return error == 0;
 	}
-	lck_mtx_lock(&apr_lock);
+	nami_kpi_mtx_lock(apr_lock);
 	if (token == 0) {
 		token = apr_next_token++;
 		if (apr_next_token >= 0x01000000u) {
@@ -3091,7 +3082,7 @@ redwood_adsp_apr_ports(uint8_t service, uint16_t from_port, uint16_t port, uint3
 		}
 	}
 	apr_waited_for = 0;
-	lck_mtx_unlock(&apr_lock);
+	nami_kpi_mtx_unlock(apr_lock);
 	return answered;
 }
 
@@ -3212,7 +3203,7 @@ battmgr_input(const uint8_t *data, uint32_t length)
 	battmgr.value = m.words[1];
 	battmgr.result = m.words[2];
 	battmgr.length = length;
-	os_atomic_inc(&battmgr.answers, release);
+	__atomic_add_fetch(&battmgr.answers, 1u, __ATOMIC_RELEASE);
 }
 
 /* One property asked for and its answer waited for (a second at most); one thread asks at a time (battmgr_thread). */
@@ -3220,13 +3211,13 @@ static bool
 battmgr_get(uint32_t opcode, uint32_t property, uint32_t *value)
 {
 	struct battmgr_message q = { BATTMGR_OWNER, BATTMGR_REQUEST, opcode, { 0, property, 0 } };
-	uint32_t before = os_atomic_load(&battmgr.answers, acquire);
+	uint32_t before = __atomic_load_n(&battmgr.answers, __ATOMIC_ACQUIRE);
 
 	if (glink_send(&glink.channel[CHANNEL_PMIC], &q, sizeof(q)) != 0) {
 		return false;
 	}
 	for (unsigned ms = 0; ms < 1000; ms++) {
-		if (os_atomic_load(&battmgr.answers, acquire) != before) {
+		if (__atomic_load_n(&battmgr.answers, __ATOMIC_ACQUIRE) != before) {
 			if (battmgr.opcode != opcode || battmgr.property != property || battmgr.length < sizeof(struct battmgr_message)) {
 				before = battmgr.answers;       /* (somebody else's answer: wait on) */
 				continue;
@@ -3477,7 +3468,7 @@ fastrpc_find_session(uint32_t session)
 #define FASTRPC_LOGGED          64
 #define SMMU_PA                 ((uint32_t)adsp_smmu_pa)
 
-static LCK_MTX_DECLARE(fastrpc_lock, &adsp_lock_group);
+static nami_kpi_mtx_t fastrpc_lock;
 static struct {
 	bool open;
 	pid_t pid;
@@ -3486,7 +3477,7 @@ static struct {
 	uint32_t head, tail;                    /* answers waiting: tail..head */
 	uint32_t sent, answered, dropped, refused, logged;
 	struct fastrpc_message last;            /* the last message sent (for the log when the DSP gives up) */
-	struct selinfo select;
+	struct selinfo *select;
 	struct {
 		uint64_t pa, size;              /* pa 0: an empty entry */
 		bool in_use;
@@ -3537,7 +3528,7 @@ fastrpc_input(const uint8_t *data, uint32_t length)
 	if (length >= 24) {
 		memcpy(&flags, data + 12, 4);
 	}
-	lck_mtx_lock(&fastrpc_lock);
+	nami_kpi_mtx_lock(fastrpc_lock);
 	if (sweet_fastrpc_kernel && !fastrpc.open) {
 		if (kfrpc.call_busy && (kfrpc.call_ctx & ~0xfull) == (ctx & ~0xfull)) {
 			fastrpc.answered++;
@@ -3573,9 +3564,11 @@ fastrpc_input(const uint8_t *data, uint32_t length)
 		fastrpc.head++;
 		fastrpc.answered++;
 		wakeup(&fastrpc.head);
-		selwakeup(&fastrpc.select);
+		if (fastrpc.select != NULL) {
+			selwakeup(fastrpc.select);
+		}
 	}
-	lck_mtx_unlock(&fastrpc_lock);
+	nami_kpi_mtx_unlock(fastrpc_lock);
 	if (fastrpc_mode >= 2 || dropped || result != 0 || (!sweet_fastrpc_kernel && fastrpc.answered <= FASTRPC_LOGGED)) {
 		printf("SWEET FASTRPC: < ctx %#llx result %d (%u bytes)%s\n", ctx, result, length,
 		    dropped ? (fastrpc.open ? ": NO ROOM, dropped" : ": nobody has the device open, dropped") : "");
@@ -3587,11 +3580,13 @@ static void
 fastrpc_dsp_down(const char *why)
 {
 	fastrpc_dsp_gone = true;
-	lck_mtx_lock(&fastrpc_lock);
+	nami_kpi_mtx_lock(fastrpc_lock);
 	wakeup(&fastrpc.head);
 	wakeup(&kfrpc.call_done);
-	selwakeup(&fastrpc.select);
-	lck_mtx_unlock(&fastrpc_lock);
+	if (fastrpc.select != NULL) {
+		selwakeup(fastrpc.select);
+	}
+	nami_kpi_mtx_unlock(fastrpc_lock);
 	if (fastrpc_mode != 0) {
 		printf("SWEET FASTRPC: the DSP is gone (%s): %u messages sent, %u answers, %u dropped, %u refused; the last message: "
 		    "handle %u scalars %#x (method %u) ctx %#llx addr %#llx\n", why, fastrpc.sent, fastrpc.answered, fastrpc.dropped,
@@ -3619,9 +3614,9 @@ fastrpc_smmu_identity(uint32_t sid)
 	}
 	unsigned s = (unsigned)idx;
 	uint32_t smask = fastrpc_masks[s];
-	lck_mtx_lock(&fastrpc_lock);
+	nami_kpi_mtx_lock(fastrpc_lock);
 	if (fastrpc.identity[s]) {
-		lck_mtx_unlock(&fastrpc_lock);
+		nami_kpi_mtx_unlock(fastrpc_lock);
 		return 0;
 	}
 	if (fastrpc.gr0 == 0) {
@@ -3630,7 +3625,7 @@ fastrpc_smmu_identity(uint32_t sid)
 			error = ENODEV;
 			goto out;
 		}
-		fastrpc.gr0 = ml_io_map((vm_offset_t)adsp_smmu_pa, 0x1000);
+		fastrpc.gr0 = nami_kpi_io_map(adsp_smmu_pa, 0x1000, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 		if (fastrpc.gr0 == 0) {
 			error = ENOMEM;
 			goto out;
@@ -3648,7 +3643,7 @@ fastrpc_smmu_identity(uint32_t sid)
 		goto out;
 	}
 	if (fastrpc.gr1 == 0) {
-		fastrpc.gr1 = ml_io_map(SMMU_PA + fastrpc.psize, 0x1000);
+		fastrpc.gr1 = nami_kpi_io_map(SMMU_PA + fastrpc.psize, 0x1000, NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
 	}
 	for (uint32_t i = 0; i < nsmr; i++) {
 		uint32_t smr = rd(fastrpc.gr0 + 0x800 + 4 * i), s2cr = rd(fastrpc.gr0 + 0xc00 + 4 * i);
@@ -3729,7 +3724,7 @@ fastrpc_smmu_identity(uint32_t sid)
 	    sid, FASTRPC_SESSION(sid), cb, free_smr, rd(fastrpc.gr0 + 0x800 + 4 * free_smr), rd(fastrpc.gr0 + 0xc00 + 4 * free_smr),
 	    rd(fastrpc.gr1 + 4 * cb), rd(fastrpc.cb_page));
 out:
-	lck_mtx_unlock(&fastrpc_lock);
+	nami_kpi_mtx_unlock(fastrpc_lock);
 	return error;
 }
 
@@ -3787,7 +3782,7 @@ fastrpc_alloc(struct fastrpc_alloc *a)
 	if (size == 0 || size > FASTRPC_ALLOC_MAX) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&fastrpc_lock);
+	nami_kpi_mtx_lock(fastrpc_lock);
 	for (int i = 0; i < FASTRPC_POOL; i++) {
 		if (fastrpc.pool[i].pa != 0 && !fastrpc.pool[i].in_use && fastrpc.pool[i].size == size) {
 			fastrpc.pool[i].in_use = true;
@@ -3801,7 +3796,7 @@ fastrpc_alloc(struct fastrpc_alloc *a)
 	}
 	if (reused < 0) {
 		if (slot < 0) {
-			lck_mtx_unlock(&fastrpc_lock);
+			nami_kpi_mtx_unlock(fastrpc_lock);
 			printf("SWEET FASTRPC: all %u buffers for the DSP handed out (%#llx-%#llx): no %lu bytes more\n", FASTRPC_POOL,
 			    fastrpc.pool_lo, fastrpc.pool_hi, (unsigned long)size);
 			return ENOSPC;
@@ -3809,37 +3804,37 @@ fastrpc_alloc(struct fastrpc_alloc *a)
 		fastrpc.pool[slot].size = size;         /* reserved while the pool is asked */
 		fastrpc.pool[slot].in_use = true;
 	}
-	lck_mtx_unlock(&fastrpc_lock);
+	nami_kpi_mtx_unlock(fastrpc_lock);
 	if (reused < 0) {
 		if (nami_gpu_pool_alloc(size, &pa) != 0 || pa == 0 || pa + size > 0x100000000ull) {
 			printf("SWEET FASTRPC: no %lu bytes below 4 GiB in the GPU pool%s\n", (unsigned long)size,
 			    pa ? " (above 4 GiB: kept back, not used)" : "");
 			if (pa == 0) {
-				lck_mtx_lock(&fastrpc_lock);
+				nami_kpi_mtx_lock(fastrpc_lock);
 				fastrpc.pool[slot].size = 0;
 				fastrpc.pool[slot].in_use = false;
-				lck_mtx_unlock(&fastrpc_lock);
+				nami_kpi_mtx_unlock(fastrpc_lock);
 			}
 			return ENOMEM;
 		}
 	}
 	if (!fastrpc_zero(pa, size)) {
 		printf("SWEET FASTRPC: %lu bytes at %#llx: no mapping to zero them; not handed out\n", (unsigned long)size, pa);
-		lck_mtx_lock(&fastrpc_lock);
+		nami_kpi_mtx_lock(fastrpc_lock);
 		if (reused >= 0) {
 			fastrpc.pool[reused].in_use = false;
 		} else {
 			fastrpc.pool[slot].pa = pa;     /* ours from the pool: kept, free for the next try */
 			fastrpc.pool[slot].in_use = false;
 		}
-		lck_mtx_unlock(&fastrpc_lock);
+		nami_kpi_mtx_unlock(fastrpc_lock);
 		return ENOMEM;
 	}
 	a->pa = pa;
 	if (reused >= 0) {
 		return 0;
 	}
-	lck_mtx_lock(&fastrpc_lock);
+	nami_kpi_mtx_lock(fastrpc_lock);
 	fastrpc.pool[slot].pa = pa;
 	if (fastrpc.pool_lo == 0 || pa < fastrpc.pool_lo) {
 		fastrpc.pool_lo = pa;
@@ -3847,7 +3842,7 @@ fastrpc_alloc(struct fastrpc_alloc *a)
 	if (pa + size > fastrpc.pool_hi) {
 		fastrpc.pool_hi = pa + size;
 	}
-	lck_mtx_unlock(&fastrpc_lock);
+	nami_kpi_mtx_unlock(fastrpc_lock);
 	printf("SWEET FASTRPC: %lu bytes for the DSP at %#llx (GPU pool; buffer %d, all of them within %#llx-%#llx)\n",
 	    (unsigned long)size, pa, slot, fastrpc.pool_lo, fastrpc.pool_hi);
 	return 0;
@@ -3856,9 +3851,9 @@ fastrpc_alloc(struct fastrpc_alloc *a)
 static int
 fastrpc_open(__unused dev_t dev, __unused int flags, __unused int devtype, proc_t p)
 {
-	lck_mtx_lock(&fastrpc_lock);
+	nami_kpi_mtx_lock(fastrpc_lock);
 	if (fastrpc.open || sweet_fastrpc_kernel) {
-		lck_mtx_unlock(&fastrpc_lock);
+		nami_kpi_mtx_unlock(fastrpc_lock);
 		return EBUSY;
 	}
 	fastrpc.open = true;
@@ -3869,7 +3864,7 @@ fastrpc_open(__unused dev_t dev, __unused int flags, __unused int devtype, proc_
 		fastrpc_started_by_open = true;
 		fastrpc_dsp_gone = false;       /* (a DSP about to start has not given up: writes see ENOTCONN, reads wait) */
 	}
-	lck_mtx_unlock(&fastrpc_lock);
+	nami_kpi_mtx_unlock(fastrpc_lock);
 	printf("SWEET FASTRPC: /dev/redwood-fastrpc opened by pid %d; the channel is %s%s%s\n", proc_pid(p),
 	    glink.channel[CHANNEL_FASTRPC].open ? "OPEN" : "NOT OPEN (yet)", fastrpc_dsp_gone ? ", THE DSP HAS GIVEN UP" : "",
 	    start ? "; adsp=2: starting the DSP now" : "");
@@ -3882,14 +3877,16 @@ fastrpc_open(__unused dev_t dev, __unused int flags, __unused int devtype, proc_
 static int
 fastrpc_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused proc_t p)
 {
-	lck_mtx_lock(&fastrpc_lock);
+	nami_kpi_mtx_lock(fastrpc_lock);
 	fastrpc.open = false;
 	fastrpc.head = fastrpc.tail = 0;
 	for (int i = 0; i < FASTRPC_POOL; i++) {
 		fastrpc.pool[i].in_use = false;
 	}
-	selthreadclear(&fastrpc.select);
-	lck_mtx_unlock(&fastrpc_lock);
+	if (fastrpc.select != NULL) {
+		selthreadclear(fastrpc.select);
+	}
+	nami_kpi_mtx_unlock(fastrpc_lock);
 	printf("SWEET FASTRPC: /dev/redwood-fastrpc closed (pid %d): %u messages sent, %u answers, %u dropped, %u refused\n",
 	    fastrpc.pid, fastrpc.sent, fastrpc.answered, fastrpc.dropped, fastrpc.refused);
 	return 0;
@@ -3943,26 +3940,26 @@ fastrpc_read(__unused dev_t dev, struct uio *uio, int ioflag)
 	uint32_t length;
 	int error = 0;
 
-	lck_mtx_lock(&fastrpc_lock);
+	nami_kpi_mtx_lock(fastrpc_lock);
 	while (fastrpc.head == fastrpc.tail) {
 		if (fastrpc_dsp_gone) {
-			lck_mtx_unlock(&fastrpc_lock);
+			nami_kpi_mtx_unlock(fastrpc_lock);
 			return ECONNRESET;
 		}
 		if (ioflag & IO_NDELAY) {
-			lck_mtx_unlock(&fastrpc_lock);
+			nami_kpi_mtx_unlock(fastrpc_lock);
 			return EWOULDBLOCK;
 		}
-		error = msleep(&fastrpc.head, &fastrpc_lock, PCATCH | PZERO, "fastrpc", NULL);
-		if (error != 0) {
-			lck_mtx_unlock(&fastrpc_lock);
-			return error;
+		wait_result_t wr = nami_kpi_mtx_sleep(fastrpc_lock, &fastrpc.head, THREAD_ABORTSAFE);
+		if (wr != THREAD_AWAKENED) {
+			nami_kpi_mtx_unlock(fastrpc_lock);
+			return EINTR;
 		}
 	}
 	length = fastrpc.answer_length[fastrpc.tail % FASTRPC_ANSWERS];
 	memcpy(answer, fastrpc.answer[fastrpc.tail % FASTRPC_ANSWERS], length);
 	fastrpc.tail++;
-	lck_mtx_unlock(&fastrpc_lock);
+	nami_kpi_mtx_unlock(fastrpc_lock);
 	return uiomove((caddr_t)answer, (int)MIN((user_ssize_t)length, uio_resid(uio)), uio);
 }
 
@@ -3972,12 +3969,14 @@ fastrpc_select(__unused dev_t dev, int which, void *wql, proc_t p)
 	int ready = 1;
 
 	if (which == FREAD) {
-		lck_mtx_lock(&fastrpc_lock);
+		nami_kpi_mtx_lock(fastrpc_lock);
 		ready = fastrpc.head != fastrpc.tail || fastrpc_dsp_gone;
 		if (!ready) {
-			selrecord(p, &fastrpc.select, wql);
+			if (fastrpc.select != NULL) {
+				selrecord(p, fastrpc.select, wql);
+			}
 		}
-		lck_mtx_unlock(&fastrpc_lock);
+		nami_kpi_mtx_unlock(fastrpc_lock);
 	}
 	return ready;
 }
@@ -4127,7 +4126,7 @@ kfrpc_err(int e, bool for_write)
 static void
 kfrpc_reset_handles(void)
 {
-	vfs_context_t ctx = vfs_context_kernel();
+	vfs_context_t ctx = nami_kpi_vfs_context_kernel();
 
 	if (!kfrpc_tables_inited) {
 		for (unsigned i = 0; i < KFRPC_MAX_DIRS; i++) {
@@ -4146,7 +4145,7 @@ kfrpc_reset_handles(void)
 	}
 	for (unsigned i = 0; i < KFRPC_MAX_DIRS; i++) {
 		if (kfrpc_dirs[i].ent != NULL) {
-			kfree_data(kfrpc_dirs[i].ent, (size_t)kfrpc_dirs[i].count * sizeof(struct kfrpc_dent));
+			nami_kpi_free(kfrpc_dirs[i].ent, (size_t)kfrpc_dirs[i].count * sizeof(struct kfrpc_dent));
 			kfrpc_dirs[i].ent = NULL;
 		}
 		kfrpc_dirs[i].count = -1;
@@ -4170,7 +4169,7 @@ kfrpc_ensure_buf(uint8_t **bufp, size_t *capp, size_t min_cap, bool preserve)
 	if (ncap > KFRPC_MAX_IO) {
 		ncap = KFRPC_MAX_IO;
 	}
-	uint8_t *nbuf = kalloc_data(ncap, Z_WAITOK | Z_ZERO);
+	uint8_t *nbuf = nami_kpi_alloc(ncap);
 	if (nbuf == NULL) {
 		return ENOMEM;
 	}
@@ -4178,7 +4177,7 @@ kfrpc_ensure_buf(uint8_t **bufp, size_t *capp, size_t min_cap, bool preserve)
 		if (preserve && *capp > 0) {
 			memcpy(nbuf, *bufp, *capp);
 		}
-		kfree_data(*bufp, *capp);
+		nami_kpi_free(*bufp, *capp);
 	}
 	*bufp = nbuf;
 	*capp = ncap;
@@ -4213,7 +4212,7 @@ kfrpc_ensure_dma(size_t min_bytes)
 	if (nva == 0) {
 		return ENOMEM;
 	}
-	uint8_t *nstage = kalloc_data(ncap, Z_WAITOK | Z_ZERO);
+	uint8_t *nstage = nami_kpi_alloc(ncap);
 	if (nstage == NULL) {
 		nami_kpi_io_unmap(nva, ncap);
 		return ENOMEM;
@@ -4222,7 +4221,7 @@ kfrpc_ensure_dma(size_t min_bytes)
 		nami_kpi_io_unmap(kfrpc.dma_va, kfrpc.dma_cap);
 	}
 	if (kfrpc.stage != NULL) {
-		kfree_data(kfrpc.stage, kfrpc.dma_cap);
+		nami_kpi_free(kfrpc.stage, kfrpc.dma_cap);
 	}
 	kfrpc.dma_pa = npa;
 	kfrpc.dma_va = nva;
@@ -4304,13 +4303,13 @@ kfrpc_invoke(uint32_t handle, uint32_t sc, struct kfrpc_arg *args, int32_t *dsp_
 	__asm__ volatile ("dsb sy" ::: "memory");
 
 	struct fastrpc_message m;
-	lck_mtx_lock(&fastrpc_lock);
+	nami_kpi_mtx_lock(fastrpc_lock);
 	if (fastrpc_dsp_gone || !sweet_fastrpc_kernel) {
-		lck_mtx_unlock(&fastrpc_lock);
+		nami_kpi_mtx_unlock(fastrpc_lock);
 		return ECONNRESET;
 	}
 	if (!glink.channel[CHANNEL_FASTRPC].open) {
-		lck_mtx_unlock(&fastrpc_lock);
+		nami_kpi_mtx_unlock(fastrpc_lock);
 		return ENOTCONN;
 	}
 	uint32_t slot = 1u + (kfrpc.next_slot % 63u);
@@ -4328,13 +4327,13 @@ kfrpc_invoke(uint32_t handle, uint32_t sc, struct kfrpc_arg *args, int32_t *dsp_
 	m.scalars = sc;
 	m.addr = kfrpc.dma_pa | ((uint64_t)KFRPC_SESS << 32);
 	m.size = msg_sz;
-	lck_mtx_unlock(&fastrpc_lock);
+	nami_kpi_mtx_unlock(fastrpc_lock);
 
 	err = glink_send(&glink.channel[CHANNEL_FASTRPC], &m, sizeof(m));
 	if (err != 0) {
-		lck_mtx_lock(&fastrpc_lock);
+		nami_kpi_mtx_lock(fastrpc_lock);
 		kfrpc.call_busy = false;
-		lck_mtx_unlock(&fastrpc_lock);
+		nami_kpi_mtx_unlock(fastrpc_lock);
 		return err;
 	}
 	fastrpc.last = m;
@@ -4344,21 +4343,22 @@ kfrpc_invoke(uint32_t handle, uint32_t sc, struct kfrpc_arg *args, int32_t *dsp_
 		    m.ctx, m.handle, m.scalars, m.size);
 	}
 
-	lck_mtx_lock(&fastrpc_lock);
+	nami_kpi_mtx_lock(fastrpc_lock);
 	while (!kfrpc.call_done && !fastrpc_dsp_gone && sweet_fastrpc_kernel) {
 		if (kfrpc.call_early) {
-			struct timespec ts = { .tv_sec = 0, .tv_nsec = 50 * 1000 * 1000 };
-			if (msleep(&kfrpc.call_done, &fastrpc_lock, PZERO, "kfrpce", &ts) == EWOULDBLOCK) {
+			uint64_t dl = 0;
+			clock_interval_to_deadline(50, NSEC_PER_MSEC, &dl);
+			if (nami_kpi_mtx_sleep_deadline(fastrpc_lock, &kfrpc.call_done, THREAD_UNINT, dl) == THREAD_TIMED_OUT) {
 				kfrpc.call_done = true;
 			}
 		} else {
-			(void)msleep(&kfrpc.call_done, &fastrpc_lock, PZERO, "kfrpc", NULL);
+			(void)nami_kpi_mtx_sleep(fastrpc_lock, &kfrpc.call_done, THREAD_UNINT);
 		}
 	}
 	bool finished = kfrpc.call_done;
 	int32_t res = kfrpc.call_res;
 	kfrpc.call_busy = false;
-	lck_mtx_unlock(&fastrpc_lock);
+	nami_kpi_mtx_unlock(fastrpc_lock);
 
 	if (!finished) {
 		return ECONNRESET;
@@ -4565,7 +4565,7 @@ kfrpc_file_open(const char *dsp_name, const char *mode, bool probing, uint32_t *
 		return KFRPC_AEE_EOUTOFHANDLES;
 	}
 
-	vfs_context_t ctx = vfs_context_kernel();
+	vfs_context_t ctx = nami_kpi_vfs_context_kernel();
 	vnode_t vp = NULLVP;
 	int open_flags = fmode | O_NOFOLLOW_ANY;
 	int err = vnode_open(host, open_flags, 0644, 0, &vp, ctx);
@@ -4646,7 +4646,7 @@ kfrpc_opendir(const char *dsp_name, uint64_t *hdl_out)
 		return KFRPC_AEE_EOUTOFHANDLES;
 	}
 
-	vfs_context_t ctx = vfs_context_kernel();
+	vfs_context_t ctx = nami_kpi_vfs_context_kernel();
 	vnode_t dvp = NULLVP;
 	int err = vnode_open(host, FREAD | O_NOFOLLOW_ANY, 0, 0, &dvp, ctx);
 	if (err != 0) {
@@ -4658,14 +4658,14 @@ kfrpc_opendir(const char *dsp_name, uint64_t *hdl_out)
 	}
 
 	const size_t rbuf_sz = 8192u;
-	uint8_t *rbuf = kalloc_data(rbuf_sz, Z_WAITOK);
+	uint8_t *rbuf = nami_kpi_alloc(rbuf_sz);
 	uio_t auio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
 	if (rbuf == NULL || auio == NULL) {
 		if (auio != NULL) {
 			uio_free(auio);
 		}
 		if (rbuf != NULL) {
-			kfree_data(rbuf, rbuf_sz);
+			nami_kpi_free(rbuf, rbuf_sz);
 		}
 		(void)vnode_close(dvp, FREAD, ctx);
 		return KFRPC_AEE_ENOMEMORY;
@@ -4696,14 +4696,14 @@ kfrpc_opendir(const char *dsp_name, uint64_t *hdl_out)
 			    !(de->d_namlen == 2 && de->d_name[0] == '.' && de->d_name[1] == '.')) {
 				if (count == cap) {
 					int ncap = cap ? cap * 2 : 64;
-					struct kfrpc_dent *nents = kalloc_data((size_t)ncap * sizeof(*nents), Z_WAITOK | Z_ZERO);
+					struct kfrpc_dent *nents = nami_kpi_alloc((size_t)ncap * sizeof(*nents));
 					if (nents == NULL) {
 						err = ENOMEM;
 						break;
 					}
 					if (ents != NULL) {
 						memcpy(nents, ents, (size_t)count * sizeof(*nents));
-						kfree_data(ents, (size_t)cap * sizeof(*nents));
+						nami_kpi_free(ents, (size_t)cap * sizeof(*nents));
 					}
 					ents = nents;
 					cap = ncap;
@@ -4723,12 +4723,12 @@ kfrpc_opendir(const char *dsp_name, uint64_t *hdl_out)
 	}
 
 	uio_free(auio);
-	kfree_data(rbuf, rbuf_sz);
+	nami_kpi_free(rbuf, rbuf_sz);
 	(void)vnode_close(dvp, FREAD, ctx);
 
 	if (err != 0) {
 		if (ents != NULL) {
-			kfree_data(ents, (size_t)cap * sizeof(*ents));
+			nami_kpi_free(ents, (size_t)cap * sizeof(*ents));
 		}
 		return err == ENOMEM ? KFRPC_AEE_ENOMEMORY : kfrpc_err(err, false);
 	}
@@ -4736,15 +4736,15 @@ kfrpc_opendir(const char *dsp_name, uint64_t *hdl_out)
 	/* Shrink allocation to exact count so kfrpc_reset_handles/closedir frees exact size. */
 	struct kfrpc_dent *exact = NULL;
 	if (count > 0) {
-		exact = kalloc_data((size_t)count * sizeof(*exact), Z_WAITOK);
+		exact = nami_kpi_alloc((size_t)count * sizeof(*exact));
 		if (exact == NULL) {
-			kfree_data(ents, (size_t)cap * sizeof(*ents));
+			nami_kpi_free(ents, (size_t)cap * sizeof(*ents));
 			return KFRPC_AEE_ENOMEMORY;
 		}
 		memcpy(exact, ents, (size_t)count * sizeof(*exact));
 	}
 	if (ents != NULL) {
-		kfree_data(ents, (size_t)cap * sizeof(*ents));
+		nami_kpi_free(ents, (size_t)cap * sizeof(*ents));
 	}
 
 	/* Sort tcs3701*, lsm6dsr*, sns_* first so SEE publishes CHRE sensors before sar.cc timeout. */
@@ -4822,7 +4822,7 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 {
 	static const char *const lib_dirs[] = { "/usr/lib/qcom/adsp", "/vendor/lib/rfsa/adsp", "/vendor/dsp", NULL };
 	static const char *const avs_dirs[] = { "/vendor/etc/acdbdata", NULL };
-	vfs_context_t ctx = vfs_context_kernel();
+	vfs_context_t ctx = nami_kpi_vfs_context_kernel();
 
 	switch (mid) {
 	case 0: { /* fopen(name, mode) -> handle */
@@ -5096,7 +5096,7 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 		if (vlen > vcap) {
 			return KFRPC_AEE_EBUFFERTOOSMALL;
 		}
-		uint8_t *vbuf = kalloc_data(vcap, Z_WAITOK | Z_ZERO);
+		uint8_t *vbuf = nami_kpi_alloc(vcap);
 		if (vbuf == NULL) {
 			return KFRPC_AEE_ENOMEMORY;
 		}
@@ -5106,7 +5106,7 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 			{ vbuf, vcap },
 		};
 		int perr = kfrpc_pack_slices(outs, 2, out_len);
-		kfree_data(vbuf, vcap);
+		nami_kpi_free(vbuf, vcap);
 		return perr == 0 ? 0 : KFRPC_AEE_ENOMEMORY;
 	}
 	case 19: { /* fopen_with_env(env, delim, name, mode) -> handle */
@@ -5236,7 +5236,7 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 			return KFRPC_AEE_EBADPARM;
 		}
 		if (d->ent != NULL) {
-			kfree_data(d->ent, (size_t)d->count * sizeof(struct kfrpc_dent));
+			nami_kpi_free(d->ent, (size_t)d->count * sizeof(struct kfrpc_dent));
 			d->ent = NULL;
 		}
 		d->count = -1;
@@ -5332,7 +5332,7 @@ kfrpc_dispatch_apps_std(uint32_t mid, const uint8_t *prim, uint32_t prim_len,
 		VATTR_WANTED(&va, va_modify_time);
 		VATTR_WANTED(&va, va_change_time);
 		err = vnode_getattr(vp, &va, ctx);
-		enum vtype vt = vp->v_type;
+		enum vtype vt = vnode_vtype(vp);
 		(void)vnode_close(vp, FREAD, ctx);
 		if (err != 0) {
 			return kfrpc_err(err, false);
@@ -5535,7 +5535,7 @@ kfrpc_thread(__unused void *param, __unused wait_result_t wr_unused)
 	kfrpc_reset_handles();
 
 	for (;;) {
-		while (rootvnode == NULLVP) {
+		while (!nami_kpi_rootfs_ready()) {
 			sleep_ms(200);
 		}
 		if (!sweet_fastrpc_kernel) {
@@ -5548,7 +5548,7 @@ kfrpc_thread(__unused void *param, __unused wait_result_t wr_unused)
 		}
 
 		vnode_t rvp = NULLVP;
-		if (vnode_lookup(KFRPC_ROOT, 0, &rvp, vfs_context_kernel()) != 0) {
+		if (vnode_lookup(KFRPC_ROOT, 0, &rvp, nami_kpi_vfs_context_kernel()) != 0) {
 			printf("SWEET FASTRPC: %s missing; retrying in 5 s\n", KFRPC_ROOT);
 			sleep_ms(5000);
 			continue;
@@ -5691,18 +5691,18 @@ kfrpc_start_thread(void)
 {
 	thread_t th;
 
-	lck_mtx_lock(&fastrpc_lock);
+	nami_kpi_mtx_lock(fastrpc_lock);
 	if (kfrpc.thread_started) {
-		lck_mtx_unlock(&fastrpc_lock);
+		nami_kpi_mtx_unlock(fastrpc_lock);
 		return;
 	}
 	kfrpc.thread_started = true;
-	lck_mtx_unlock(&fastrpc_lock);
+	nami_kpi_mtx_unlock(fastrpc_lock);
 
 	if (kernel_thread_start(kfrpc_thread, NULL, &th) != KERN_SUCCESS) {
-		lck_mtx_lock(&fastrpc_lock);
+		nami_kpi_mtx_lock(fastrpc_lock);
 		kfrpc.thread_started = false;
-		lck_mtx_unlock(&fastrpc_lock);
+		nami_kpi_mtx_unlock(fastrpc_lock);
 		printf("SWEET FASTRPC: failed to start kernel listener thread\n");
 		return;
 	}
@@ -5721,9 +5721,9 @@ sysctl_sweet_fastrpc_kernel SYSCTL_HANDLER_ARGS
 	}
 	int nval = val ? 1 : 0;
 	bool start_dsp = false;
-	lck_mtx_lock(&fastrpc_lock);
+	nami_kpi_mtx_lock(fastrpc_lock);
 	if (nval && fastrpc.open) {
-		lck_mtx_unlock(&fastrpc_lock);
+		nami_kpi_mtx_unlock(fastrpc_lock);
 		return EBUSY;
 	}
 	sweet_fastrpc_kernel = nval;
@@ -5734,7 +5734,7 @@ sysctl_sweet_fastrpc_kernel SYSCTL_HANDLER_ARGS
 		fastrpc_dsp_gone = false;
 		start_dsp = true;
 	}
-	lck_mtx_unlock(&fastrpc_lock);
+	nami_kpi_mtx_unlock(fastrpc_lock);
 	if (nval) {
 		kfrpc_start_thread();
 		if (start_dsp) {
@@ -5743,12 +5743,6 @@ sysctl_sweet_fastrpc_kernel SYSCTL_HANDLER_ARGS
 	}
 	return 0;
 }
-SYSCTL_PROC(_nami_audio, OID_AUTO, fastrpc_kernel, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, sysctl_sweet_fastrpc_kernel, "I",
-    "KMV-03: in-kernel ADSP FastRPC apps_std VFS listener (1=kernel, 0=userland /dev/redwood-fastrpc)");
-
-SYSCTL_INT(_nami_audio, OID_AUTO, fastrpc_verbose, CTLFLAG_RW | CTLFLAG_LOCKED,
-    &sweet_fastrpc_verbose, 0, "KMV-03: log every in-kernel FastRPC apps_std call");
 
 static int
 sysctl_sweet_fastrpc_stats SYSCTL_HANDLER_ARGS
@@ -5762,8 +5756,6 @@ sysctl_sweet_fastrpc_stats SYSCTL_HANDLER_ARGS
 	    kfrpc.stray, kfrpc.last_hdl, kfrpc.last_mid, kfrpc.last_err, kfrpc.dma_cap >> 10);
 	return SYSCTL_OUT(req, buf, (size_t)n + 1);
 }
-SYSCTL_PROC(_nami_audio, OID_AUTO, fastrpc_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-    NULL, 0, sysctl_sweet_fastrpc_stats, "A", "KMV-03: in-kernel FastRPC apps_std listener stats");
 
 /* USR-13: runtime-load the real 24C69 com.apple.driver.FairPlayIOKit kext
  * (PAC-stripped, staged at /private/var/local/fw/fairplay27.bin) into
@@ -5787,9 +5779,6 @@ sysctl_sweet_fp_load SYSCTL_HANDLER_ARGS
 	}
 	return 0;
 }
-SYSCTL_PROC(_nami_audio, OID_AUTO, fp_load, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, sysctl_sweet_fp_load, "I",
-    "USR-13: runtime-load the 24C69 FairPlayIOKit kext (write 1 to load now)");
 
 static void
 fastrpc_init(void)
@@ -5854,14 +5843,14 @@ struct qrtr_datagram {
 	uint32_t node, port, length;
 	uint8_t data[];
 };
-static LCK_MTX_DECLARE(qport_lock, &adsp_lock_group);
+static nami_kpi_mtx_t qport_lock;
 static struct {
 	uint32_t claimed;                       /* (taken by the clone function, under devfs's lock: atomically) */
 	bool open;
 	pid_t pid;
 	struct qrtr_datagram *first, *last;
 	uint32_t queued, received, sent, dropped;
-	struct selinfo select;
+	struct selinfo *select;
 } qport[QRTR_PORTS];
 static int qport_major = -1;
 
@@ -5881,8 +5870,8 @@ qrtr_deliver(const struct qrtr_header *header, const uint8_t *data, uint32_t len
 	if (header->to_port < QRTR_PORT_BASE || n >= QRTR_PORTS) {
 		return false;
 	}
-	datagram = kalloc_data(sizeof(*datagram) + length, Z_WAITOK);
-	lck_mtx_lock(&qport_lock);
+	datagram = nami_kpi_alloc(sizeof(*datagram) + length);
+	nami_kpi_mtx_lock(qport_lock);
 	if (!qport[n].open || datagram == NULL || qport[n].queued + length > QRTR_QUEUE_MAX) {
 		dropped = true;
 		qport[n].dropped++;
@@ -5901,12 +5890,14 @@ qrtr_deliver(const struct qrtr_header *header, const uint8_t *data, uint32_t len
 		qport[n].queued += length;
 		qport[n].received++;
 		wakeup(&qport[n]);
-		selwakeup(&qport[n].select);
+		if (qport[n].select != NULL) {
+			selwakeup(qport[n].select);
+		}
 		datagram = NULL;
 	}
-	lck_mtx_unlock(&qport_lock);
+	nami_kpi_mtx_unlock(qport_lock);
 	if (datagram != NULL) {
-		kfree_data(datagram, sizeof(*datagram) + length);
+		nami_kpi_free(datagram, sizeof(*datagram) + length);
 	}
 	if (dropped && qport[n].dropped <= 8) {
 		printf("SWEET QRTR: %u bytes from node %u port %u to our port %#x: %s, dropped\n", length, header->from_node,
@@ -5920,7 +5911,8 @@ qport_clone(__unused dev_t dev, int action)
 {
 	if (action == DEVFS_CLONE_ALLOC) {
 		for (int n = 0; n < QRTR_PORTS; n++) {
-			if (os_atomic_cmpxchg(&qport[n].claimed, 0u, 1u, acq_rel)) {
+			uint32_t qexp = 0u;
+			if (__atomic_compare_exchange_n(&qport[n].claimed, &qexp, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 				return n;
 			}
 		}
@@ -5937,12 +5929,12 @@ qport_open(dev_t dev, __unused int flags, __unused int devtype, proc_t p)
 	if (n >= QRTR_PORTS || !qport[n].claimed) {
 		return ENXIO;
 	}
-	lck_mtx_lock(&qport_lock);
+	nami_kpi_mtx_lock(qport_lock);
 	qport[n].open = true;
 	qport[n].pid = proc_pid(p);
 	qport[n].first = qport[n].last = NULL;
 	qport[n].queued = qport[n].received = qport[n].sent = qport[n].dropped = 0;
-	lck_mtx_unlock(&qport_lock);
+	nami_kpi_mtx_unlock(qport_lock);
 	printf("SWEET QRTR: port %#x opened by pid %d\n", QRTR_PORT_BASE + n, proc_pid(p));
 	return 0;
 }
@@ -5957,23 +5949,25 @@ qport_close(dev_t dev, __unused int flags, __unused int devtype, __unused proc_t
 	if (n >= QRTR_PORTS) {
 		return 0;
 	}
-	lck_mtx_lock(&qport_lock);
+	nami_kpi_mtx_lock(qport_lock);
 	qport[n].open = false;
 	datagram = qport[n].first;
 	qport[n].first = qport[n].last = NULL;
 	qport[n].queued = 0;
-	selthreadclear(&qport[n].select);
-	lck_mtx_unlock(&qport_lock);
+	if (qport[n].select != NULL) {
+		selthreadclear(qport[n].select);
+	}
+	nami_kpi_mtx_unlock(qport_lock);
 	for (; datagram != NULL; datagram = next) {
 		next = datagram->next;
-		kfree_data(datagram, sizeof(*datagram) + datagram->length);
+		nami_kpi_free(datagram, sizeof(*datagram) + datagram->length);
 	}
 	if (glink.channel[CHANNEL_QRTR].open && qrtr_peer != 0) {
 		qrtr_out_packet(QRTR_DEL_CLIENT, QRTR_CONTROL, qrtr_peer, QRTR_CONTROL, &bye, sizeof(bye));
 	}
 	printf("SWEET QRTR: port %#x closed (pid %d): %u datagrams sent, %u received, %u dropped\n", QRTR_PORT_BASE + n,
 	    qport[n].pid, qport[n].sent, qport[n].received, qport[n].dropped);
-	os_atomic_store(&qport[n].claimed, 0u, release);
+	__atomic_store_n(&qport[n].claimed, 0u, __ATOMIC_RELEASE);
 	return 0;
 }
 
@@ -6026,7 +6020,7 @@ qport_write(dev_t dev, struct uio *uio, __unused int ioflag)
 	if (length == 0) {
 		return EINVAL;
 	}
-	data = kalloc_data(length, Z_WAITOK);
+	data = nami_kpi_alloc(length);
 	if (data == NULL) {
 		return ENOMEM;
 	}
@@ -6034,7 +6028,7 @@ qport_write(dev_t dev, struct uio *uio, __unused int ioflag)
 	if (error == 0) {
 		error = qrtr_out_packet(QRTR_DATA, QRTR_PORT_BASE + n, address[0], address[1], data, length);
 	}
-	kfree_data(data, length);
+	nami_kpi_free(data, length);
 	if (error == 0) {
 		qport[n].sent++;
 	}
@@ -6052,29 +6046,29 @@ qport_read(dev_t dev, struct uio *uio, int ioflag)
 	if (n >= QRTR_PORTS || uio_resid(uio) < (user_ssize_t)sizeof(address)) {
 		return EINVAL;
 	}
-	lck_mtx_lock(&qport_lock);
+	nami_kpi_mtx_lock(qport_lock);
 	while ((datagram = qport[n].first) == NULL) {
 		if (ioflag & IO_NDELAY) {
-			lck_mtx_unlock(&qport_lock);
+			nami_kpi_mtx_unlock(qport_lock);
 			return EWOULDBLOCK;
 		}
-		error = msleep(&qport[n], &qport_lock, PCATCH | PZERO, "qrtr", NULL);
-		if (error != 0) {
-			lck_mtx_unlock(&qport_lock);
-			return error;
+		wait_result_t wr = nami_kpi_mtx_sleep(qport_lock, &qport[n], THREAD_ABORTSAFE);
+		if (wr != THREAD_AWAKENED) {
+			nami_kpi_mtx_unlock(qport_lock);
+			return EINTR;
 		}
 	}
 	qport[n].first = datagram->next;
 	qport[n].last = qport[n].first == NULL ? NULL : qport[n].last;
 	qport[n].queued -= datagram->length;
-	lck_mtx_unlock(&qport_lock);
+	nami_kpi_mtx_unlock(qport_lock);
 	address[0] = datagram->node;
 	address[1] = datagram->port;
 	error = uiomove((caddr_t)address, sizeof(address), uio);
 	if (error == 0) {
 		error = uiomove((caddr_t)datagram->data, (int)MIN((user_ssize_t)datagram->length, uio_resid(uio)), uio);
 	}
-	kfree_data(datagram, sizeof(*datagram) + datagram->length);
+	nami_kpi_free(datagram, sizeof(*datagram) + datagram->length);
 	return error;
 }
 
@@ -6085,12 +6079,14 @@ qport_select(dev_t dev, int which, void *wql, proc_t p)
 	int ready = 1;
 
 	if (which == FREAD && n < QRTR_PORTS) {
-		lck_mtx_lock(&qport_lock);
+		nami_kpi_mtx_lock(qport_lock);
 		ready = qport[n].first != NULL;
 		if (!ready) {
-			selrecord(p, &qport[n].select, wql);
+			if (qport[n].select != NULL) {
+				selrecord(p, qport[n].select, wql);
+			}
 		}
-		lck_mtx_unlock(&qport_lock);
+		nami_kpi_mtx_unlock(qport_lock);
 	}
 	return ready;
 }
@@ -6163,8 +6159,6 @@ sysctl_sweet_adsp_services SYSCTL_HANDLER_ARGS
 	}
 	return SYSCTL_OUT(req, text, strlen(text) + 1);
 }
-SYSCTL_PROC(_nami_audio, OID_AUTO, adsp_services, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
-    0, 0, sysctl_sweet_adsp_services, "A", "SWEET ADSP: QRTR services the DSP has told of, svc:inst@node:port");
 
 /* poke f N [A]: see NOTES.md (0950, 0951, 0956) */
 int sweet_adsp_poke(unsigned what, uint64_t a, uint64_t b);
@@ -6251,22 +6245,22 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			if (long_wait) {
 				wait_us = 250000u;      /* 1310: the IPCC IRQ wakes us (adsp_wake); the timeout is a fallback */
 			}
-			if (!os_atomic_xchg(&adsp_link_wake, 0u, acq_rel)) {
+			if (!__atomic_exchange_n(&adsp_link_wake, 0u, __ATOMIC_ACQ_REL)) {
 				uint64_t dl;
 				clock_interval_to_deadline(wait_us, NSEC_PER_USEC, &dl);
 				if (assert_wait_deadline(&adsp_link_chan, THREAD_UNINT, dl) == THREAD_WAITING) {
 					sweet_ipcc_drain();
-					if (os_atomic_xchg(&adsp_link_wake, 0u, acq_rel) || (long_wait && !sweet_ipcc_irq_live())) {
+					if (__atomic_exchange_n(&adsp_link_wake, 0u, __ATOMIC_ACQ_REL) || (long_wait && !sweet_ipcc_irq_live())) {
 						nami_kpi_clear_wait(current_thread(), THREAD_AWAKENED);
 					} else {
 						thread_block(THREAD_CONTINUE_NULL);
-						os_atomic_store(&adsp_link_wake, 0u, relaxed);
+						__atomic_store_n(&adsp_link_wake, 0u, __ATOMIC_RELAXED);
 					}
 				}
 			}
 		} else {
 			sleep_us(1000);
-			os_atomic_store(&adsp_link_wake, 0u, relaxed);
+			__atomic_store_n(&adsp_link_wake, 0u, __ATOMIC_RELAXED);
 		}
 		doorbells();
 		if (dsp_words(&words) && memcmp(&words, &last, sizeof(words)) != 0) {
@@ -6283,7 +6277,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 		for (;;) {
 			unsigned from = CHANNELS;
 
-			lck_mtx_lock(&glink_lock);
+			nami_kpi_mtx_lock(glink_lock);
 			glink_pump();
 			packet = NULL;
 			for (unsigned c = 0; c < CHANNELS && packet == NULL; c++) {
@@ -6295,7 +6289,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 					from = c;
 				}
 			}
-			lck_mtx_unlock(&glink_lock);
+			nami_kpi_mtx_unlock(glink_lock);
 			if (packet == NULL) {
 				break;
 			}
@@ -6311,7 +6305,7 @@ link_thread(__unused void *parameter, __unused wait_result_t result)
 			} else {
 				apr_input(packet->data, packet->length);
 			}
-			kfree_data(packet, sizeof(*packet) + packet->length);
+			nami_kpi_free(packet, sizeof(*packet) + packet->length);
 		}
 	}
 	link_runs = false;
@@ -6333,7 +6327,7 @@ link_stop(void)
 		    "packets; its doorbells heard: GLINK %u, SMP2P %u\n", link_runs ? "THE THREAD DOES NOT END" : "down", glink.said,
 		    glink.heard, qrtr_out, qrtr_in, apr_out, apr_in, doorbell.glink, doorbell.smp2p);
 	}
-	lck_mtx_lock(&glink_lock);
+	nami_kpi_mtx_lock(glink_lock);
 	glink.up = false;
 	for (unsigned c = 0; c < CHANNELS; c++) {
 		struct glink_channel *channel = &glink.channel[c];
@@ -6341,11 +6335,11 @@ link_stop(void)
 		channel->open = false;
 		while ((packet = channel->first) != NULL) {
 			channel->first = packet->next;
-			kfree_data(packet, sizeof(*packet) + packet->length);
+			nami_kpi_free(packet, sizeof(*packet) + packet->length);
 		}
 		channel->last = NULL;
 	}
-	lck_mtx_unlock(&glink_lock);
+	nami_kpi_mtx_unlock(glink_lock);
 	bzero(qrtr_servers, sizeof(qrtr_servers));
 	qrtr_peer = 0;
 	fastrpc_dsp_down("the link is down");
@@ -6406,7 +6400,7 @@ step_link(void)
 	announce("take up GLINK with the audio DSP: our version, then whatever its messages call for; a thread of ours listens "
 	    "from here on, every millisecond");
 	snprintf(last_write, sizeof(last_write), "step %u took up GLINK", step);
-	lck_mtx_lock(&glink_lock);
+	nami_kpi_mtx_lock(glink_lock);
 	glink.features = GLINK_INTENT_REUSE;
 	glink.agreed = glink.broken = false;
 	glink.said = glink.heard = 0;
@@ -6425,7 +6419,7 @@ step_link(void)
 	qrtr_hellos = qrtr_in = qrtr_out = qrtr_lookups = 0;
 	doorbell.since = began = now_us();
 	glink_say(GLINK_VERSION, GLINK_VERSION_1, glink.features, NULL, 0);
-	lck_mtx_unlock(&glink_lock);
+	nami_kpi_mtx_unlock(glink_lock);
 	link_wanted = link_runs = true;
 	if (kernel_thread_start(link_thread, NULL, &thread) != KERN_SUCCESS) {
 		link_wanted = link_runs = false;
@@ -6528,13 +6522,13 @@ static bool keep;                       /* the DSP and the link stay up while th
 static void
 steps_over(uint32_t done)
 {
-	lck_mtx_lock(&dsp_lock);
+	nami_kpi_mtx_lock(dsp_lock);
 	if (dsp_started && done == last_step && keep) {
 		printf("adsp: THE AUDIO DSP STAYS ON while the system runs%s\n", link_runs ? ", and the link with it" : "");
 	} else if (dsp_started) {
 		dsp_shutdown("the steps are over");
 	}
-	lck_mtx_unlock(&dsp_lock);
+	nami_kpi_mtx_unlock(dsp_lock);
 }
 
 /* When the run ends in order: a DSP that runs is shut down, for the next kernel to start again. */
@@ -6544,7 +6538,7 @@ redwood_adsp_stop(void)
 	battmgr_stop();
 	redwood_sound_dsp_down();               /* the amplifiers, the stream and the port first, while the DSP still listens */
 	redwood_mic_dsp_down();                 /* and what the microphones' path has asked for */
-	lck_mtx_lock(&dsp_lock);
+	nami_kpi_mtx_lock(dsp_lock);
 	if (dsp_started) {
 		unsigned services = 0;
 		uint32_t node = qrtr_peer;
@@ -6559,7 +6553,7 @@ redwood_adsp_stop(void)
 		    node ? " and linked" : ", NOT LINKED", node, services, audio_up ? "up" : "NOT UP", stopped_by_its_word ?
 		    "stopped when asked" : "DID NOT SAY IT HAD STOPPED", down ? "has shut it down" : "DID NOT SHUT IT DOWN");
 	}
-	lck_mtx_unlock(&dsp_lock);
+	nami_kpi_mtx_unlock(dsp_lock);
 }
 
 /* The same on a panic's way back to the loader: one processor, interrupts off, no lock, no sleep. */
@@ -6601,7 +6595,7 @@ whole_thread(__unused void *parameter, __unused wait_result_t result)
 	unsigned services = 0;
 
 	/* (the firmware may be on the root file system, which is not mounted yet when this begins: a minute at most) */
-	for (unsigned waited = 0; waited < 300 && rootvnode == NULLVP; waited++) {
+	for (unsigned waited = 0; waited < 300 && !nami_kpi_rootfs_ready(); waited++) {
 		sleep_ms(200);
 	}
 	run_steps();
@@ -6755,6 +6749,43 @@ static const struct nami_fw_ops sweet_adsp_fw_ops = {
 static void
 redwood_adsp_startup(void)
 {
+	if (say_lock == NULL) {
+		say_lock = nami_kpi_mtx_alloc("redwood-adsp-say");
+	}
+	if (dsp_lock == NULL) {
+		dsp_lock = nami_kpi_mtx_alloc("redwood-adsp-dsp");
+	}
+	if (glink_lock == NULL) {
+		glink_lock = nami_kpi_mtx_alloc("redwood-adsp-glink");
+	}
+	if (apr_lock == NULL) {
+		apr_lock = nami_kpi_mtx_alloc("redwood-adsp-apr");
+	}
+	if (fastrpc_lock == NULL) {
+		fastrpc_lock = nami_kpi_mtx_alloc("redwood-adsp-fastrpc");
+	}
+	if (qport_lock == NULL) {
+		qport_lock = nami_kpi_mtx_alloc("redwood-adsp-qport");
+	}
+	if (fastrpc.select == NULL) {
+		fastrpc.select = nami_kpi_selinfo_alloc();
+	}
+	for (unsigned i = 0; i < QRTR_PORTS; i++) {
+		if (qport[i].select == NULL) {
+			qport[i].select = nami_kpi_selinfo_alloc();
+		}
+	}
+	(void)nami_kpi_sysctl_add_proc("audio", "fastrpc_kernel", NAMI_SYSCTL_RW, "I", NULL, 0,
+	    sysctl_sweet_fastrpc_kernel,
+	    "KMV-03: in-kernel ADSP FastRPC apps_std VFS listener (1=kernel, 0=userland /dev/redwood-fastrpc)");
+	(void)nami_kpi_sysctl_add_int("audio", "fastrpc_verbose", NAMI_SYSCTL_RW, &sweet_fastrpc_verbose,
+	    "KMV-03: log every in-kernel FastRPC apps_std call");
+	(void)nami_kpi_sysctl_add_proc("audio", "fastrpc_stats", NAMI_SYSCTL_RD, "A", NULL, 0,
+	    sysctl_sweet_fastrpc_stats, "KMV-03: in-kernel FastRPC apps_std listener stats");
+	(void)nami_kpi_sysctl_add_proc("audio", "fp_load", NAMI_SYSCTL_RW, "I", NULL, 0,
+	    sysctl_sweet_fp_load, "USR-13: runtime-load the 24C69 FairPlayIOKit kext (write 1 to load now)");
+	(void)nami_kpi_sysctl_add_proc("audio", "adsp_services", NAMI_SYSCTL_RD, "A", NULL, 0,
+	    sysctl_sweet_adsp_services, "SWEET ADSP: QRTR services the DSP has told of, svc:inst@node:port");
 	nami_fw_register(&sweet_adsp_fw_ops);
 	(void)sweet_ssr_register_adsp_ops(&sweet_adsp_ssr_ops);
 #if CONFIG_NAMI_BRINGUP_DEBUG

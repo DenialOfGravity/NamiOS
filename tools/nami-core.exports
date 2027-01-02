@@ -253,9 +253,11 @@ _nami_iommu_sync
 _nami_iommu_unmap
 _nami_kpi_abi_version
 _nami_kpi_adt_get_prop
+_nami_kpi_aes128_cbc_decrypt
 _nami_kpi_alloc
 _nami_kpi_alloc_contig
 _nami_kpi_alloc_nowait
+_nami_kpi_cdevsw_setkqueueok
 _nami_kpi_clear_wait
 _nami_kpi_cpu_number
 _nami_kpi_cpu_xcall
@@ -310,6 +312,8 @@ _nami_kpi_rw_lock_exclusive
 _nami_kpi_rw_lock_shared
 _nami_kpi_rw_unlock_exclusive
 _nami_kpi_rw_unlock_shared
+_nami_kpi_selinfo_alloc
+_nami_kpi_selinfo_free
 _nami_kpi_sleep_leeway_ms
 _nami_kpi_sleep_ms
 _nami_kpi_smccc_call

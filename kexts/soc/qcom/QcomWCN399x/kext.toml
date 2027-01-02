@@ -2,9 +2,9 @@
 
 [kext]
 name = "QcomWCN399x"
-version = "2.0.4"
+version = "2.0.5"
 kpi_abi_version = 2
-class = "build-bound"
+class = "portable"
 category = "soc/qcom"
 status = "verified"
 verified_on = ["redfin"]

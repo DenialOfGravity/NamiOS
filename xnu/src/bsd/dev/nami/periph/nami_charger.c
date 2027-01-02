@@ -1452,48 +1452,31 @@ sysctl_sweet_chg_rp3_ma SYSCTL_HANDLER_ARGS
 }
 
 /*
- * PWR-04, PWR-21: what the port offers, for SweetBattery (iOS AdapterDetails): its advertised current (not the
- * momentary input limit, which AICL moves), and Apple's IOPSKeys.h family of what was detected. No USB PD here:
- * a PD charger is seen as its Type-C resistor. 1 = plugged, 0 = not, -1 = unknown.
+ * PWR-04, PWR-21, PWR-26: what the active input offers, for NamiBattery (iOS AdapterDetails):
+ * its advertised current (not the momentary input limit, which AICL moves) and Apple's IOPS
+ * family code. USBIN always takes precedence over DCIN (autonomous Qi wireless).
+ * 1 = external power present, 0 = not, -1 = read error.
  */
 int sweet_charger_get_adapter(unsigned *ma, unsigned *vbus_mv, uint32_t *family, const char **desc);
 int
 sweet_charger_get_adapter(unsigned *ma, unsigned *vbus_mv, uint32_t *family, const char **desc)
 {
-	uint8_t usbin = 0, apsd_st = 0, apsd = 0, snk = 0;
+	uint8_t usbin = 0, apsd_st = 0, apsd = 0, snk = 0, dcin = 0, dcin_icl = 0;
 	if (!chg_rd(0x1310, &usbin) || !chg_rd(0x1307, &apsd_st) ||
 	    !chg_rd(0x1308, &apsd) || !chg_rd(0x1506, &snk)) {
 		return -1;
 	}
-	if (!(usbin & 0x10)) {
-		return 0;
+	(void)chg_rd(0x1410, &dcin);
+	(void)chg_rd(0x1470, &dcin_icl);
+	struct nami_smb5_adapter_info info;
+	int rc = nami_smb5_select_adapter(usbin, dcin, apsd_st, apsd, snk, dcin_icl, &info);
+	if (rc <= 0) {
+		return rc;
 	}
-	*vbus_mv = 5000;
-	if (snk & 0x06) {
-		*ma = (snk & 0x02) ? 3000 : 1500;
-		*family = 0xe0004009u;          /* Type-C current */
-		*desc = "usb type-c";
-	} else if (!(apsd_st & 1)) {
-		*ma = 500;
-		*family = 0xe0004007u;          /* unknown USB */
-		*desc = "usb";
-	} else if (apsd & 0x68) {
-		*ma = 1500;
-		*family = 0xe0004004u;          /* DCP */
-		*desc = "usb charger";
-	} else if (apsd & 0x04) {
-		*ma = 1500;
-		*family = 0xe0004005u;          /* CDP */
-		*desc = "usb charging host";
-	} else if (apsd & 0x01) {
-		*ma = 500;
-		*family = 0xe0004000u;          /* SDP */
-		*desc = "usb host";
-	} else {
-		*ma = 500;
-		*family = 0xe0004007u;
-		*desc = "usb";
-	}
+	if (ma) *ma = info.ma;
+	if (vbus_mv) *vbus_mv = info.vbus_mv;
+	if (family) *family = info.family;
+	if (desc) *desc = info.desc;
 	return 1;
 }
 
@@ -1598,14 +1581,18 @@ sysctl_sweet_batt SYSCTL_HANDLER_ARGS
 		return ENXIO;
 	}
 	int vraw = 0, iraw = 0;
-	uint8_t sub = 0, usbin = 0;
+	uint8_t sub = 0, usbin = 0, dcin = 0;
 	if (chg_word(0x48c0, &vraw) || chg_word(0x48c2, &iraw) || !chg_rd(0x4805, &sub) || !chg_rd(0x1310, &usbin)) {
 		return EIO;
 	}
+	(void)chg_rd(0x1410, &dcin);
 	int mv = (int)((int64_t)(uint16_t)vraw * 194637 / 1000000);
 	int ma = (int)(-((int64_t)iraw * (sub == 3 ? 152588 : 305176)) / 1000000);
+	enum nami_smb5_ext_source src = nami_smb5_ext_source_from_sts(usbin, dcin);
+	const char *plug_str = (src == NAMI_SMB5_EXT_USB) ? "plugged" :
+	    (src == NAMI_SMB5_EXT_DCIN) ? "wireless" : "unplugged";
 	char s[64];
-	int n = snprintf(s, sizeof(s), "%d mV %+d mA (%s)", mv, ma, (usbin & 0x10) ? "plugged" : "unplugged");
+	int n = snprintf(s, sizeof(s), "%d mV %+d mA (%s)", mv, ma, plug_str);
 	size_t outlen = (n >= 0 && (size_t)n < sizeof(s)) ? (size_t)n + 1 : sizeof(s);
 	return SYSCTL_OUT(req, s, outlen);
 }
@@ -1631,7 +1618,9 @@ void sweet_power_external_start(void);
 
 static nami_kpi_mtx_t ext_mtx;
 static int ext_state = -1;
+static int ext_src = -1;                /* ext_mtx: enum nami_smb5_ext_source (-1 = unread) */
 static int ext_notified = -1;           /* ext_mtx */
+static int ext_src_notified = -1;       /* ext_mtx */
 static bool ext_notifying;              /* ext_mtx: one thread delivers, so changes arrive in order */
 static int ext_started;
 static uint32_t ext_changes;
@@ -1645,22 +1634,36 @@ sweet_power_external(void)
 int
 sweet_power_external_refresh(void)
 {
-	uint8_t usbin;
+	uint8_t usbin = 0, dcin = 0;
 	if (!chg_probe_fdt_once() || chg_hw.smb_rm == NULL) {
 		return sweet_power_external();
 	}
 	nami_kpi_mtx_lock(ext_mtx);
 	if (chg_rd(0x1310, &usbin)) {   /* a failed read keeps the last state */
-		__atomic_store_n(&ext_state, (usbin & 0x10) ? 1 : 0, __ATOMIC_RELAXED);
+		(void)chg_rd(0x1410, &dcin);
+		enum nami_smb5_ext_source src = nami_smb5_ext_source_from_sts(usbin, dcin);
+		ext_src = (int)src;
+		__atomic_store_n(&ext_state, (src != NAMI_SMB5_EXT_NONE) ? 1 : 0, __ATOMIC_RELAXED);
 	}
 	if (!ext_notifying) {
 		ext_notifying = true;
-		while (ext_notified != ext_state) {
+		while (ext_notified != ext_state || ext_src_notified != ext_src) {
+			bool state_changed = (ext_notified != ext_state);
 			int now = ext_notified = ext_state;
-			ext_changes++;
+			int now_src = ext_src_notified = ext_src;
+			if (state_changed) {
+				ext_changes++;
+			}
 			nami_kpi_mtx_unlock(ext_mtx);
-			printf("SWEET CHG: external power %s\n", now ? "present" : "gone");
-			(void)nami_pm_event(NAMI_PM_NOTIFY_EXTERNAL, now);
+			if (state_changed) {
+				const char *tag = (now_src == (int)NAMI_SMB5_EXT_DCIN) ? " (dcin)" :
+				    (now_src == (int)NAMI_SMB5_EXT_USB) ? " (usb)" : "";
+				printf("SWEET CHG: external power %s%s\n", now ? "present" : "gone", tag);
+				(void)nami_pm_event(NAMI_PM_NOTIFY_EXTERNAL, now);
+			} else if (now) {
+				printf("SWEET CHG: external power source -> %s\n",
+				    (now_src == (int)NAMI_SMB5_EXT_DCIN) ? "dcin" : "usb");
+			}
 			(void)nami_pm_event(NAMI_PM_BATTERY_KICK, 0);
 			nami_kpi_mtx_lock(ext_mtx);
 		}

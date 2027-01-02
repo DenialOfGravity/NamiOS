@@ -311,15 +311,70 @@ def load_image_kexts_manifest(img_dir):
     return data
 
 
-def _external_kext_sources_in_repo(sha=None):
-    """Return external kext source paths claimed by `kexts/**/kext.toml` at `sha` (or REPO).
+_KEXT_HEADER_EXTS = ('.h', '.hh', '.hpp', '.hxx', '.inc')
+_KEXT_HEADER_PREFIXES = (
+    'xnu/src/bsd/dev/nami/qcom/',
+    'xnu/src/bsd/dev/nami/periph/',
+    'xnu/src/iokit/Kernel/arm/nami/qcom/',
+    'kexts/',
+)
+_C_LIKE_EXTS = ('.c', '.cc', '.cpp', '.cxx', '.m', '.mm', '.h', '.hh', '.hpp', '.hxx', '.inc', '.s', '.S')
+_INCLUDE_LINE_RE = re.compile(r'^\s*#\s*include\s*["<]([^">]+)[">]')
+_ERE_META = frozenset(r'\.^$*+?()[]{}|')
+_BASE_INCLUDE_ROOTS = (
+    'xnu/src',
+    'xnu/src/bsd',
+    'xnu/src/bsd/dev/nami',
+    'xnu/src/iokit',
+    'xnu/src/iokit/Kernel/arm/nami',
+    'xnu/src/osfmk',
+    'xnu/src/pexpert',
+)
+_NAMI_DRIVER_INCLUDE_ROOTS = (
+    'xnu/src/bsd/dev/nami/qcom',
+    'xnu/src/bsd/dev/nami/periph',
+    'xnu/src/bsd/dev/nami/core',
+    'xnu/src/iokit/Kernel/arm/nami/qcom',
+)
+_NAMI_TREE_PREFIXES = (
+    'xnu/src/bsd/dev/nami/',
+    'xnu/src/iokit/Kernel/arm/nami/',
+    'xnu/src/osfmk/platform/nami/',
+    'kexts/',
+)
 
-    Falls back to legacy `xnu/src/{bsd,iokit,libkern}/conf/files*` `config_nami_*` parsing
-    only when `kexts/` has no `kext.toml` manifests (historical pre-SYS-75 commits).
+
+def _ere_escape(text):
+    return ''.join(('\\' + ch) if ch in _ERE_META else ch for ch in text)
+
+
+def _is_candidate_kext_header(path):
+    """True iff `path` is a header under a kext-private directory (never core/osfmk/general iokit/bsd)."""
+    return (
+        isinstance(path, str)
+        and path.endswith(_KEXT_HEADER_EXTS)
+        and path.startswith(_KEXT_HEADER_PREFIXES)
+    )
+
+
+def _kext_registry_in_repo(sha=None):
+    """Return `(ext_xnu_sources, source_to_kexts, kext_include_dirs)` from `kexts/**/kext.toml` at `sha`.
+
+    - `ext_xnu_sources`: set of `xnu/src/...` compilation units claimed by kexts (with pre-SYS-75 fallback).
+    - `source_to_kexts`: dict mapping repo-relative kext source paths (`xnu/src/...` and `kexts/...`) -> set of kext names.
+    - `kext_include_dirs`: dict mapping kext name -> set of repo-relative include directories.
     """
+    import posixpath
     import tomllib
 
-    out = set()
+    ext_xnu_sources = set()
+    source_to_kexts = {}
+    kext_include_dirs = {}
+
+    def _norm_rel(kdir, raw):
+        if raw.startswith(('xnu/src/', 'kexts/')):
+            return posixpath.normpath(raw)
+        return posixpath.normpath(posixpath.join(kdir, raw)) if kdir else posixpath.normpath(raw)
 
     def _collect_from_toml(rel_toml, text):
         try:
@@ -327,16 +382,22 @@ def _external_kext_sources_in_repo(sha=None):
         except tomllib.TOMLDecodeError:
             return
         kd = cfg.get('kext') if isinstance(cfg.get('kext'), dict) else cfg
-        kdir = os.path.dirname(rel_toml)
+        kdir = posixpath.dirname(rel_toml)
+        kname = kd.get('name') if isinstance(kd.get('name'), str) and kd.get('name').strip() else posixpath.basename(kdir)
+        inc_set = kext_include_dirs.setdefault(kname, set())
+        if kdir:
+            inc_set.add(kdir)
+        for raw_inc in kd.get('include_dirs') or ():
+            if isinstance(raw_inc, str) and raw_inc.strip():
+                inc_set.add(_norm_rel(kdir, raw_inc.strip()))
         for raw in kd.get('sources') or ():
             if not isinstance(raw, str) or not raw.strip():
                 continue
-            if raw.startswith('xnu/src/'):
-                out.add(raw)
-            else:
-                norm = os.path.normpath(os.path.join(kdir, raw)).replace(os.sep, '/')
-                if norm.startswith('xnu/src/'):
-                    out.add(norm)
+            norm = _norm_rel(kdir, raw.strip())
+            if norm.startswith('xnu/src/'):
+                ext_xnu_sources.add(norm)
+            if norm.startswith(('xnu/src/', 'kexts/')):
+                source_to_kexts.setdefault(norm, set()).add(kname)
 
     if sha:
         rc, listing = git_rc('ls-tree', '-r', '--name-only', sha, '--', 'kexts')
@@ -361,8 +422,8 @@ def _external_kext_sources_in_repo(sha=None):
                 except OSError:
                     continue
 
-    if out:
-        return out
+    if ext_xnu_sources or source_to_kexts:
+        return ext_xnu_sources, source_to_kexts, kext_include_dirs
 
     # Legacy fallback for historical pre-SYS-75 commits without kexts/**/kext.toml
     opts = {'config_nami_drivers', 'config_nami_corecrypto', 'config_nami_amfi'}
@@ -391,8 +452,178 @@ def _external_kext_sources_in_repo(sha=None):
                 continue
             toks = s.split()
             if any(o in opts for o in toks[1:]):
-                out.add(f'xnu/src/{toks[0]}')
+                ext_xnu_sources.add(f'xnu/src/{toks[0]}')
+    return ext_xnu_sources, source_to_kexts, kext_include_dirs
+
+
+def _external_kext_sources_in_repo(sha=None):
+    """Return external kext source paths claimed by `kexts/**/kext.toml` at `sha` (or REPO).
+
+    Falls back to legacy `xnu/src/{bsd,iokit,libkern}/conf/files*` `config_nami_*` parsing
+    only when `kexts/` has no `kext.toml` manifests (historical pre-SYS-75 commits).
+    """
+    return _kext_registry_in_repo(sha)[0]
+
+
+def _device_kext_names_in_repo(sha, device):
+    """Return set of kext names selected in `devices/<device>/kexts.toml` at `sha`, or None."""
+    if not isinstance(device, str) or not device.strip():
+        return None
+    import tomllib
+
+    rel = f'devices/{device.strip()}/kexts.toml'
+    rc, blob = git_rc('show', f'{sha}:{rel}')
+    if rc != 0 or not blob:
+        return None
+    try:
+        cfg = tomllib.loads(blob)
+    except tomllib.TOMLDecodeError:
+        return None
+    pack = cfg.get('pack') if isinstance(cfg.get('pack'), dict) else cfg
+    names = pack.get('kexts')
+    if not isinstance(names, list):
+        return None
+    out = {n.strip() for n in names if isinstance(n, str) and n.strip()}
+    return out or None
+
+
+def _include_resolves_to(includer_path, inc_raw, target_path, source_to_kexts, all_kext_inc_dirs):
+    """True iff `#include` target `inc_raw` from `includer_path` can resolve to `target_path`."""
+    import posixpath
+
+    inc = inc_raw.strip()
+    if not inc:
+        return False
+    inc_dir = posixpath.dirname(includer_path)
+    if posixpath.normpath(posixpath.join(inc_dir, inc)) == target_path:
+        return True
+    for root in _BASE_INCLUDE_ROOTS:
+        if posixpath.normpath(posixpath.join(root, inc)) == target_path:
+            return True
+    if includer_path in source_to_kexts or includer_path.startswith(_NAMI_TREE_PREFIXES):
+        for root in _NAMI_DRIVER_INCLUDE_ROOTS:
+            if posixpath.normpath(posixpath.join(root, inc)) == target_path:
+                return True
+        for root in all_kext_inc_dirs:
+            if posixpath.normpath(posixpath.join(root, inc)) == target_path:
+                return True
+    return False
+
+
+def _find_includers_at_commit(sha, target_headers, search_roots, source_to_kexts, all_kext_inc_dirs):
+    """Return `{header: set(includer_paths)}` at commit `sha`, or None on git error."""
+    import posixpath
+
+    by_bn = {}
+    for hdr in target_headers:
+        by_bn.setdefault(posixpath.basename(hdr), []).append(hdr)
+    if not by_bn:
+        return {}
+    alt = '|'.join(_ere_escape(bn) for bn in sorted(by_bn))
+    pattern = r'^[[:space:]]*#[[:space:]]*include[[:space:]]*["<]([^">]*/)?(' + alt + r')[">]'
+    r = subprocess.run(
+        ['git', '-C', REPO, 'grep', '-z', '-I', '-n', '-E', pattern, sha, '--', *search_roots],
+        capture_output=True,
+        text=True,
+        errors='replace',
+    )
+    if r.returncode not in (0, 1):
+        return None
+    out = {hdr: set() for hdr in target_headers}
+    if r.returncode == 1 or not r.stdout:
+        return out
+
+    prefix = f'{sha}:'
+    for raw_line in r.stdout.splitlines():
+        parts = raw_line.split('\x00', 2)
+        if len(parts) != 3:
+            continue
+        sha_path, _lineno, content = parts
+        if not sha_path.startswith(prefix):
+            continue
+        includer = sha_path[len(prefix):]
+        if not includer.endswith(_C_LIKE_EXTS):
+            continue
+        m = _INCLUDE_LINE_RE.match(content)
+        if not m:
+            continue
+        inc_raw = m.group(1)
+        bn = posixpath.basename(inc_raw)
+        for tgt in by_bn.get(bn, ()):
+            if includer == tgt:
+                continue
+            if _include_resolves_to(includer, inc_raw, tgt, source_to_kexts, all_kext_inc_dirs):
+                out[tgt].add(includer)
     return out
+
+
+def _classify_kext_headers_in_repo(sha, files, ext_kext_sources, source_to_kexts, kext_include_dirs):
+    """Map kext-private headers in `files` at `sha` to their sorted owning kext name list.
+
+    Conservative & sound:
+    - Only headers under `xnu/src/bsd/dev/nami/{qcom,periph}/`, `xnu/src/iokit/Kernel/arm/nami/qcom/`,
+      or `kexts/` are candidates. Headers under `core/`, `osfmk/`, general `iokit/`, `bsd/`, etc.
+      are never mapped here and remain base-kernel files.
+    - Walks `#include` includers recursively (transitively through intermediate headers) at `sha`.
+    - If ANY base-kernel file (source or header outside kext sources and candidate kext headers)
+      includes the header directly or transitively, it is omitted so it remains a base-kernel file.
+    - If zero kext sources include the header (or the header does not exist at `sha`), it is omitted
+      so `merge-check` stays conservative.
+    """
+    if not source_to_kexts:
+        return {}
+    candidates = [
+        f for f in files
+        if f not in ext_kext_sources
+        and _is_candidate_kext_header(f)
+        and git_rc('cat-file', '-e', f'{sha}:{f}')[0] == 0
+    ]
+    if not candidates:
+        return {}
+
+    search_roots = [d for d in ('xnu/src', 'kexts') if git_rc('cat-file', '-e', f'{sha}:{d}')[0] == 0]
+    if not search_roots:
+        return {}
+
+    all_kext_inc_dirs = sorted({d for ds in kext_include_dirs.values() for d in ds})
+    includers_cache = {}
+    pending_lookup = set(candidates)
+
+    while pending_lookup:
+        found = _find_includers_at_commit(sha, sorted(pending_lookup), search_roots, source_to_kexts, all_kext_inc_dirs)
+        if found is None:
+            return {}
+        includers_cache.update(found)
+        next_lookup = set()
+        for incs in found.values():
+            for inc_f in incs:
+                if inc_f not in source_to_kexts and _is_candidate_kext_header(inc_f) and inc_f not in includers_cache:
+                    next_lookup.add(inc_f)
+        pending_lookup = next_lookup
+
+    header_owners = {}
+    for hdr in candidates:
+        visited = {hdr}
+        queue = [hdr]
+        owner_kexts = set()
+        base_included = False
+        while queue:
+            cur = queue.pop()
+            for inc_f in includers_cache.get(cur, ()):
+                if inc_f in source_to_kexts:
+                    owner_kexts.update(source_to_kexts[inc_f])
+                elif _is_candidate_kext_header(inc_f):
+                    if inc_f not in visited:
+                        visited.add(inc_f)
+                        queue.append(inc_f)
+                else:
+                    base_included = True
+                    break
+            if base_included:
+                break
+        if not base_included and owner_kexts:
+            header_owners[hdr] = sorted(owner_kexts)
+    return header_owners
 
 
 def _git_diff_files(rev_a, rev_b, paths):
@@ -446,7 +677,18 @@ def verified_images():
     return out
 
 
-def _eval_image_for_merge(tid, sha, files, img, src, ts, km, ext_kext_sources):
+def _eval_image_for_merge(
+    tid,
+    sha,
+    files,
+    img,
+    src,
+    ts,
+    km,
+    ext_kext_sources,
+    header_owners=None,
+    device_kexts_cache=None,
+):
     """Evaluate one verified image against `files` at `sha`.
 
     Returns `(ok, pass_message, fail_reason)`.
@@ -468,33 +710,76 @@ def _eval_image_for_merge(tid, sha, files, img, src, ts, km, ext_kext_sources):
     if km.get('_invalid'):
         return False, None, f'{img}: corrupt or invalid KEXTS-MANIFEST.json'
 
+    if header_owners is None:
+        _ext, _src_to_k, _k_inc = _kext_registry_in_repo(sha)
+        header_owners = _classify_kext_headers_in_repo(sha, files, ext_kext_sources, _src_to_k, _k_inc)
+
     source_to_entries = {}
+    name_to_entries = {}
     for ent in km.get('kexts', []):
         if not isinstance(ent, dict):
             continue
+        kname = ent.get('name')
+        if isinstance(kname, str) and kname:
+            name_to_entries.setdefault(kname, []).append(ent)
         for sp in ent.get('sources') or []:
             if isinstance(sp, str) and sp:
                 source_to_entries.setdefault(sp, []).append(ent)
 
+    dev_name = km.get('device') if isinstance(km.get('device'), str) else None
+    dev_kexts = None
+    if dev_name:
+        if device_kexts_cache is not None and dev_name in device_kexts_cache:
+            dev_kexts = device_kexts_cache[dev_name]
+        else:
+            dev_kexts = _device_kext_names_in_repo(sha, dev_name)
+            if device_kexts_cache is not None:
+                device_kexts_cache[dev_name] = dev_kexts
+
     base_files = []
     unbundled_kext_files = []
     kext_groups = {}  # kext_name -> (entry, [files])
+    kext_files_seen = set()
     reasons = []
 
     for f in files:
         owners = source_to_entries.get(f)
-        if not owners:
-            if f in ext_kext_sources:
-                unbundled_kext_files.append(f)
-            else:
-                base_files.append(f)
+        if owners:
+            if len(owners) > 1:
+                reasons.append(f'duplicate kext ownership for {f}')
+                continue
+            ent = owners[0]
+            kname = ent.get('name') or ent.get('filename') or '?'
+            kext_groups.setdefault(kname, (ent, []))[1].append(f)
+            kext_files_seen.add(f)
             continue
-        if len(owners) > 1:
-            reasons.append(f'duplicate kext ownership for {f}')
+
+        hdr_kexts = header_owners.get(f)
+        if hdr_kexts:
+            required_kexts = hdr_kexts
+            if dev_kexts:
+                in_dev = [kn for kn in hdr_kexts if kn in dev_kexts]
+                if in_dev:
+                    required_kexts = in_dev
+            missing_kexts = []
+            for kn in required_kexts:
+                ents = name_to_entries.get(kn)
+                if not ents:
+                    missing_kexts.append(kn)
+                    continue
+                if len(ents) > 1:
+                    reasons.append(f'duplicate kext manifest entry for {kn}')
+                    continue
+                kext_groups.setdefault(kn, (ents[0], []))[1].append(f)
+                kext_files_seen.add(f)
+            if missing_kexts:
+                unbundled_kext_files.append(f'{f} (missing {", ".join(missing_kexts)})')
             continue
-        ent = owners[0]
-        kname = ent.get('name') or ent.get('filename') or '?'
-        kext_groups.setdefault(kname, (ent, []))[1].append(f)
+
+        if f in ext_kext_sources:
+            unbundled_kext_files.append(f)
+        else:
+            base_files.append(f)
 
     if unbundled_kext_files:
         shown = ', '.join(unbundled_kext_files[:4])
@@ -507,9 +792,8 @@ def _eval_image_for_merge(tid, sha, files, img, src, ts, km, ext_kext_sources):
             reasons.append(f'base-kernel file(s) differ from booted base {src[:8]}: {shown}')
 
     verified_kexts = []
-    kext_file_count = 0
-    for kname, (ent, kfiles) in sorted(kext_groups.items()):
-        kext_file_count += len(kfiles)
+    for kname, (ent, raw_kfiles) in sorted(kext_groups.items()):
+        kfiles = sorted(set(raw_kfiles))
         if ent.get('dirty') is not False:
             reasons.append(f'kext {kname} was built dirty (dirty={ent.get("dirty")!r}); commit and rebuild cleanly')
             continue
@@ -534,6 +818,7 @@ def _eval_image_for_merge(tid, sha, files, img, src, ts, km, ext_kext_sources):
     if reasons:
         return False, None, f'{img} (base {src[:8]}): ' + '; '.join(reasons)
 
+    kext_file_count = len(kext_files_seen)
     if verified_kexts:
         kdesc = ', '.join(f'{kn}@{ks}' for kn, ks, _ in verified_kexts)
         if base_files:
@@ -570,12 +855,25 @@ def merge_check(tid, ref=None):
     if not files:
         return True, f'merge-check {label}: no xnu/src commits of its own at {sha[:8]}; rule (1) is the boot of whatever it changed'
     imgs = verified_images()
-    ext_kext_sources = _external_kext_sources_in_repo(sha)
+    ext_kext_sources, src_to_kexts, kext_inc_dirs = _kext_registry_in_repo(sha)
+    header_owners = _classify_kext_headers_in_repo(sha, files, ext_kext_sources, src_to_kexts, kext_inc_dirs)
+    device_kexts_cache = {}
     fail_notes = []
     for entry in imgs:
         img, src, ts = entry[0], entry[1], entry[2]
         km = entry[3] if len(entry) > 3 else None
-        ok, msg, reason = _eval_image_for_merge(label, sha, files, img, src, ts, km, ext_kext_sources)
+        ok, msg, reason = _eval_image_for_merge(
+            label,
+            sha,
+            files,
+            img,
+            src,
+            ts,
+            km,
+            ext_kext_sources,
+            header_owners=header_owners,
+            device_kexts_cache=device_kexts_cache,
+        )
         if ok:
             return True, msg
         if reason and len(fail_notes) < 3:

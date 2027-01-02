@@ -4,7 +4,7 @@
 # Kext definitions live in the central `kexts/` registry (SYS-38).
 #
 # Pixel 7 Pro uses Google Tensor G2 (GS201 / Exynos-derived SoC + Mali-G710 MC10 GPU), so none of
-# the Qualcomm Snapdragon kexts apply. The two generic OSS base kexts plus seven portable Exynos/board
+# the Qualcomm Snapdragon kexts apply. The two generic OSS base kexts plus eight portable Exynos/board
 # kexts are selected for Phase 1-3 bring-up; remaining hardware blocks are tracked in [[missing]] below (see SYS-78).
 
 [pack]
@@ -18,11 +18,12 @@ kexts = [
   "NamiCoreCrypto",
   "NamiAMFI",
 
-  # Samsung Exynos / Google Tensor G2 (GS201) SoC kexts (4)
+  # Samsung Exynos / Google Tensor G2 (GS201) SoC kexts (5)
   "ExynosSoC",
   "ExynosSysMMU",
   "ExynosDisplayDECON",
   "ExynosPCIeDWC",
+  "ExynosUSB",
 
   # Independent board peripheral IC kexts (3)
   "NamiPanelS6E3HC4",
@@ -31,11 +32,6 @@ kexts = [
 ]
 
 # Hardware on Pixel 7 Pro (cheetah / GS201) that no kext drives yet (tracked in SYS-78).
-[[missing]]
-category = "soc/usb"
-feature = "USB gadget networking & console (Synopsys DWC3)"
-chip = "Synopsys DWC3 (0x11210000)"
-
 [[missing]]
 category = "soc/gpu"
 feature = "GPU (requires MaliG710CSF kext + NamiMetalMali.bundle)"

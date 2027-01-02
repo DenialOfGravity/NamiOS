@@ -372,7 +372,7 @@ struct mock_mbox_inst {
 	uint32_t client_id, signal_id;
 	nami_mbox_rx_fn_t rx_cb;
 	void *rx_arg;
-	uint32_t rings, sends;
+	uint32_t rings, sends, xfers;
 };
 static struct mock_mbox_inst g_mmbox;
 static uint32_t g_rx_seen;
@@ -398,6 +398,21 @@ static int mmbox_send(void *ctx, void *p, const void *msg, size_t len, uint32_t 
 	} else {
 		m->sends++;
 		if (m->rx_cb) m->rx_cb(m->rx_arg, msg, len);
+	}
+	return 0;
+}
+static int mmbox_xfer(void *ctx, void *p, const void *tx_msg, size_t tx_len,
+    void *rx_buf, size_t rx_cap, size_t *rx_len_out, uint32_t tmo) {
+	struct mock_mbox_inst *m = (struct mock_mbox_inst *)p;
+	(void)ctx; (void)tmo;
+	if (tx_len != 16u) return EINVAL;
+	if (rx_buf != NULL && rx_cap < 16u) return EMSGSIZE;
+	m->xfers++;
+	if (rx_buf != NULL) {
+		const uint32_t *in = (const uint32_t *)tx_msg;
+		uint32_t *out = (uint32_t *)rx_buf;
+		for (size_t i = 0; i < 4u; i++) out[i] = in[i] ^ 0xA5A50000u;
+		if (rx_len_out != NULL) *rx_len_out = 16u;
 	}
 	return 0;
 }
@@ -647,20 +662,54 @@ test_soc_primitives(void)
 
 	/* mbox */
 	nami_mbox_reset_for_test();
+	memset(&g_mmbox, 0, sizeof(g_mmbox));
 	assert(nami_mbox_open(0x300u, 2u, 1u, NULL, NULL) == NULL);
 	assert(nami_mbox_ring(NULL) == ENODEV);
-	static const struct nami_mbox_ops mops = {
-		NAMI_OPS_INIT(NAMI_MBOX_OPS_ABI_VERSION, struct nami_mbox_ops),
-		.name = "mock-ipcc", .open = mmbox_open, .send = mmbox_send,
+	assert(nami_mbox_xfer(NULL, NULL, 0u, NULL, 0u, NULL, 0u) == ENODEV);
+
+	/* Shorter pre-SYS-85 mbox ops table (omitting .xfer) adopts cleanly -> ENOTSUP on xfer */
+	struct short_mbox_ops {
+		NAMI_ABI_HEADER;
+		const char *name;
+		void *(*open)(void *ctx, uint32_t client_id, uint32_t signal_id,
+		          const char *chan_name, nami_mbox_rx_fn_t rx_cb, void *rx_arg);
+		void  (*close)(void *ctx, void *chan_priv);
+		int   (*send)(void *ctx, void *chan_priv, const void *msg, size_t len,
+		          uint32_t timeout_ms);
+		bool  (*ready)(void *ctx, void *chan_priv);
+	} short_mops = {
+		.abi_version = NAMI_MBOX_OPS_ABI_VERSION,
+		.struct_size = (uint32_t)sizeof(struct short_mbox_ops),
+		.name = "legacy-ipcc",
+		.open = mmbox_open,
+		.send = mmbox_send,
 	};
-	assert(nami_mbox_register_controller(&mops, NULL, 0x400000ULL, 0x300u) == 0);
+	assert(nami_mbox_register_controller((const struct nami_mbox_ops *)&short_mops, NULL, 0x400000ULL, 0x300u) == 0);
 	g_rx_seen = 0;
 	nami_mbox_chan_t *ch = nami_mbox_open(0x300u, 2u, 7u, test_mbox_rx, NULL);
 	assert(ch != NULL && nami_mbox_ready(ch));
 	assert(nami_mbox_ring(ch) == 0 && g_mmbox.rings == 1u);
 	const char msg[] = "{class: clock, res: qdss, val: 1}";
 	assert(nami_mbox_send(ch, msg, sizeof(msg) - 1u, 50u) == 0 && g_mmbox.sends == 1u && g_rx_seen == sizeof(msg) - 1u);
+	uint32_t req4[4] = { 1u, 2u, 3u, 4u }, rep4[4] = { 0 };
+	size_t rlen = 99u;
+	assert(nami_mbox_xfer(ch, req4, sizeof(req4), rep4, sizeof(rep4), &rlen, 50u) == ENOTSUP && rlen == 0u);
 	nami_mbox_close(ch);
+
+	/* Full SYS-85 mbox ops table with synchronous xfer() */
+	static const struct nami_mbox_ops mops = {
+		NAMI_OPS_INIT(NAMI_MBOX_OPS_ABI_VERSION, struct nami_mbox_ops),
+		.name = "mock-acpm", .open = mmbox_open, .send = mmbox_send, .xfer = mmbox_xfer,
+	};
+	assert(nami_mbox_register_controller(&mops, NULL, 0x18210000ULL, 0x301u) == 0);
+	nami_mbox_chan_t *xch = nami_mbox_open_by_pa(0x18210000ULL, 0u, 2u, NULL, NULL);
+	assert(xch != NULL && nami_mbox_ready(xch));
+	assert(nami_mbox_xfer(xch, NULL, 16u, rep4, sizeof(rep4), &rlen, 50u) == EINVAL);
+	assert(nami_mbox_xfer(xch, req4, sizeof(req4), NULL, 16u, &rlen, 50u) == EINVAL);
+	assert(nami_mbox_xfer(xch, req4, sizeof(req4), rep4, 8u, &rlen, 50u) == EMSGSIZE);
+	assert(nami_mbox_xfer(xch, req4, sizeof(req4), rep4, sizeof(rep4), &rlen, 50u) == 0);
+	assert(g_mmbox.xfers == 1u && rlen == 16u && rep4[0] == (1u ^ 0xA5A50000u) && rep4[3] == (4u ^ 0xA5A50000u));
+	nami_mbox_close(xch);
 
 	/* phy */
 	nami_phy_reset_for_test();
@@ -712,6 +761,7 @@ static void *dummy_get(void *, uint32_t, const char *) { return nullptr; }
 static int dummy_op2(void *, void *) { return 0; }
 static void *dummy_mopen(void *, uint32_t, uint32_t, const char *, nami_mbox_rx_fn_t, void *) { return nullptr; }
 static int dummy_msend(void *, void *, const void *, size_t, uint32_t) { return 0; }
+static int dummy_mxfer(void *, void *, const void *, size_t, void *, size_t, size_t *, uint32_t) { return 0; }
 
 extern const struct nami_iommu_ops cpp_iommu_ops;
 const struct nami_iommu_ops cpp_iommu_ops = {
@@ -747,6 +797,7 @@ const struct nami_mbox_ops cpp_mbox_ops = {
 	.name = "cpp-mbox",
 	.open = dummy_mopen,
 	.send = dummy_msend,
+	.xfer = dummy_mxfer,
 };
 extern const struct nami_phy_ops cpp_phy_ops;
 const struct nami_phy_ops cpp_phy_ops = {

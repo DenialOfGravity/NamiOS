@@ -30,6 +30,7 @@
 #include "nami_gpu.h"
 #include "nami_iface.h"
 #include "nami_kpi.h"
+#include "nami_mbox.h"
 #include "nami_startup.h"
 #include "nami_thermal.h"
 
@@ -41,9 +42,9 @@ struct exynos_tmu_state {
 	struct exynos_tmu_fdt_info fdt;
 
 	vm_offset_t                bank_va[EXYNOS_TMU_MAX_BANKS];
-	vm_offset_t                acpm_mbox_va;
-	vm_offset_t                acpm_sram_va;
-	struct exynos_tmu_acpm_ctx acpm_ctx;
+	nami_mbox_chan_t          *mbox_chan;
+	uint32_t                   acpm_channel;
+	bool                       acpm_inited;
 
 	nami_kpi_mtx_t             lock;
 	nami_kpi_spin_t            irq_lock;
@@ -85,26 +86,12 @@ static vm_offset_t
 exynos_tmu_space_va(const struct exynos_tmu_state *st, uint32_t space,
     uint32_t bank_idx, uint32_t off)
 {
-	switch (space) {
-	case EXYNOS_TMU_SPACE_BANK:
-		if (bank_idx < st->fdt.bank_count && st->bank_va[bank_idx] != 0u &&
-		    off + 4u <= st->fdt.banks[bank_idx].size) {
-			return st->bank_va[bank_idx] + off;
-		}
-		return 0u;
-	case EXYNOS_TMU_SPACE_MBOX:
-		if (st->acpm_mbox_va != 0u && off + 4u <= 0x1000u) {
-			return st->acpm_mbox_va + off;
-		}
-		return 0u;
-	case EXYNOS_TMU_SPACE_SRAM:
-		if (st->acpm_sram_va != 0u && off + 4u <= st->acpm_ctx.sram_size) {
-			return st->acpm_sram_va + off;
-		}
-		return 0u;
-	default:
-		return 0u;
+	if (space == EXYNOS_TMU_SPACE_BANK &&
+	    bank_idx < st->fdt.bank_count && st->bank_va[bank_idx] != 0u &&
+	    off + 4u <= st->fdt.banks[bank_idx].size) {
+		return st->bank_va[bank_idx] + off;
 	}
+	return 0u;
 }
 
 static uint32_t
@@ -178,24 +165,66 @@ exynos_tmu_max2(int a, int b)
 	return a > b ? a : b;
 }
 
+static nami_mbox_chan_t *
+exynos_tmu_ensure_mbox_locked(void)
+{
+	if (!g_tmu.fdt.has_acpm && g_tmu.fdt.banks[0].ver != EXYNOS_TMU_VER_V2_GS201) {
+		return NULL;
+	}
+	nami_mbox_chan_t *cur = __atomic_load_n(&g_tmu.mbox_chan, __ATOMIC_ACQUIRE);
+	if (cur == NULL) {
+		uint32_t ch_id = g_tmu.fdt.acpm_channel
+		    ? g_tmu.fdt.acpm_channel : EXYNOS_GS201_ACPM_TMU_CH;
+		uint64_t mbox_pa = g_tmu.fdt.acpm_mbox_pa;
+		if (mbox_pa == 0u) {
+			(void)nami_board_prop_u64("acpm_mbox", &mbox_pa);
+		}
+		nami_mbox_chan_t *ch = NULL;
+		if (mbox_pa != 0u) {
+			ch = nami_mbox_open_by_pa(mbox_pa, 0u, ch_id, NULL, NULL);
+		}
+		if (ch == NULL) {
+			char name[24];
+			snprintf(name, sizeof(name), "acpm:%u", ch_id);
+			ch = nami_mbox_open_by_name(name, NULL, NULL);
+		}
+		if (ch != NULL) {
+			g_tmu.acpm_channel = ch_id;
+			__atomic_store_n(&g_tmu.mbox_chan, ch, __ATOMIC_RELEASE);
+			cur = ch;
+		}
+	}
+	if (cur != NULL && !g_tmu.acpm_inited) {
+		uint32_t init_rep[4] = { 0u, 0u, 0u, 0u };
+		bool init_ok = exynos_tmu_mbox_init(cur,
+		    EXYNOS_TMU_ACPM_TIMEOUT_MS, init_rep);
+		g_tmu.acpm_inited = true;
+		printf("NAMI EXYNOS TMU: acpm init ch=%u ok=%d resp=[%#x %#x]\n",
+		    g_tmu.acpm_channel, init_ok ? 1 : 0, init_rep[0], init_rep[1]);
+	}
+	return cur;
+}
+
 static int
 exynos_tmu_sample_zone_locked(uint32_t zidx)
 {
 	const struct exynos_tmu_zone_info *zi = &g_tmu.fdt.zones[zidx];
 	int32_t temp_mc = EXYNOS_TMU_TEMP_INVALID_MC;
 
-	/* Prefer ACPM TMU IPC telemetry on GS201 when mailbox + SRAM are mapped. */
-	if (g_tmu.acpm_mbox_va != 0u && g_tmu.acpm_sram_va != 0u) {
-		uint32_t cmd[4];
+	/* Prefer ACPM TMU IPC telemetry on GS201 via core/nami_mbox (kernel.md L69). */
+	nami_mbox_chan_t *ch = exynos_tmu_ensure_mbox_locked();
+	if (ch != NULL) {
+		uint32_t req[4];
+		uint32_t rep[4] = { 0u, 0u, 0u, 0u };
 		exynos_acpm_tmu_encode_req(EXYNOS_ACPM_TMU_IPC_READ_TEMP,
-		    (uint8_t)zi->tzid, 0u, 0u, 0u, 0u, cmd);
-		if (exynos_tmu_acpm_xfer(&g_tmu_io_ops, &g_tmu, &g_tmu.acpm_ctx, cmd)) {
+		    (uint8_t)zi->tzid, 0u, 0u, 0u, 0u, req);
+		if (exynos_tmu_mbox_xfer(ch, req, rep, EXYNOS_TMU_ACPM_TIMEOUT_MS)) {
 			struct exynos_acpm_tmu_resp resp;
-			bool ok = exynos_acpm_tmu_decode_resp(cmd, &resp) && resp.valid;
+			bool ok = exynos_acpm_tmu_decode_resp(rep, &resp) && resp.valid;
 			if (!g_tmu.logged_first_acpm) {
 				g_tmu.logged_first_acpm = true;
 				printf("NAMI EXYNOS TMU: first acpm resp tz=%u raw=[%#x %#x %#x %#x] ok=%d mc=%d\n",
-				    zi->tzid, cmd[0], cmd[1], cmd[2], cmd[3], ok ? 1 : 0, resp.temp_mc);
+				    zi->tzid, rep[0], rep[1], rep[2], rep[3], ok ? 1 : 0, resp.temp_mc);
 			}
 			if (ok) {
 				g_tmu.samples_acpm++;
@@ -400,8 +429,9 @@ sysctl_exynos_tmu_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	int len = snprintf(buf, sizeof(buf),
 	    "banks=%u zones=%u acpm=%u(ch=%u) lvl=%d tcap=%u max=%d big=%d mid=%d lit=%d gpu=%d isp=%d tpu=%d aur=%d acpm_rd=%u mmio_rd=%u irqs=%u",
 	    g_tmu.fdt.bank_count, g_tmu.fdt.zone_count,
-	    (g_tmu.acpm_mbox_va != 0u && g_tmu.acpm_sram_va != 0u) ? 1u : 0u,
-	    g_tmu.fdt.acpm_channel, g_tmu.level, g_tmu.tcap_mask,
+	    (__atomic_load_n(&g_tmu.mbox_chan, __ATOMIC_ACQUIRE) != NULL) ? 1u : 0u,
+	    g_tmu.acpm_channel ? g_tmu.acpm_channel : g_tmu.fdt.acpm_channel,
+	    g_tmu.level, g_tmu.tcap_mask,
 	    g_tmu.t_max, g_tmu.t_big, g_tmu.t_mid, g_tmu.t_little,
 	    g_tmu.t_gpu, g_tmu.t_isp, g_tmu.t_tpu, g_tmu.t_aur,
 	    g_tmu.samples_acpm, g_tmu.samples_mmio, g_tmu.irq_count);
@@ -505,43 +535,12 @@ exynos_tmu_start(void)
 		}
 	}
 
-	/* Map ACPM mailbox + SRAM if discovered (or board-fallback properties exist). */
-	uint64_t mbox_pa = g_tmu.fdt.acpm_mbox_pa;
-	uint64_t sram_pa = g_tmu.fdt.acpm_sram_pa;
-	if (mbox_pa == 0u) {
-		(void)nami_board_prop_u64("acpm_mbox", &mbox_pa);
-	}
-	if (sram_pa == 0u) {
-		(void)nami_board_prop_u64("acpm_sram", &sram_pa);
-	}
-	if (mbox_pa != 0u && sram_pa != 0u) {
-		uint32_t sram_sz = g_tmu.fdt.acpm_sram_size
-		    ? g_tmu.fdt.acpm_sram_size : EXYNOS_ACPM_SRAM_DEFAULT_SIZE;
-		g_tmu.acpm_mbox_va = nami_kpi_io_map(mbox_pa, 0x1000u,
-		    NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
-		g_tmu.acpm_sram_va = nami_kpi_io_map(sram_pa, sram_sz,
-		    NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
-		if (g_tmu.acpm_mbox_va != 0u && g_tmu.acpm_sram_va != 0u) {
-			g_tmu.acpm_ctx.sram_size    = sram_sz;
-			g_tmu.acpm_ctx.initdata_off = g_tmu.fdt.acpm_initdata_off
-			    ? g_tmu.fdt.acpm_initdata_off : EXYNOS_ACPM_INITDATA_DEFAULT_OFF;
-			g_tmu.acpm_ctx.channel      = g_tmu.fdt.acpm_channel
-			    ? g_tmu.fdt.acpm_channel : EXYNOS_GS201_ACPM_TMU_CH;
-			g_tmu.acpm_ctx.seq          = 1u;
-			g_tmu.acpm_ctx.max_poll_us  = 20000u;
-			/* Send ACPM_TMU_INIT once (matching upstream exynos-acpm-tmu.c). */
-			uint32_t init_cmd[4];
-			exynos_acpm_tmu_encode_req(EXYNOS_ACPM_TMU_IPC_INIT, 0u, 0u, 0u, 0u, 0u, init_cmd);
-			bool init_ok = exynos_tmu_acpm_xfer(&g_tmu_io_ops, &g_tmu, &g_tmu.acpm_ctx, init_cmd);
-			printf("NAMI EXYNOS TMU: acpm init ch=%u ok=%d resp=[%#x %#x]\n",
-			    g_tmu.acpm_ctx.channel, init_ok ? 1 : 0, init_cmd[0], init_cmd[1]);
-		} else {
-			g_tmu.acpm_mbox_va = 0u;
-			g_tmu.acpm_sram_va = 0u;
-		}
+	/* Open ACPM TMU channel 9 via core/nami_mbox and send IPC_INIT once (kernel.md L69). */
+	if (g_tmu.fdt.has_acpm || g_tmu.fdt.banks[0].ver == EXYNOS_TMU_VER_V2_GS201) {
+		(void)exynos_tmu_ensure_mbox_locked();
 	}
 
-	if (mapped_banks == 0u && g_tmu.acpm_mbox_va == 0u) {
+	if (mapped_banks == 0u && g_tmu.mbox_chan == NULL) {
 		printf("NAMI EXYNOS TMU: MMIO/ACPM map failed, skipping\n");
 		return;
 	}
@@ -556,7 +555,7 @@ exynos_tmu_start(void)
 	}
 	printf("NAMI EXYNOS TMU: active (%u/%u banks mapped, acpm=%u, tcap=%u)\n",
 	    mapped_banks, g_tmu.fdt.bank_count,
-	    (g_tmu.acpm_mbox_va != 0u) ? 1u : 0u, g_tmu.tcap_mask);
+	    (g_tmu.mbox_chan != NULL) ? 1u : 0u, g_tmu.tcap_mask);
 }
 
 NAMI_STARTUP_ENTRY(NAMI_PHASE_BUS, "exynos-tmu-ops", exynos_tmu_probe_early);

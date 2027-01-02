@@ -34,6 +34,7 @@
 #include "nami_fdt.h"
 #include "nami_iface.h"
 #include "nami_kpi.h"
+#include "nami_mbox.h"
 #include "nami_runtime.h"
 #include "nami_startup.h"
 
@@ -52,9 +53,7 @@ struct exynos_cf_state {
 	struct exynos_cpufreq_fdt_info fdt;
 	struct exynos_cf_dom_rt        rt[EXYNOS_CPUFREQ_MAX_DOMAINS];
 
-	vm_offset_t                    acpm_mbox_va;
-	vm_offset_t                    acpm_sram_va;
-	struct exynos_cpufreq_acpm_ctx acpm_ctx;
+	nami_mbox_chan_t              *mbox_chan;
 
 	nami_kpi_mtx_t                 lock;
 	int                            gov_chan;
@@ -74,58 +73,53 @@ struct exynos_cf_state {
 static struct exynos_cf_state g_cf;
 
 /* ==========================================================================
- * MMIO / ACPM I/O callbacks for exynos_cpufreq_hw.h
+ * Read-only FVMAP window reader + core/nami_mbox channel opener (SYS-85)
  * ========================================================================== */
 
-static vm_offset_t
-exynos_cf_space_va(const struct exynos_cf_state *st, uint32_t space, uint32_t off)
-{
-	if (space == EXYNOS_CF_SPACE_MBOX) {
-		if (st->acpm_mbox_va != 0u && off + 4u <= 0x1000u) {
-			return st->acpm_mbox_va + off;
-		}
-	} else if (space == EXYNOS_CF_SPACE_SRAM) {
-		if (st->acpm_sram_va != 0u && off + 4u <= st->acpm_ctx.sram_size) {
-			return st->acpm_sram_va + off;
-		}
-	}
-	return 0u;
-}
+struct exynos_cf_fvmap_win {
+	vm_offset_t va;
+	uint32_t    len;
+};
 
 static uint32_t
-exynos_cf_io_rd32(void *ctx, uint32_t space, uint32_t off)
+exynos_cf_fvmap_rd32(void *ctx, uint32_t space, uint32_t off)
 {
-	vm_offset_t va = exynos_cf_space_va((const struct exynos_cf_state *)ctx, space, off);
-	if (va == 0u) {
+	const struct exynos_cf_fvmap_win *w = (const struct exynos_cf_fvmap_win *)ctx;
+	if (space != EXYNOS_CF_SPACE_SRAM || w == NULL || w->va == 0u || off + 4u > w->len) {
 		return 0u;
 	}
-	uint32_t v = *(volatile uint32_t *)va;
+	uint32_t v = *(volatile uint32_t *)(w->va + off);
 	__asm__ volatile ("dmb oshld" ::: "memory");
 	return v;
 }
 
-static void
-exynos_cf_io_wr32(void *ctx, uint32_t space, uint32_t off, uint32_t val)
-{
-	vm_offset_t va = exynos_cf_space_va((const struct exynos_cf_state *)ctx, space, off);
-	if (va != 0u) {
-		*(volatile uint32_t *)va = val;
-		__asm__ volatile ("dsb sy" ::: "memory");
-	}
-}
-
-static void
-exynos_cf_io_delay_us(void *ctx, uint32_t us)
-{
-	(void)ctx;
-	nami_kpi_delay_us(us);
-}
-
-static const struct exynos_cpufreq_io_ops g_cf_io_ops = {
-	.rd32     = exynos_cf_io_rd32,
-	.wr32     = exynos_cf_io_wr32,
-	.delay_us = exynos_cf_io_delay_us,
+static const struct exynos_cpufreq_io_ops g_cf_fvmap_io_ops = {
+	.rd32 = exynos_cf_fvmap_rd32,
 };
+
+static nami_mbox_chan_t *
+exynos_cf_ensure_mbox_locked(void)
+{
+	nami_mbox_chan_t *cur = __atomic_load_n(&g_cf.mbox_chan, __ATOMIC_ACQUIRE);
+	if (cur != NULL) {
+		return cur;
+	}
+	uint64_t mbox_pa = g_cf.fdt.acpm_mbox_pa;
+	if (mbox_pa == 0u) {
+		(void)nami_board_prop_u64("acpm_mbox", &mbox_pa);
+	}
+	nami_mbox_chan_t *ch = NULL;
+	if (mbox_pa != 0u) {
+		ch = nami_mbox_open_by_pa(mbox_pa, 0u, g_cf.fdt.acpm_channel, NULL, NULL);
+	}
+	if (ch == NULL) {
+		char name[24];
+		snprintf(name, sizeof(name), "acpm:%u", g_cf.fdt.acpm_channel);
+		ch = nami_mbox_open_by_name(name, NULL, NULL);
+	}
+	__atomic_store_n(&g_cf.mbox_chan, ch, __ATOMIC_RELEASE);
+	return ch;
+}
 
 /* ==========================================================================
  * Domain Frequency Commit
@@ -154,9 +148,10 @@ exynos_cf_apply_khz_locked(uint32_t dom, uint32_t target_khz)
 	}
 
 	uint32_t granted = clamped;
-	if (g_cf.acpm_mbox_va != 0u && g_cf.acpm_sram_va != 0u) {
-		if (exynos_cpufreq_hw_set_rate(&g_cf_io_ops, &g_cf, &g_cf.acpm_ctx,
-		    di->acpm_dom_id, clamped, &granted)) {
+	nami_mbox_chan_t *ch = exynos_cf_ensure_mbox_locked();
+	if (ch != NULL) {
+		if (exynos_cpufreq_mbox_set_rate(ch, di->acpm_dom_id, clamped,
+		    EXYNOS_CF_ACPM_TIMEOUT_MS, &granted)) {
 			g_cf.acpm_req_ok++;
 		} else {
 			g_cf.acpm_req_err++;
@@ -364,7 +359,7 @@ sysctl_exynos_cf_stats(__unused struct sysctl_oid *oidp, __unused void *arg1,
 	char buf[256];
 	int pos = snprintf(buf, sizeof(buf), "doms=%u gov=%d acpm=%u(ch=%u ok=%u err=%u)",
 	    g_cf.fdt.dom_count, __atomic_load_n(&g_cf.gov_on, __ATOMIC_RELAXED),
-	    (g_cf.acpm_mbox_va != 0u && g_cf.acpm_sram_va != 0u) ? 1u : 0u,
+	    (__atomic_load_n(&g_cf.mbox_chan, __ATOMIC_ACQUIRE) != NULL) ? 1u : 0u,
 	    g_cf.fdt.acpm_channel, g_cf.acpm_req_ok, g_cf.acpm_req_err);
 	if (pos < 0) {
 		pos = 0;
@@ -449,56 +444,54 @@ exynos_cf_start(void)
 
 	g_cf.lock = nami_kpi_mtx_alloc("exynos_cpufreq");
 
-	uint64_t mbox_pa = g_cf.fdt.acpm_mbox_pa;
+	/* Refresh OPP tables from optional read-only ACPM SRAM FVMAP window (temporary map). */
 	uint64_t sram_pa = g_cf.fdt.acpm_sram_pa;
-	if (mbox_pa == 0u) {
-		(void)nami_board_prop_u64("acpm_mbox", &mbox_pa);
-	}
 	if (sram_pa == 0u) {
 		(void)nami_board_prop_u64("acpm_sram", &sram_pa);
 	}
-	if (mbox_pa != 0u && sram_pa != 0u) {
-		uint32_t sram_sz = g_cf.fdt.acpm_sram_size
-		    ? g_cf.fdt.acpm_sram_size : EXYNOS_CF_ACPM_SRAM_DEFAULT_SIZE;
-		g_cf.acpm_mbox_va = nami_kpi_io_map(mbox_pa, 0x1000u,
-		    NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
-		g_cf.acpm_sram_va = nami_kpi_io_map(sram_pa, sram_sz,
-		    NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_PERMANENT);
-		if (g_cf.acpm_mbox_va != 0u && g_cf.acpm_sram_va != 0u) {
-			g_cf.acpm_ctx.sram_size    = sram_sz;
-			g_cf.acpm_ctx.initdata_off = g_cf.fdt.acpm_initdata_off
-			    ? g_cf.fdt.acpm_initdata_off : EXYNOS_CF_ACPM_INIT_DEFAULT_OFF;
-			g_cf.acpm_ctx.fvmap_off    = g_cf.fdt.acpm_fvmap_off
-			    ? g_cf.fdt.acpm_fvmap_off : EXYNOS_GS201_FVMAP_DEFAULT_OFF;
-			g_cf.acpm_ctx.channel      = g_cf.fdt.acpm_channel;
-			g_cf.acpm_ctx.seq          = 1u;
-			g_cf.acpm_ctx.max_poll_us  = 20000u;
-
-			/* Refresh OPP tables from live ACPM SRAM FVMAP when valid, and query live rates. */
+	uint32_t sram_sz = g_cf.fdt.acpm_sram_size
+	    ? g_cf.fdt.acpm_sram_size : EXYNOS_CF_ACPM_SRAM_DEFAULT_SIZE;
+	uint32_t fvmap_off = g_cf.fdt.acpm_fvmap_off
+	    ? g_cf.fdt.acpm_fvmap_off : EXYNOS_GS201_FVMAP_DEFAULT_OFF;
+	if (sram_pa != 0u && fvmap_off < sram_sz && (fvmap_off & 3u) == 0u) {
+		uint32_t win_len = sram_sz - fvmap_off;
+		if (win_len > 0x10000u) {
+			win_len = 0x10000u;
+		}
+		vm_offset_t fv_va = nami_kpi_io_map(sram_pa + fvmap_off, win_len,
+		    NAMI_IO_MAP_DEVICE | NAMI_IO_MAP_READONLY);
+		if (fv_va != 0u) {
+			struct exynos_cf_fvmap_win win = { .va = fv_va, .len = win_len };
 			for (uint32_t d = 0u; d < g_cf.fdt.dom_count; d++) {
 				struct exynos_cpufreq_dom_info *di = &g_cf.fdt.doms[d];
 				struct exynos_cpufreq_opp fv_opps[EXYNOS_CPUFREQ_MAX_OPPS];
-				uint32_t nfv = exynos_cpufreq_parse_fvmap(&g_cf_io_ops, &g_cf,
-				    sram_sz, g_cf.acpm_ctx.fvmap_off, di->acpm_dom_id,
+				uint32_t nfv = exynos_cpufreq_parse_fvmap(&g_cf_fvmap_io_ops, &win,
+				    win_len, 0u, di->acpm_dom_id,
 				    di->min_khz, di->max_khz, fv_opps, EXYNOS_CPUFREQ_MAX_OPPS);
 				if (nfv >= 2u) {
 					memcpy(di->opps, fv_opps, nfv * sizeof(fv_opps[0]));
 					di->opp_count = nfv;
 				}
-				uint32_t live_khz = 0u;
-				if (exynos_cpufreq_hw_get_rate(&g_cf_io_ops, &g_cf,
-				    &g_cf.acpm_ctx, di->acpm_dom_id, &live_khz)) {
-					uint32_t idx = 0u;
-					uint32_t snapped = exynos_cpufreq_clamp_khz(di, live_khz,
-					    0u, 0u, 0u, &idx);
-					g_cf.rt[d].gov.cur_idx = idx;
-					__atomic_store_n(&g_cf.rt[d].cur_khz,
-					    snapped ? snapped : live_khz, __ATOMIC_RELEASE);
-				}
 			}
-		} else {
-			g_cf.acpm_mbox_va = 0u;
-			g_cf.acpm_sram_va = 0u;
+			nami_kpi_io_unmap(fv_va, win_len);
+		}
+	}
+
+	/* Open ACPM DVFS channel via core/nami_mbox and query live cluster rates. */
+	nami_mbox_chan_t *ch = exynos_cf_ensure_mbox_locked();
+	if (ch != NULL) {
+		for (uint32_t d = 0u; d < g_cf.fdt.dom_count; d++) {
+			struct exynos_cpufreq_dom_info *di = &g_cf.fdt.doms[d];
+			uint32_t live_khz = 0u;
+			if (exynos_cpufreq_mbox_get_rate(ch, di->acpm_dom_id,
+			    EXYNOS_CF_ACPM_TIMEOUT_MS, &live_khz)) {
+				uint32_t idx = 0u;
+				uint32_t snapped = exynos_cpufreq_clamp_khz(di, live_khz,
+				    0u, 0u, 0u, &idx);
+				g_cf.rt[d].gov.cur_idx = idx;
+				__atomic_store_n(&g_cf.rt[d].cur_khz,
+				    snapped ? snapped : live_khz, __ATOMIC_RELEASE);
+			}
 		}
 	}
 
@@ -527,7 +520,7 @@ exynos_cf_start(void)
 		thread_deallocate(thr);
 	}
 	printf("NAMI EXYNOS CPUFREQ: active (mode=%u, acpm=%u, doms=%u)\n",
-	    mode, (g_cf.acpm_mbox_va != 0u) ? 1u : 0u, g_cf.fdt.dom_count);
+	    mode, (g_cf.mbox_chan != NULL) ? 1u : 0u, g_cf.fdt.dom_count);
 }
 
 NAMI_STARTUP_ENTRY(NAMI_PHASE_BUS, "exynos-cpufreq-ops", exynos_cf_probe_early);

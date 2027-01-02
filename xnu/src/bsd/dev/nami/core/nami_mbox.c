@@ -61,7 +61,7 @@ static int
 mbox_register_adopted(const struct nami_mbox_ops *ops, void *ctx,
     uint64_t ctrl_pa, uint32_t fdt_phandle)
 {
-	if (ops->open == NULL || ops->send == NULL) {
+	if (ops->open == NULL || (ops->send == NULL && ops->xfer == NULL)) {
 		return EINVAL;
 	}
 
@@ -234,13 +234,36 @@ nami_mbox_close(nami_mbox_chan_t *chan)
 int
 nami_mbox_send(nami_mbox_chan_t *chan, const void *msg, size_t len, uint32_t timeout_ms)
 {
-	if (chan == NULL || chan->ops == NULL || chan->ops->send == NULL) {
+	if (chan == NULL || chan->ops == NULL) {
 		return ENODEV;
+	}
+	if (chan->ops->send == NULL) {
+		return ENOTSUP;
 	}
 	if (len > 0 && msg == NULL) {
 		return EINVAL;
 	}
 	return chan->ops->send(chan->ctrl_ctx, chan->priv, msg, len, timeout_ms);
+}
+
+int
+nami_mbox_xfer(nami_mbox_chan_t *chan, const void *tx_msg, size_t tx_len,
+    void *rx_buf, size_t rx_cap, size_t *rx_len_out, uint32_t timeout_ms)
+{
+	if (rx_len_out != NULL) {
+		*rx_len_out = 0u;
+	}
+	if (chan == NULL || chan->ops == NULL) {
+		return ENODEV;
+	}
+	if (chan->ops->xfer == NULL) {
+		return ENOTSUP;
+	}
+	if ((tx_len > 0 && tx_msg == NULL) || (rx_cap > 0 && rx_buf == NULL)) {
+		return EINVAL;
+	}
+	return chan->ops->xfer(chan->ctrl_ctx, chan->priv, tx_msg, tx_len,
+	    rx_buf, rx_cap, rx_len_out, timeout_ms);
 }
 
 int

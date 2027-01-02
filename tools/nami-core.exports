@@ -356,6 +356,7 @@ _nami_mbox_ready
 _nami_mbox_register_controller
 _nami_mbox_ring
 _nami_mbox_send
+_nami_mbox_xfer
 _nami_milli_to_f32
 _nami_mmio_trace
 _nami_motion_ctl

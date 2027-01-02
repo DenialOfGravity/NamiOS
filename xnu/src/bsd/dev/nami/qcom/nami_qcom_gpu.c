@@ -2915,7 +2915,32 @@ sweet_gpu_present(const struct nami_gpu_frame *f, struct nami_gpu_rect *placed)
 	if (fb_flip_on()) {
 		/* 0905: draw into the buffer that is not on screen, once the last flip has latched */
 		flip_poll_locked();
-		int bb = back_target_locked(false);     /* 1263 */
+		int bb = back_target_locked(false);
+	if (bb >= 0 && bb < 2 && frame.dy > 0 && A6_FB_PA != 0) {
+		static uint32_t letterbox_cleared;
+		if (!(letterbox_cleared & (1u << bb))) {
+			letterbox_cleared |= (1u << bb);
+			uint64_t pa = A6_FB_PA + (uint64_t)bb * A6_FB_BUF_OFF;
+			size_t top_bytes = (size_t)frame.dy * fb_pitch;
+			volatile uint64_t *top_va = (volatile uint64_t *)nami_kpi_io_map(pa, top_bytes, 1);
+			if (top_va != NULL) {
+				for (size_t i = 0; i < top_bytes / 8u; i++) {
+					top_va[i] = 0;
+				}
+			}
+			uint32_t bot_y = frame.dy + frame.dh;
+			if (bot_y < PANEL_H) {
+				size_t bot_bytes = (size_t)(PANEL_H - bot_y) * fb_pitch;
+				volatile uint64_t *bot_va = (volatile uint64_t *)nami_kpi_io_map(pa + (uint64_t)bot_y * fb_pitch, bot_bytes, 1);
+				if (bot_va != NULL) {
+					for (size_t i = 0; i < bot_bytes / 8u; i++) {
+						bot_va[i] = 0;
+					}
+				}
+			}
+			__asm__ volatile ("dsb sy" ::: "memory");
+		}
+	}     /* 1263 */
 		if (bb < 0) {
 			stat_busy++;
 			lck_mtx_unlock(&sweet_gpu_lock);

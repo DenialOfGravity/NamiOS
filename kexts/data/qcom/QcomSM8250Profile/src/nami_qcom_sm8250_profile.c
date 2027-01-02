@@ -130,10 +130,10 @@ static const struct nami_a6xx_profile sm8250_a650_profile = {
 	.hang_detect_cycles           = 0x3ffffu,
 	.pc_dbg_eco_cntl              = 0x00010000u | (1u << 9),
 	.rb_ccu_cntl                  = 0x18000000u, /* 3 CCUs * 64 KiB depth -> color @ 0x30000 (kChipA650) */
-	.rb_nc_mode_cntl              = (1u << 4) | (3u << 1) | 1u, /* UBWC 3.0, HBB=16 (13+3), macrotile=1 */
-	.tpl1_nc_mode_cntl            = (3u << 1) | 1u,
-	.sp_nc_mode_cntl              = (2u << 4) | (3u << 1) | 1u,
-	.uche_mode_cntl               = (3u << 21), /* HBB = 13 + 3 = 16 */
+	.rb_nc_mode_cntl              = (1u << 4) | (2u << 1),      /* HBB=15 (13+2), macrotile=0 (matches NamiMetal) */
+	.tpl1_nc_mode_cntl            = (2u << 1),
+	.sp_nc_mode_cntl              = (2u << 4) | (2u << 1),
+	.uche_mode_cntl               = (2u << 21), /* HBB = 13 + 2 = 15 */
 	.rbbm_clock_cntl_on           = 0x8aa8aa82u,
 	.gmu_cgc_mode                 = 0x00020200u,
 	.gmu_cgc_delay                = 0x00010111u,

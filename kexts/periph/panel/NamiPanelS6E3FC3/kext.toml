@@ -1,0 +1,19 @@
+# NamiPanelS6E3FC3 — Samsung S6E3FC3 / EA8079B 120 Hz OLED DSI panel drop-in kext.
+
+[kext]
+name = "NamiPanelS6E3FC3"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "portable"
+category = "periph/panel"
+status = "verified"
+verified_on = ["r8q"]
+in_tree = false
+generic = false
+depends = []
+provides = ["nami_panel_ops"]
+description = "Samsung S6E3FC3 / EA8079B 1080x2400 120 Hz OLED DSI panel driver"
+feature = "the screen"
+sources = [
+  "src/nami_panel_s6e3fc3.c",
+]

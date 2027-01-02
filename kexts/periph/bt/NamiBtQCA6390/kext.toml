@@ -1,0 +1,20 @@
+[kext]
+name = "NamiBtQCA6390"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "build-bound"
+category = "periph/bt"
+status = "verified"
+verified_on = ["r8q"]
+in_tree = true
+generic = false
+depends = ["QcomSoC"]
+provides = [
+  "nami_bt_driver_info",
+]
+description = "Qualcomm QCA6390 Bluetooth HCI over SM8250 QUPv3 SE6 UART"
+feature = "Bluetooth (QCA6390)"
+sources = [
+  "kexts/periph/bt/NamiBtQCA6390/src/nami_bt_qca6390_uart.c",
+  "kexts/periph/bt/NamiBtQCA6390/src/nami_bt_qca6390.c",
+]

@@ -4588,3 +4588,45 @@ TEST(gpu52_compiler_msaa_fbread_variant_and_cache_key_isolation) {
     CHECK(keyTrue != keyFalse);
 #endif
 }
+
+// (SYS-77 Stage 3C) Verify ir3_compiler_create() fd_dev_id wiring for A730/A740/A750 and A620 zero-regression.
+TEST(a7xx_ir3_compiler_create_and_compile_compute) {
+    // Always verify fd_dev_id mapping (works both with and without Mesa linked).
+    CHECK_EQ(compilerDevIdFor(a6xx::kChipA620).chipId, uint64_t(0x06020000u));
+    CHECK_EQ(compilerDevIdFor(a6xx::kChipA620).chipGen, 6u);
+    CHECK_EQ(compilerDevIdFor(a6xx::kChipA730).chipId, uint64_t(0x07030001u));
+    CHECK_EQ(compilerDevIdFor(a6xx::kChipA730).chipGen, 7u);
+    CHECK_EQ(compilerDevIdFor(a6xx::kChipA740).chipId, uint64_t(0x43050a01u));
+    CHECK_EQ(compilerDevIdFor(a6xx::kChipA740).chipGen, 7u);
+    CHECK_EQ(compilerDevIdFor(a6xx::kChipA750).chipId, uint64_t(0x43051401u));
+    CHECK_EQ(compilerDevIdFor(a6xx::kChipA750).chipGen, 7u);
+
+#ifdef HAKIOS_METAL_MESA
+    struct ChipGuard {
+        const a6xx::ChipInfo& prev;
+        ChipGuard() : prev(a6xx::chip()) {}
+        ~ChipGuard() { a6xx::selectChip(prev); }
+    } guard;
+
+    const std::vector<uint8_t> bc = bitcodeOf("fill_id");
+    CHECK(!bc.empty());
+    if (bc.empty()) return;
+
+    const a6xx::ChipInfo* const chips[] = {&a6xx::kChipA730, &a6xx::kChipA740, &a6xx::kChipA750, &a6xx::kChipA620};
+    for (const a6xx::ChipInfo* chipPtr : chips) {
+        a6xx::selectChip(*chipPtr);
+        CHECK(hasCompiler());
+        std::string why;
+        auto compiled = compileAir(bc.data(), bc.size(), &why);
+        if (compiled == nullptr) {
+            std::printf("       compileAir(fill_id) on %s failed: %s\n", chipPtr->name, why.c_str());
+        }
+        CHECK(compiled != nullptr);
+        if (compiled != nullptr) {
+            CHECK(!compiled->words.empty());
+            CHECK_EQ(compiled->kernel.numWords, uint32_t(compiled->words.size()));
+            CHECK(compiled->kernel.numSsbos >= 1u);
+        }
+    }
+#endif
+}

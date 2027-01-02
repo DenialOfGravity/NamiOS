@@ -162,6 +162,17 @@ struct CompiledProgram {
     std::string name;   // "vs+fs"
 };
 
+namespace a6xx { struct ChipInfo; }
+
+// (SYS-77) Mesa fd_dev_id parameters derived from ChipInfo for ir3_compiler_create() / fd_dev_info_raw().
+// Declared outside HAKIOS_METAL_MESA so host unit tests without Mesa linked verify exact A6xx/A7xx chip_id wiring.
+struct CompilerDevId {
+    uint32_t gpuId = 0;
+    uint64_t chipId = 0;
+    uint32_t chipGen = 6;
+};
+CompilerDevId compilerDevIdFor(const a6xx::ChipInfo& chip);
+
 // whether a compiler is in this build (lightweight chip-table check; does NOT instantiate ir3_compiler)
 bool hasCompiler();
 // (GPU-54 G1.3) Number of ir3_compiler_create() calls made in this process (0 until first shader cache miss / compile).

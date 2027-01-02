@@ -296,6 +296,21 @@ enum vgt_event_type : uint32_t {
     LRZ_FLUSH = 38,                // adreno_pm4.xml.h:99   both witnesses end a sysmem pass with it (tu_lrz.cc:465; fd6_gmem.cc:2114)
     CACHE_INVALIDATE = 49,         // adreno_pm4.xml.h:108  invalidate UCHE: before reading what the CPU or a blit wrote
     LABEL = 63,                    // adreno_pm4.xml.h:109  a no-op event; Gallium's dummy to roll the register context
+    // A7xx event names (adreno_pm4.xml.h:110-123): CLEAN writes dirty lines to memory; FLUSH7 cleans & invalidates;
+    // INVALIDATE7 invalidates UCHE (note A6xx CACHE_INVALIDATE = 49 became CACHE_CLEAN on A7xx).
+    DUMMY_EVENT = 1,               // adreno_pm4.xml.h:110
+    CCU_INVALIDATE_DEPTH = 24,     // adreno_pm4.xml.h:111
+    CCU_INVALIDATE_COLOR = 25,     // adreno_pm4.xml.h:112
+    CCU_RESOLVE_CLEAN = 26,        // adreno_pm4.xml.h:113
+    CCU_FLUSH_DEPTH = 28,          // adreno_pm4.xml.h:114
+    CCU_FLUSH_COLOR = 29,          // adreno_pm4.xml.h:115
+    CCU_RESOLVE = 30,              // adreno_pm4.xml.h:116
+    CCU_CLEAN_DEPTH = 32,          // adreno_pm4.xml.h:118
+    CCU_CLEAN_COLOR = 33,          // adreno_pm4.xml.h:119
+    CACHE_RESET = 48,              // adreno_pm4.xml.h:120
+    CACHE_CLEAN = 49,              // adreno_pm4.xml.h:121
+    CACHE_FLUSH7 = 50,             // adreno_pm4.xml.h:122
+    CACHE_INVALIDATE7 = 51,        // adreno_pm4.xml.h:123
 };
 
 // CP_SET_MARKER's MODE: RM6_DIRECT_RENDER before a sysmem pass (tu_cmd_buffer.cc:2130-2131; fd6_gmem.cc:2041-2042);
@@ -303,11 +318,15 @@ enum vgt_event_type : uint32_t {
 enum a6xx_marker : uint32_t {
     RM6_DIRECT_RENDER = 1,         // adreno_pm4.xml.h:519
     RM6_BIN_VISIBILITY = 2,        // adreno_pm4.xml.h:520  the binning pass (emit_binning_pass)
+    RM6_BIN_DIRECT = 3,            // adreno_pm4.xml.h:521
     RM6_BIN_RENDER_START = 4,      // adreno_pm4.xml.h:522  a GMEM tile's draws begin (tu6_emit_tile_select)
     RM6_BIN_END_OF_DRAWS = 5,      // adreno_pm4.xml:1802  a binned tile's draws done (tu6_render_tile, under hw binning)
     RM6_BIN_RESOLVE = 6,           // adreno_pm4.xml.h:524  the tile's store to memory (tu6_emit_tile_store)
     RM6_BIN_RENDER_END = 7,        // adreno_pm4.xml.h:525
     RM6_COMPUTE = 8,               // adreno_pm4.xml.h:526
+    RM6_BLIT2DSCALE = 12,          // adreno_pm4.xml.h:527
+    RM6_IB1LIST_START = 13,        // adreno_pm4.xml.h:528
+    RM6_IB1LIST_END = 14,          // adreno_pm4.xml.h:529
 };
 
 enum cp_cond_function : uint32_t {
@@ -335,6 +354,8 @@ enum Opcode : uint32_t {
     CP_SET_BIN_DATA5_OFFSET = 0x2e,   // adreno_pm4.xml.h:329  ...by offsets from the VSC_*_ADDRESS registers, 4 words (tu6_emit_tile_select)
     CP_COND_WRITE5 = 0x45,         // adreno_pm4.xml:308  a word written where a register or word compares true (emit_vsc_overflow_test)
     CP_WAIT_MEM_GTE = 0x14,        // adreno_pm4.xml.h:326  wait until a memory word >= REF (signed)
+    CP_WAIT_TIMESTAMP = 0x14,      // adreno_pm4.xml.h:337  A7xx replacement for CP_WAIT_MEM_GTE (same opcode 0x14)
+    CP_THREAD_CONTROL = 0x17,      // adreno_pm4.xml.h:340  A7xx BR/BV pipe selection and synchronization
     CP_SKIP_IB2_ENABLE_GLOBAL = 0x1d,  // adreno_pm4.xml.h:294  1 word, 0 at pass begin and end (tu_cmd_buffer.cc:2134-2135, 2161-2162); undocumented
     CP_SKIP_IB2_ENABLE_LOCAL = 0x23,   // adreno_pm4.xml.h:295  1 word, 1: fd6 only ("I think that is not required", fd6_gmem.cc:2048)
     CP_WAIT_FOR_IDLE = 0x26,       // adreno_pm4.xml.h:219
@@ -352,6 +373,7 @@ enum Opcode : uint32_t {
     CP_MEM_TO_REG = 0x42,          // adreno_pm4.xml.h:285
     CP_SET_DRAW_STATE = 0x43,      // adreno_pm4.xml.h:271
     CP_EVENT_WRITE = 0x46,         // adreno_pm4.xml.h:234
+    CP_EVENT_WRITE7 = 0x46,        // adreno_pm4.xml.h:235  A7xx event write (same opcode 0x46 as A6xx CP_EVENT_WRITE)
     CP_COND_REG_EXEC = 0x47,       // adreno_pm4.xml:464   guard packets on RENDER_MODE (tu6_emit_render_cntl)
     CP_SET_AMBLE = 0x55,           // adreno_pm4.xml.h:332  the IBs the CP runs around a context switch
     CP_CONTEXT_REG_BUNCH = 0x5c,   // adreno_pm4.xml.h:292  (register, value) pairs: turnip's stream-out disable and VFD_FETCH strides use it; not needed with type4

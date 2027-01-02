@@ -769,9 +769,13 @@ bool FakeGpu::execCs(const uint32_t* p, uint32_t count, bool indirect) {
         fault(text("CP_EXEC_CS of %llu words, not 4", count));
         return false;
     }
-    uint32_t config = reg(REG_A6XX_SP_CS_CONFIG), hlsq = reg(REG_A6XX_HLSQ_CS_CNTL);
-    if ((config & A6XX_SP_CS_CONFIG_ENABLED) == 0 || (hlsq & A6XX_HLSQ_CS_CNTL_ENABLED) == 0) {
-        fault("CP_EXEC_CS with the compute stage not enabled in SP_CS_CONFIG and HLSQ_CS_CNTL");
+    const bool a7 = isA7xx(*chip_);
+    uint32_t config = reg(REG_A6XX_SP_CS_CONFIG);
+    uint32_t hlsq = a7 ? reg(REG_A7XX_HLSQ_CS_CNTL) : reg(REG_A6XX_HLSQ_CS_CNTL);
+    const uint32_t hlsqEnabledBit = a7 ? A7XX_HLSQ_CS_CNTL_ENABLED : A6XX_HLSQ_CS_CNTL_ENABLED;
+    if ((config & A6XX_SP_CS_CONFIG_ENABLED) == 0 || (hlsq & hlsqEnabledBit) == 0) {
+        fault(a7 ? "CP_EXEC_CS with the compute stage not enabled in SP_CS_CONFIG and A7XX_HLSQ_CS_CNTL"
+                 : "CP_EXEC_CS with the compute stage not enabled in SP_CS_CONFIG and HLSQ_CS_CNTL");
         return false;
     }
     uint32_t instrlen = reg(REG_A6XX_SP_CS_INSTRLEN);
@@ -792,7 +796,9 @@ bool FakeGpu::execCs(const uint32_t* p, uint32_t count, bool indirect) {
         fault(text("a preload of %llu units for a program of %llu", cs_.programUnits, instrlen));
         return false;
     }
-    uint32_t constlen = fieldOf(hlsq, A6XX_HLSQ_CS_CNTL_CONSTLEN__MASK, A6XX_HLSQ_CS_CNTL_CONSTLEN__SHIFT) << A6XX_HLSQ_CS_CNTL_CONSTLEN__SCALE;
+    uint32_t constlen = a7
+        ? (fieldOf(hlsq, A7XX_HLSQ_CS_CNTL_CONSTLEN__MASK, A7XX_HLSQ_CS_CNTL_CONSTLEN__SHIFT) << A7XX_HLSQ_CS_CNTL_CONSTLEN__SCALE)
+        : (fieldOf(hlsq, A6XX_HLSQ_CS_CNTL_CONSTLEN__MASK, A6XX_HLSQ_CS_CNTL_CONSTLEN__SHIFT) << A6XX_HLSQ_CS_CNTL_CONSTLEN__SCALE);
     for (const ConstLoad& c : cs_.consts) {
         if (c.dstOffVec4 + c.units > constlen) {
             fault(text("constants at vec4 %llu, %llu of them: past the program's constlen of %llu", c.dstOffVec4, c.units, constlen));
@@ -801,33 +807,42 @@ bool FakeGpu::execCs(const uint32_t* p, uint32_t count, bool indirect) {
     }
     uint32_t ctrl0 = reg(REG_A6XX_SP_CS_CTRL_REG0);
     uint32_t spThreads = fieldOf(ctrl0, A6XX_SP_CS_CTRL_REG0_THREADSIZE__MASK, A6XX_SP_CS_CTRL_REG0_THREADSIZE__SHIFT);
-    uint32_t hlsqThreads = fieldOf(reg(REG_A6XX_HLSQ_CS_CNTL_1), A6XX_HLSQ_CS_CNTL_1_THREADSIZE__MASK, A6XX_HLSQ_CS_CNTL_1_THREADSIZE__SHIFT);
-    if (spThreads != hlsqThreads) {
-        fault("SP_CS_CTRL_REG0 and HLSQ_CS_CNTL_1 disagree about the thread size");
-        return false;
-    }
-    // (redfin) the SP's / HLSQ's copies exist on gen4 alone (has_lpac): on another chip a write of one is a write to
-    // whatever that offset is there, and refused
-    if (!chip_->hasLpac) {
-        for (uint32_t r : {REG_A6XX_SP_CS_CNTL_0, REG_A6XX_SP_CS_CNTL_1, REG_A6XX_HLSQ_CS_CTRL_REG1}) {
-            if (regs_.count(r) != 0) {
-                fault(text("register %#llx (SP_CS_CNTL_0/1, HLSQ_CS_CTRL_REG1: gen4's has_lpac copies) written on a chip without them", r));
-                return false;
-            }
+    if (a7) {
+        const uint32_t spCntl1Threads = fieldOf(reg(REG_A7XX_SP_CS_CNTL_1), A7XX_SP_CS_CNTL_1_THREADSIZE__MASK, A7XX_SP_CS_CNTL_1_THREADSIZE__SHIFT);
+        const uint32_t hlsqCntl1Threads = fieldOf(reg(REG_A7XX_HLSQ_CS_CNTL_1), A7XX_HLSQ_CS_CNTL_1_THREADSIZE__MASK, A7XX_HLSQ_CS_CNTL_1_THREADSIZE__SHIFT);
+        if (spThreads != spCntl1Threads || spThreads != hlsqCntl1Threads) {
+            fault("A7xx SP_CS_CTRL_REG0, A7XX_SP_CS_CNTL_1, and A7XX_HLSQ_CS_CNTL_1 disagree about the thread size");
+            return false;
         }
-    } else if (reg(REG_A6XX_HLSQ_CS_CNTL_0) != reg(REG_A6XX_SP_CS_CNTL_0) || reg(REG_A6XX_HLSQ_CS_CNTL_1) != reg(REG_A6XX_SP_CS_CNTL_1)) {
-        fault("the HLSQ's and the SP's copies of the id registers (CS_CNTL_0, CS_CNTL_1) differ");
-        return false;
+    } else {
+        uint32_t hlsqThreads = fieldOf(reg(REG_A6XX_HLSQ_CS_CNTL_1), A6XX_HLSQ_CS_CNTL_1_THREADSIZE__MASK, A6XX_HLSQ_CS_CNTL_1_THREADSIZE__SHIFT);
+        if (spThreads != hlsqThreads) {
+            fault("SP_CS_CTRL_REG0 and HLSQ_CS_CNTL_1 disagree about the thread size");
+            return false;
+        }
+        // (redfin) the SP's / HLSQ's copies exist on gen4 alone (has_lpac): on another chip a write of one is a write to
+        // whatever that offset is there, and refused
+        if (!chip_->hasLpac) {
+            for (uint32_t r : {REG_A6XX_SP_CS_CNTL_0, REG_A6XX_SP_CS_CNTL_1, REG_A6XX_HLSQ_CS_CTRL_REG1}) {
+                if (regs_.count(r) != 0) {
+                    fault(text("register %#llx (SP_CS_CNTL_0/1, HLSQ_CS_CTRL_REG1: gen4's has_lpac copies) written on a chip without them", r));
+                    return false;
+                }
+            }
+        } else if (reg(REG_A6XX_HLSQ_CS_CNTL_0) != reg(REG_A6XX_SP_CS_CNTL_0) || reg(REG_A6XX_HLSQ_CS_CNTL_1) != reg(REG_A6XX_SP_CS_CNTL_1)) {
+            fault("the HLSQ's and the SP's copies of the id registers (CS_CNTL_0, CS_CNTL_1) differ");
+            return false;
+        }
+        if (chip_->hasLpac && reg(REG_A6XX_SP_CS_CTRL_REG1) != reg(REG_A6XX_HLSQ_CS_CTRL_REG1)) {
+            fault("SP_CS_CTRL_REG1 and HLSQ_CS_CTRL_REG1 differ about shared memory and the constant split");
+            return false;
+        }
     }
     if ((ctrl0 & A6XX_SP_CS_CTRL_REG0_EARLYPREAMBLE) != 0 && !chip_->hasEarlyPreamble) {
         fault("SP_CS_CTRL_REG0.EARLYPREAMBLE on a chip without early preamble");
         return false;
     }
-    if (chip_->hasLpac && reg(REG_A6XX_SP_CS_CTRL_REG1) != reg(REG_A6XX_HLSQ_CS_CTRL_REG1)) {
-        fault("SP_CS_CTRL_REG1 and HLSQ_CS_CTRL_REG1 differ about shared memory and the constant split");
-        return false;
-    }
-    uint32_t nd0 = reg(REG_A6XX_HLSQ_CS_NDRANGE_0);
+    uint32_t nd0 = a7 ? reg(REG_A7XX_HLSQ_CS_NDRANGE_0) : reg(REG_A6XX_HLSQ_CS_NDRANGE_0);
     uint32_t dim = fieldOf(nd0, A6XX_HLSQ_CS_NDRANGE_0_KERNELDIM__MASK, A6XX_HLSQ_CS_NDRANGE_0_KERNELDIM__SHIFT);
     uint32_t local[3] = {fieldOf(nd0, A6XX_HLSQ_CS_NDRANGE_0_LOCALSIZEX__MASK, A6XX_HLSQ_CS_NDRANGE_0_LOCALSIZEX__SHIFT) + 1,
                          fieldOf(nd0, A6XX_HLSQ_CS_NDRANGE_0_LOCALSIZEY__MASK, A6XX_HLSQ_CS_NDRANGE_0_LOCALSIZEY__SHIFT) + 1,
@@ -840,8 +855,20 @@ bool FakeGpu::execCs(const uint32_t* p, uint32_t count, bool indirect) {
         fault(text("a threadgroup of %llu x %llu x %llu threads: more than the 1024 the GPU runs", local[0], local[1], local[2]));
         return false;
     }
+    if (a7) {
+        const uint32_t wantLast = a7xxLastLocalSize(local[0], local[1], local[2]);
+        if (reg(REG_A7XX_HLSQ_CS_LAST_LOCAL_SIZE) != wantLast) {
+            fault(text("A7XX_HLSQ_CS_LAST_LOCAL_SIZE %#llx does not match NDRANGE_0 local size (%#llx)",
+                       reg(REG_A7XX_HLSQ_CS_LAST_LOCAL_SIZE), wantLast));
+            return false;
+        }
+    }
     const uint32_t* groups = p + 1;
-    uint32_t global[3] = {reg(REG_A6XX_HLSQ_CS_NDRANGE_1), reg(REG_A6XX_HLSQ_CS_NDRANGE_3), reg(REG_A6XX_HLSQ_CS_NDRANGE_5)};
+    uint32_t global[3] = {
+        a7 ? reg(REG_A7XX_HLSQ_CS_NDRANGE_1) : reg(REG_A6XX_HLSQ_CS_NDRANGE_1),
+        a7 ? reg(REG_A7XX_HLSQ_CS_NDRANGE_3) : reg(REG_A6XX_HLSQ_CS_NDRANGE_3),
+        a7 ? reg(REG_A7XX_HLSQ_CS_NDRANGE_5) : reg(REG_A6XX_HLSQ_CS_NDRANGE_5),
+    };
     for (int i = 0; i < 3; i++) {
         if (groups[i] == 0) {
             fault("CP_EXEC_CS with 0 work groups along an axis");
@@ -2518,10 +2545,17 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
         const uint32_t* p = w + i + 1;
         stats_.packets++;
         if (h.kind == pm4::Header::kRegisters) {
+            const bool a7 = isA7xx(*chip_);
+            const uint32_t invCmdReg = a7 ? REG_A7XX_HLSQ_INVALIDATE_CMD : REG_A6XX_HLSQ_INVALIDATE_CMD;
             for (uint32_t j = 0; j < h.count; j++) {
-                regs_[h.reg + j] = p[j];   // kept as written; a dispatch or a draw is checked against them
-                written_.insert(h.reg + j);
-                if (h.reg + j == REG_A6XX_HLSQ_INVALIDATE_CMD) {
+                const uint32_t regAddr = h.reg + j;
+                if (a7 && regAddr >= 0xb800u && regAddr <= 0xbfffu) {
+                    fault(text("legacy A6xx HLSQ register %#llx written on A7xx: HLSQ was merged into SP", regAddr));
+                    return false;
+                }
+                regs_[regAddr] = p[j];   // kept as written; a dispatch or a draw is checked against them
+                written_.insert(regAddr);
+                if (regAddr == invCmdReg) {
                     if ((p[j] & A6XX_HLSQ_INVALIDATE_CMD_VS_STATE) != 0) {
                         vs_.consts.clear();
                         vs_.ubos.clear();
@@ -2538,7 +2572,7 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                         cs_.ubos.clear();
                     }
                 }
-                if (h.reg + j == REG_A6XX_HLSQ_INVALIDATE_CMD && !pendingLoads_.empty()) {
+                if (regAddr == invCmdReg && !pendingLoads_.empty()) {
                     // (ws-hm-int11) the stages' loads still queued are dropped
                     const bool vsBit = (p[j] & A6XX_HLSQ_INVALIDATE_CMD_VS_STATE) != 0, fsBit = (p[j] & A6XX_HLSQ_INVALIDATE_CMD_FS_STATE) != 0;
                     const size_t before = pendingLoads_.size();
@@ -2547,8 +2581,8 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                                         pendingLoads_.end());
                     stats_.loadsDropped += uint32_t(before - pendingLoads_.size());
                 }
-                if (!magicOk(h.reg + j, p[j])) return false;
-                if (h.reg + j == REG_A6XX_RB_CCU_CNTL) {
+                if (!magicOk(regAddr, p[j])) return false;
+                if (regAddr == REG_A6XX_RB_CCU_CNTL) {
                     // "isn't pipelined" (tu_cmd_buffer.cc:373-377): both witnesses write it right after a CP_WAIT_FOR_IDLE
                     ccuCntlWritten_ = true;
                     ccuCntlAfterWfi_ = lastWasWfi_;
@@ -2743,6 +2777,33 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                     return false;
                 }
                 break;
+            case CP_THREAD_CONTROL: {
+                if (!isA7xx(*chip_)) {
+                    fault("CP_THREAD_CONTROL (0x17) emitted on non-A7xx chip");
+                    return false;
+                }
+                const uint32_t thr = h.count == 1 ? fieldOf(p[0], CP_THREAD_CONTROL_0_THREAD__MASK, CP_THREAD_CONTROL_0_THREAD__SHIFT) : 0u;
+                if (h.count != 1 || thr < CP_SET_THREAD_BR || thr > CP_SET_THREAD_BOTH) {
+                    fault(text("CP_THREAD_CONTROL of %llu words, thread %llu: expects 1 word with BR/BV/BOTH", h.count, thr));
+                    return false;
+                }
+                break;
+            }
+            case CP_SET_AMBLE: {
+                if (h.count != 3) {
+                    fault(text("CP_SET_AMBLE of %llu words, not 3", h.count));
+                    return false;
+                }
+                const uint32_t dwords = fieldOf(p[2], CP_SET_AMBLE_2_DWORDS__MASK, CP_SET_AMBLE_2_DWORDS__SHIFT);
+                if (dwords != 0) {
+                    const uint64_t ambleAddr = p[0] | uint64_t(p[1]) << 32;
+                    if (at(ambleAddr, 4ull * dwords) == nullptr) {
+                        fault(text("CP_SET_AMBLE of %llu dwords at %#llx: outside every buffer", dwords, ambleAddr));
+                        return false;
+                    }
+                }
+                break;
+            }
             case CP_SET_DRAW_STATE: {
                 // only the 3-word disable-all form both batch starts send (fd6_emit_restore; tu_disable_draw_states): this
                 // driver writes its registers directly, and a state group with an address would apply at the draw over them
@@ -2805,6 +2866,69 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                 }
                 break;
             case CP_EVENT_WRITE: {
+                if (isA7xx(*chip_)) {
+                    // A7xx CP_EVENT_WRITE7 (same opcode 0x46, adreno_pm4.xml:311):
+                    // 1 word (no memory write), 4 words (32-bit write or timestamp), or 5 words (64-bit write).
+                    if (h.count != 1 && h.count != 4 && h.count != 5) {
+                        fault(text("CP_EVENT_WRITE7 of %llu words, not 1, 4, or 5", h.count));
+                        return false;
+                    }
+                    const uint32_t ev = fieldOf(p[0], CP_EVENT_WRITE7_0_EVENT__MASK, CP_EVENT_WRITE7_0_EVENT__SHIFT);
+                    const bool writeEn = (p[0] & CP_EVENT_WRITE7_0_WRITE_ENABLED) != 0;
+                    if (h.count == 1) {
+                        if (writeEn) {
+                            fault("CP_EVENT_WRITE7 1-word packet has WRITE_ENABLED set");
+                            return false;
+                        }
+                        if (ev == CACHE_INVALIDATE7 || ev == CACHE_FLUSH7) cacheStale_.clear();
+                        if (ev == CACHE_FLUSH7 || ev == CACHE_CLEAN) drawsWithoutCacheFlush_ = 0;
+                        if (ev == CCU_FLUSH_COLOR || ev == CCU_CLEAN_COLOR) {
+                            drawsWithoutCcuFlush_ = 0;
+                            cacheStale_.insert(cacheStale_.end(), ccuDirty_.begin(), ccuDirty_.end());
+                            ccuDirty_.clear();
+                        }
+                        if (ev == CCU_FLUSH_DEPTH || ev == CCU_CLEAN_DEPTH) drawsWithoutDepthFlush_ = 0;
+                        break;
+                    }
+                    if (!writeEn) {
+                        fault("CP_EVENT_WRITE7 memory-write packet missing WRITE_ENABLED");
+                        return false;
+                    }
+                    const uint32_t src = fieldOf(p[0], CP_EVENT_WRITE7_0_WRITE_SRC__MASK, CP_EVENT_WRITE7_0_WRITE_SRC__SHIFT);
+                    const uint32_t dst = fieldOf(p[0], CP_EVENT_WRITE7_0_WRITE_DST__MASK, CP_EVENT_WRITE7_0_WRITE_DST__SHIFT);
+                    if (dst != EV_DST_RAM) {
+                        fault(text("CP_EVENT_WRITE7 write_dst %llu: only EV_DST_RAM is modelled", dst));
+                        return false;
+                    }
+                    const uint64_t to = p[1] | uint64_t(p[2]) << 32;
+                    const bool is64 = (src == EV_WRITE_USER_64B || src == EV_WRITE_ALWAYSON);
+                    if (src == EV_WRITE_USER_64B && h.count != 5) {
+                        fault("CP_EVENT_WRITE7 EV_WRITE_USER_64B requires 5 payload words");
+                        return false;
+                    }
+                    uint8_t* d = at(to, is64 ? 8 : 4);
+                    if (d == nullptr || to % 4 != 0) {
+                        fault(text("CP_EVENT_WRITE7 write at %#llx: outside every buffer", to));
+                        return false;
+                    }
+                    if (src == EV_WRITE_ALWAYSON) {
+                        uint64_t ticks = 0x0001000000000000ull + stats_.packets;
+                        memcpy(d, &ticks, 8);
+                    } else if (src == EV_WRITE_USER_64B) {
+                        uint64_t v64 = p[3] | uint64_t(p[4]) << 32;
+                        memcpy(d, &v64, 8);
+                    } else {
+                        memcpy(d, p + 3, 4);
+                    }
+                    if (ev == CACHE_FLUSH7 || ev == CACHE_CLEAN) drawsWithoutCacheFlush_ = 0;
+                    if (ev == CCU_FLUSH_COLOR || ev == CCU_CLEAN_COLOR) {
+                        drawsWithoutCcuFlush_ = 0;
+                        cacheStale_.insert(cacheStale_.end(), ccuDirty_.begin(), ccuDirty_.end());
+                        ccuDirty_.clear();
+                    }
+                    if (ev == CCU_FLUSH_DEPTH || ev == CCU_CLEAN_DEPTH) drawsWithoutDepthFlush_ = 0;
+                    break;
+                }
                 // 1 word: the event; 4: and the address and value written when it completes (at once here: the model
                 // is in order, so what a later wait reads is what an earlier event wrote)
                 if (h.count != 1 && h.count != 4) {
@@ -2998,7 +3122,7 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                     fault(text("CP_EXEC_CS_INDIRECT's counts at %#llx: outside every buffer or not 4-aligned", a));
                     return false;
                 }
-                const uint32_t nd0 = reg(REG_A6XX_HLSQ_CS_NDRANGE_0);
+                const uint32_t nd0 = isA7xx(*chip_) ? reg(REG_A7XX_HLSQ_CS_NDRANGE_0) : reg(REG_A6XX_HLSQ_CS_NDRANGE_0);
                 const uint32_t want = execCsIndirect3(fieldOf(nd0, A6XX_HLSQ_CS_NDRANGE_0_LOCALSIZEX__MASK, A6XX_HLSQ_CS_NDRANGE_0_LOCALSIZEX__SHIFT) + 1,
                                                       fieldOf(nd0, A6XX_HLSQ_CS_NDRANGE_0_LOCALSIZEY__MASK, A6XX_HLSQ_CS_NDRANGE_0_LOCALSIZEY__SHIFT) + 1,
                                                       fieldOf(nd0, A6XX_HLSQ_CS_NDRANGE_0_LOCALSIZEZ__MASK, A6XX_HLSQ_CS_NDRANGE_0_LOCALSIZEZ__SHIFT) + 1);

@@ -1164,3 +1164,98 @@ TEST(a7xx_chip_rows_and_cache_key_discrimination) {
     CHECK(hakios::metal::stageCacheBaseKeyForChip(synthA7, sampleAir, sizeof(sampleAir), 0u, 0u) !=
           hakios::metal::stageCacheBaseKeyForChip(synthA7Gen2, sampleAir, sizeof(sampleAir), 0u, 0u));
 }
+
+// --- (SYS-77 Stage 3C) Adreno 7xx registers, PM4 field encoders, and compiler fd_dev_id mapping --------------------------
+TEST(a7xx_regs_and_compiler_dev_id_are_mesas) {
+    // 1. Verified Mesa 25.0.7 A7xx opcodes & cache event renumbering
+    CHECK_EQ(uint32_t(CP_WAIT_TIMESTAMP), 0x14u);
+    CHECK_EQ(uint32_t(CP_THREAD_CONTROL), 0x17u);
+    CHECK_EQ(uint32_t(CP_EVENT_WRITE7), 0x46u);
+    CHECK_EQ(uint32_t(CP_SET_AMBLE), 0x55u);
+    CHECK_EQ(uint32_t(CP_SET_MODE), 0x63u);
+    CHECK_EQ(uint32_t(CP_SET_MARKER), 0x65u);
+    CHECK_EQ(uint32_t(CACHE_CLEAN), 49u);
+    CHECK_EQ(uint32_t(CACHE_FLUSH7), 50u);
+    CHECK_EQ(uint32_t(CACHE_INVALIDATE7), 51u);
+    CHECK_EQ(uint32_t(RM6_COMPUTE), 8u);
+
+    // 2. Relocated HLSQ->SP register offsets (all outside legacy 0xb800..0xbfff)
+    CHECK_EQ(REG_A7XX_SP_CS_UNKNOWN_A9BE, 0xa9beu);
+    CHECK_EQ(REG_A7XX_SP_CS_CNTL_1, 0xa9c3u);
+    CHECK_EQ(REG_A7XX_SP_CS_VGPR_CONFIG, 0xa9c5u);
+    CHECK_EQ(REG_A7XX_HLSQ_FS_CNTL_0, 0xa9c6u);
+    CHECK_EQ(REG_A7XX_HLSQ_CS_CNTL, 0xa9cdu);
+    CHECK_EQ(REG_A7XX_HLSQ_CS_NDRANGE_0, 0xa9d4u);
+    CHECK_EQ(REG_A7XX_HLSQ_CS_NDRANGE_6, 0xa9dau);
+    CHECK_EQ(REG_A7XX_HLSQ_CS_CNTL_1, 0xa9dbu);
+    CHECK_EQ(REG_A7XX_HLSQ_CS_KERNEL_GROUP_X, 0xa9dcu);
+    CHECK_EQ(REG_A7XX_HLSQ_CS_KERNEL_GROUP_Y, 0xa9ddu);
+    CHECK_EQ(REG_A7XX_HLSQ_CS_KERNEL_GROUP_Z, 0xa9deu);
+    CHECK_EQ(REG_A7XX_HLSQ_CS_LAST_LOCAL_SIZE, 0xa9dfu);
+    CHECK_EQ(REG_A7XX_SP_CS_BINDLESS_BASE, 0xa9e8u);
+    CHECK_EQ(regA7xxSpCsBindlessBase(7), 0xa9f6u);
+    CHECK_EQ(REG_A7XX_SP_BINDLESS_BASE, 0xab0au);
+    CHECK_EQ(regA7xxSpBindlessBase(7), 0xab18u);
+    CHECK_EQ(REG_A7XX_HLSQ_INVALIDATE_CMD, 0xab1fu);
+
+    // 3. Field encoders: verify A7XX_SP_CS_CNTL_1.THREADSIZE bit 8 (vs A6XX bit 9!)
+    CHECK_EQ(csCntl1(THREAD128), 0x000002fcu);         // A6xx: bit 9
+    CHECK_EQ(a7xxSpCsCntl1(THREAD128), 0x000001fcu);   // A7xx: bit 8
+    CHECK_EQ(a7xxSpCsCntl1(THREAD64), 0x000000fcu);
+    CHECK_EQ(a7xxSpCsCntl1(THREAD128, WORKITEMRASTORDER_TILED, 0x04u), 0x00008104u);
+
+    // A7XX_HLSQ_CS_CNTL: CONSTLEN >> 2 | ENABLED (bit 8); supports up to 512 vec4
+    CHECK_EQ(a7xxHlsqCsCntl(0), 0x100u);
+    CHECK_EQ(a7xxHlsqCsCntl(4), 0x101u);
+    CHECK_EQ(a7xxHlsqCsCntl(5), 0x102u);
+    CHECK_EQ(a7xxHlsqCsCntl(512), 0x180u);
+
+    // A7XX_HLSQ_CS_CNTL_1: bit 9 THREADSIZE, bit 11 ZFIRSTEN, WGTILEWIDTH=4 (<<20), WGTILEHEIGHT ladder (<<26)
+    CHECK_EQ(a7xxHlsqCsTileHeight(1), 17u);
+    CHECK_EQ(a7xxHlsqCsTileHeight(2), 9u);
+    CHECK_EQ(a7xxHlsqCsTileHeight(4), 5u);
+    CHECK_EQ(a7xxHlsqCsTileHeight(8), 3u);
+    CHECK_EQ(a7xxHlsqCsCntl1(THREAD128, 1), (17u << 26) | (4u << 20) | 0x800u | 0x200u | 0xfcu);
+    CHECK_EQ(a7xxHlsqCsCntl1(THREAD64, 8), (3u << 26) | (4u << 20) | 0x800u | 0xfcu);
+
+    // NDRANGE_0 & LAST_LOCAL_SIZE
+    CHECK_EQ(a7xxNdrange0(3, 64, 1, 1), 0x000000ffu);
+    CHECK_EQ(a7xxNdrange0(2, 8, 8, 1), 0x0000701eu);
+    CHECK_EQ(a7xxLastLocalSize(64, 1, 1), 0x000000fcu);
+    CHECK_EQ(a7xxLastLocalSize(8, 8, 1), 0x0000701cu);
+
+    // CP_THREAD_CONTROL & CP_EVENT_WRITE7 word 0
+    CHECK_EQ(a7xxThreadControl0(CP_SET_THREAD_BR, false, true), 0x08000001u);
+    CHECK_EQ(a7xxThreadControl0(CP_SET_THREAD_BOTH, true, false), 0x80000003u);
+    CHECK_EQ(a7xxEventWrite7_0(CACHE_INVALIDATE7), 51u);
+    CHECK_EQ(a7xxEventWrite7_0(CACHE_FLUSH7), 50u);
+    CHECK_EQ(a7xxEventWrite7_0(RB_DONE_TS, true, EV_WRITE_USER_32B), 0x08000016u);
+    CHECK_EQ(a7xxEventWrite7_0(RB_DONE_TS, true, EV_WRITE_USER_64B), 0x08100016u);
+    CHECK_EQ(a7xxEventWrite7_0(RB_DONE_TS, true, EV_WRITE_ALWAYSON), 0x08300016u);
+
+    // 4. Mesa fd_dev_id mapping for A6xx & A7xx chips (ir3_compiler_create wiring)
+    const hakios::metal::CompilerDevId d620 = hakios::metal::compilerDevIdFor(kChipA620);
+    CHECK_EQ(d620.gpuId, 0u);
+    CHECK_EQ(d620.chipId, uint64_t(0x06020000u));
+    CHECK_EQ(d620.chipGen, 6u);
+
+    const hakios::metal::CompilerDevId d650 = hakios::metal::compilerDevIdFor(kChipA650);
+    CHECK_EQ(d650.gpuId, 0u);
+    CHECK_EQ(d650.chipId, uint64_t(0x06050000u));
+    CHECK_EQ(d650.chipGen, 6u);
+
+    const hakios::metal::CompilerDevId d730 = hakios::metal::compilerDevIdFor(kChipA730);
+    CHECK_EQ(d730.gpuId, 0u);
+    CHECK_EQ(d730.chipId, uint64_t(0x07030001u));
+    CHECK_EQ(d730.chipGen, 7u);
+
+    const hakios::metal::CompilerDevId d740 = hakios::metal::compilerDevIdFor(kChipA740);
+    CHECK_EQ(d740.gpuId, 0u);
+    CHECK_EQ(d740.chipId, uint64_t(0x43050a01u));
+    CHECK_EQ(d740.chipGen, 7u);
+
+    const hakios::metal::CompilerDevId d750 = hakios::metal::compilerDevIdFor(kChipA750);
+    CHECK_EQ(d750.gpuId, 0u);
+    CHECK_EQ(d750.chipId, uint64_t(0x43051401u));
+    CHECK_EQ(d750.chipGen, 7u);
+}

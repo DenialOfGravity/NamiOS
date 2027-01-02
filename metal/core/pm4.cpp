@@ -133,6 +133,29 @@ void Stream::indirect(uint64_t a, uint32_t words) {
     words_.push_back(words);
 }
 
+void Stream::setMarker(uint32_t markerWord) { packet(kSetMarker, &markerWord, 1); }
+
+void Stream::setMode(uint32_t mode) { packet(kSetMode, &mode, 1); }
+
+void Stream::setAmble(uint64_t a, uint32_t dwords, uint32_t ambleType) {
+    const uint32_t w[3] = {uint32_t(a), uint32_t(a >> 32), (dwords & 0x000fffffu) | ((ambleType & 0x3u) << 20)};
+    packet(kSetAmble, w, 3);
+}
+
+void Stream::threadControl(uint32_t threadWord) { packet(kThreadControl, &threadWord, 1); }
+
+void Stream::eventWrite7(uint32_t eventWord) { packet(kEventWrite7, &eventWord, 1); }
+
+void Stream::eventWrite7(uint32_t eventWord, uint64_t a, uint32_t payload0) {
+    const uint32_t w[4] = {eventWord, uint32_t(a), uint32_t(a >> 32), payload0};
+    packet(kEventWrite7, w, 4);
+}
+
+void Stream::eventWrite7(uint32_t eventWord, uint64_t a, uint32_t payload0, uint32_t payload1) {
+    const uint32_t w[5] = {eventWord, uint32_t(a), uint32_t(a >> 32), payload0, payload1};
+    packet(kEventWrite7, w, 5);
+}
+
 void Stream::packet(uint32_t opcode, const uint32_t* words, uint32_t count) {
     assert(count <= kMaxType7Count);
     if (filter_ != nullptr) {

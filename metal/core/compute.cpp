@@ -72,6 +72,15 @@ void eventTimestamp(pm4::Stream& st, vgt_event_type e, uint64_t address, uint32_
     st.packet(CP_EVENT_WRITE, w, 4);
 }
 
+// A7xx CP_EVENT_WRITE7 equivalents (computerator/a6xx.cc event_write<A7XX>, tu_cmd_buffer.cc tu_emit_event_write<A7XX>)
+void eventA7(pm4::Stream& st, vgt_event_type e) {
+    st.eventWrite7(a7xxEventWrite7_0(e, false));
+}
+
+void eventTimestampA7(pm4::Stream& st, vgt_event_type e, uint64_t address, uint32_t value, bool timestampBit) {
+    st.eventWrite7(a7xxEventWrite7_0(e, true, timestampBit ? EV_WRITE_ALWAYSON : EV_WRITE_USER_32B, EV_DST_RAM), address, value);
+}
+
 // the command processor waits until the word at ADDRESS equals VALUE
 void waitForWord(pm4::Stream& st, uint64_t address, uint32_t value) {
     uint32_t w[6] = {waitRegMem0(WRITE_EQ, POLL_MEMORY), uint32_t(address), uint32_t(address >> 32), value, ~0u, kDelayLoopCycles};
@@ -211,11 +220,13 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         return refuse(why, std::string(k.name) + ": its threadgroups cannot be packed in this dispatch");
     }
     // --- the program ---
+    const bool a7 = isA7xx(chip());
+    const uint32_t maxConst = a7 ? 512u : 256u;
     if (k.instrlen == 0 || uint64_t(k.numWords) * 4 < uint64_t(k.instrlen) * 128) {
         return refuse(why, std::string(k.name) + ": " + n(k.numWords) + " words do not hold its instrlen of " + n(k.instrlen) + " units");
     }
-    if (k.constlen > 256) {
-        return refuse(why, std::string(k.name) + " wants " + n(k.constlen) + " vec4 of constants: compute has 256 on this GPU");
+    if (k.constlen > maxConst) {
+        return refuse(why, std::string(k.name) + " wants " + n(k.constlen) + " vec4 of constants: compute has " + n(maxConst) + " on this GPU");
     }
     // private memory: the queue's (CommandBuffer::dispatch binds it), as large as the kernel's fibers want and in the
     // layout it was compiled for -- a smaller one would have one fiber's spills land in the next one's
@@ -443,12 +454,12 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         }
     }
 
-    // --- the constants (stack fast-path: constlen <= 256 -> at most 1024 dwords) ---
+    // --- the constants (stack fast-path: constlen <= 256 on A6xx, <= 512 on A7xx) ---
     const uint32_t immPadded = (k.numImmediates + 3u) & ~3u;
     if (immPadded / 4 > k.constlen) {
         return refuse(why, std::string(k.name) + ": " + n(immPadded / 4) + " vec4 of constants at " + n(k.immediatesOffsetVec4) + " run past its constlen of " + n(k.constlen));
     }
-    uint32_t immBuf[256 * 4];
+    uint32_t immBuf[512 * 4];
     const uint32_t* immSrc = immediates != nullptr ? immediates : k.immediates;
     if (k.numImmediates != 0 && immSrc != nullptr) {
         memcpy(immBuf, immSrc, 4ull * k.numImmediates);
@@ -635,10 +646,15 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     if (o.invalidateFirst && chip().invalidateBeforeState) {
         // (redfin) the A620: what the CPU, a blit or an earlier dispatch wrote is what the loads below read
         // (tu_emit_cache_flush / fd6_barrier_flush run before a dispatch's state, not after it)
-        event(stream, CACHE_INVALIDATE);
+        if (a7) eventA7(stream, CACHE_INVALIDATE7);
+        else event(stream, CACHE_INVALIDATE);
         stream.waitForIdle();
     }
     if (o.prelude) {
+        if (a7) {
+            // A7xx BR-only single-thread mode (Turnip tu_cmd_buffer.cc:1592-1594)
+            stream.threadControl(a7xxThreadControl0(CP_SET_THREAD_BR, false, true));
+        }
         reg(stream, REG_A6XX_SP_MODE_CONTROL, A6XX_SP_MODE_CONTROL_CONSTANT_DEMOTION_ENABLE | A6XX_SP_MODE_CONTROL_ISAMMODE(ISAMMODE_GL));
         reg(stream, REG_A6XX_SP_PERFCTR_ENABLE, A6XX_SP_PERFCTR_ENABLE_CS);
         reg(stream, REG_A6XX_SP_FLOAT_CNTL, 0);
@@ -653,8 +669,48 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     }
     if (o.skipProgram) {
         if (o.invalidateCmd && nibo != 0) {
-            reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD, A6XX_HLSQ_INVALIDATE_CMD_CS_IBO);
+            if (a7) reg(stream, REG_A7XX_HLSQ_INVALIDATE_CMD, A7XX_HLSQ_INVALIDATE_CMD_CS_IBO);
+            else reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD, A6XX_HLSQ_INVALIDATE_CMD_CS_IBO);
         }
+    } else if (a7) {
+        // Adreno 7xx (A730/A740/A750): HLSQ merged into SP (0xa9xx/0xabxx), zero legacy 0xb800..0xbfff writes.
+        // Follows Mesa 25.0.7 computerator/a6xx.cc, fd6_compute.cc, fd6_program.cc, and tu_shader.cc A7XX paths.
+        if (o.invalidateCmd) {
+            reg(stream, REG_A7XX_HLSQ_INVALIDATE_CMD,
+                A7XX_HLSQ_INVALIDATE_CMD_VS_STATE | A7XX_HLSQ_INVALIDATE_CMD_HS_STATE | A7XX_HLSQ_INVALIDATE_CMD_DS_STATE |
+                    A7XX_HLSQ_INVALIDATE_CMD_GS_STATE | A7XX_HLSQ_INVALIDATE_CMD_FS_STATE | A7XX_HLSQ_INVALIDATE_CMD_CS_STATE |
+                    A7XX_HLSQ_INVALIDATE_CMD_CS_IBO | A7XX_HLSQ_INVALIDATE_CMD_GFX_IBO);
+        }
+        reg(stream, REG_A7XX_HLSQ_CS_CNTL, a7xxHlsqCsCntl(k.constlen));
+        {
+            uint32_t v[2] = {spCsConfig(nibo, k.numSamp, k.numSamp, k.bindlessTex != 0, k.bindlessSamp != 0), k.instrlen};
+            stream.registers(REG_A6XX_SP_CS_CONFIG, v, 2);
+        }
+        reg(stream, REG_A6XX_SP_CS_CTRL_REG0,
+            spCsCtrlReg0(uint32_t(k.maxReg + 1), uint32_t(k.maxHalfReg + 1), k.branchstackHw, threadsize, k.mergedRegs, k.earlyPreamble && chip().hasEarlyPreamble));
+        reg(stream, REG_A7XX_HLSQ_FS_CNTL_0, A6XX_HLSQ_FS_CNTL_0_THREADSIZE(THREAD64));
+        reg(stream, REG_A6XX_SP_CS_CTRL_REG1, spCsCtrlReg1(shared, k.constlen));
+        {
+            uint32_t v[2] = {csCntl0(k.workGroupIdRegid, k.localIdRegid), a7xxSpCsCntl1(threadsize, WORKITEMRASTORDER_LINEAR)};
+            stream.registers(REG_A6XX_SP_CS_CNTL_0, v, 2);   // SP_CS_CNTL_0 (0xa9c2), A7XX_SP_CS_CNTL_1 (0xa9c3)
+        }
+        reg(stream, REG_A7XX_SP_CS_UNKNOWN_A9BE, 0);
+        reg(stream, REG_A7XX_SP_CS_VGPR_CONFIG, 0);
+        {
+            uint32_t v[3] = {0, uint32_t(program), uint32_t(program >> 32)};
+            stream.registers(REG_A6XX_SP_CS_OBJ_FIRST_EXEC_OFFSET, v, 3);
+        }
+        if (k.pvtmemSize != 0) {
+            uint32_t v[4] = {A6XX_SP_CS_PVT_MEM_PARAM_MEMSIZEPERITEM(pm.perFiber), uint32_t(pm.address), uint32_t(pm.address >> 32),
+                             A6XX_SP_CS_PVT_MEM_SIZE_TOTALPVTMEMSIZE(pm.perSp) | (pm.perWave ? A6XX_SP_CS_PVT_MEM_SIZE_PERWAVEMEMLAYOUT : 0u)};
+            stream.registers(REG_A6XX_SP_CS_PVT_MEM_PARAM, v, 4);
+            reg(stream, REG_A6XX_SP_CS_PVT_MEM_HW_STACK_OFFSET, A6XX_SP_CS_PVT_MEM_HW_STACK_OFFSET_OFFSET(pm.perSp));
+        } else if (o.pvtmemZero) {
+            uint32_t v[4] = {0, 0, 0, 0};
+            stream.registers(REG_A6XX_SP_CS_PVT_MEM_PARAM, v, 4);
+            reg(stream, REG_A6XX_SP_CS_PVT_MEM_HW_STACK_OFFSET, 0);
+        }
+        loadIndirect(stream, ST6_SHADER, 0, std::min({k.instrlen, chip().instrCacheSize, o.preloadCap != 0 ? o.preloadCap : chip().instrCacheSize}), program);
     } else {
         if (o.invalidateCmd) {
             // whatever state loads are still queued for any stage are dropped before the new program's
@@ -737,12 +793,21 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         if (bindings.bindlessSets[i].gpuAddr != 0) csBindlessMask |= 1u << i;
     }
     if (csBindlessMask != 0) {
-        reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD, A6XX_HLSQ_INVALIDATE_CMD_CS_BINDLESS(csBindlessMask));
-        for (uint32_t i = 0; i < kMaxBindlessSets; i++) {
-            if (bindings.bindlessSets[i].gpuAddr == 0) continue;
-            const uint64_t desc = bindings.bindlessSets[i].gpuAddr | A6XX_BINDLESS_DESCRIPTOR_64B;
-            reg64(stream, regSpCsBindlessBase(i), desc);
-            reg64(stream, regHlsqCsBindlessBase(i), desc);
+        if (a7) {
+            reg(stream, REG_A7XX_HLSQ_INVALIDATE_CMD, A7XX_HLSQ_INVALIDATE_CMD_CS_BINDLESS(csBindlessMask));
+            for (uint32_t i = 0; i < kMaxBindlessSets; i++) {
+                if (bindings.bindlessSets[i].gpuAddr == 0) continue;
+                const uint64_t desc = bindings.bindlessSets[i].gpuAddr | A6XX_BINDLESS_DESCRIPTOR_64B;
+                reg64(stream, regA7xxSpCsBindlessBase(i), desc);
+            }
+        } else {
+            reg(stream, REG_A6XX_HLSQ_INVALIDATE_CMD, A6XX_HLSQ_INVALIDATE_CMD_CS_BINDLESS(csBindlessMask));
+            for (uint32_t i = 0; i < kMaxBindlessSets; i++) {
+                if (bindings.bindlessSets[i].gpuAddr == 0) continue;
+                const uint64_t desc = bindings.bindlessSets[i].gpuAddr | A6XX_BINDLESS_DESCRIPTOR_64B;
+                reg64(stream, regSpCsBindlessBase(i), desc);
+                reg64(stream, regHlsqCsBindlessBase(i), desc);
+            }
         }
     }
     if (indirect != 0) {
@@ -762,20 +827,44 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
             }
         }
         stream.packet(pm4::kWaitMemWrites, nullptr, 0);
-        event(stream, CACHE_INVALIDATE);
+        if (a7) eventA7(stream, CACHE_INVALIDATE7);
+        else event(stream, CACHE_INVALIDATE);
         stream.waitForIdle();
         if (k.numwgConstRegid != kNoConstRegid) loadIndirect(stream, ST6_CONSTANTS, k.numwgConstRegid / 4, 1, table + indOff);
         if (k.driverParamsOffsetVec4 >= 0) loadIndirect(stream, ST6_CONSTANTS, uint32_t(k.driverParamsOffsetVec4), 1, table + indOff + 16);
     }
     if (o.invalidate) {
         // what the CPU or a blit wrote last is what the kernel reads
-        event(stream, CACHE_INVALIDATE);
+        if (a7) eventA7(stream, CACHE_INVALIDATE7);
+        else event(stream, CACHE_INVALIDATE);
     }
     if (o.marker) {
-        uint32_t w = setMarker0(RM6_COMPUTE);
-        stream.packet(CP_SET_MARKER, &w, 1);
+        if (a7) {
+            stream.setMarker(setMarker0(RM6_COMPUTE));
+        } else {
+            uint32_t w = setMarker0(RM6_COMPUTE);
+            stream.packet(CP_SET_MARKER, &w, 1);
+        }
     }
-    {
+    if (a7) {
+        // Contiguous SP-merged compute dispatch block: 0xa9d4..0xa9df
+        // (NDRANGE_0..6, HLSQ_CS_CNTL_1, KERNEL_GROUP_X/Y/Z, LAST_LOCAL_SIZE)
+        uint32_t v[12] = {
+            a7xxNdrange0(3, hwLocal[0], hwLocal[1], hwLocal[2]),
+            hwLocal[0] * hwGroups[0],
+            0,
+            hwLocal[1] * hwGroups[1],
+            0,
+            hwLocal[2] * hwGroups[2],
+            0,
+            a7xxHlsqCsCntl1(threadsize, hwLocal[1]),
+            1,
+            1,
+            1,
+            a7xxLastLocalSize(hwLocal[0], hwLocal[1], hwLocal[2]),
+        };
+        stream.registers(REG_A7XX_HLSQ_CS_NDRANGE_0, v, 12);
+    } else {
         uint32_t v[7] = {ndrange0(3, hwLocal[0], hwLocal[1], hwLocal[2]), hwLocal[0] * hwGroups[0], 0, hwLocal[1] * hwGroups[1], 0, hwLocal[2] * hwGroups[2], 0};
         stream.registers(REG_A6XX_HLSQ_CS_NDRANGE_0, v, 7);
         uint32_t ones[3] = {1, 1, 1};
@@ -790,7 +879,8 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     const bool instrlenWorkaround = k.instrlen > chip().instrCacheSize || (o.preloadCap != 0 && k.instrlen > o.preloadCap);
     if (instrlenWorkaround) {
         reg(stream, REG_A6XX_SP_FS_INSTRLEN, k.instrlen);
-        event(stream, LABEL);
+        if (a7) eventA7(stream, LABEL);
+        else event(stream, LABEL);
     }
     if (indirect != 0) {
         uint32_t w[4] = {0, uint32_t(indirect), uint32_t(indirect >> 32), execCsIndirect3(local[0], local[1], local[2])};
@@ -800,7 +890,8 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
         stream.packet(CP_EXEC_CS, w, 4);
     }
     if (instrlenWorkaround) {
-        event(stream, LABEL);
+        if (a7) eventA7(stream, LABEL);
+        else event(stream, LABEL);
     }
     if (o.waitAfter || instrlenWorkaround || indirect != 0 || o.tail) {
         stream.waitForIdle();
@@ -808,13 +899,24 @@ bool encodeAny(pm4::Stream& stream, const Kernel& k, const uint32_t groups[3], u
     if (o.tail) {
         // the end, as computerator's cache_flush: the GPU says it is done, the caches are flushed, and the flush is waited for
         uint64_t ts = table + tsOff;
-        if (o.tailRbDone) {
-            eventTimestamp(stream, RB_DONE_TS, ts, 1, o.tailTimestampBit);
-            waitForWord(stream, ts, 1);
-        }
-        if (o.tailCacheFlush) {
-            eventTimestamp(stream, CACHE_FLUSH_TS, ts + 4, 2, o.tailTimestampBit);
-            waitForWordAtLeast(stream, ts + 4, 2);
+        if (a7) {
+            if (o.tailRbDone) {
+                eventTimestampA7(stream, RB_DONE_TS, ts, 1, o.tailTimestampBit);
+                waitForWord(stream, ts, 1);
+            }
+            if (o.tailCacheFlush) {
+                eventA7(stream, CACHE_FLUSH7);
+                stream.waitForIdle();
+            }
+        } else {
+            if (o.tailRbDone) {
+                eventTimestamp(stream, RB_DONE_TS, ts, 1, o.tailTimestampBit);
+                waitForWord(stream, ts, 1);
+            }
+            if (o.tailCacheFlush) {
+                eventTimestamp(stream, CACHE_FLUSH_TS, ts + 4, 2, o.tailTimestampBit);
+                waitForWordAtLeast(stream, ts + 4, 2);
+            }
         }
     }
     return true;
@@ -1485,7 +1587,18 @@ void CommandBuffer::closeCompute() {
     stream_.waitForIdle();
     Piece ts;
     std::string why;
-    if (piece(16, &ts, &why)) {
+    if (a6xx::isA7xx(a6xx::chip())) {
+        if (piece(16, &ts, &why)) {
+            std::memset(ts.contents(), 0, 16);
+            const uint64_t addr = ts.gpuAddress();
+            stream_.eventWrite7(a6xx::a7xxEventWrite7_0(a6xx::RB_DONE_TS, true, a6xx::EV_WRITE_USER_32B, a6xx::EV_DST_RAM), addr, 2);
+            uint32_t wait[6] = {a6xx::waitRegMem0(a6xx::WRITE_EQ, a6xx::POLL_MEMORY), uint32_t(addr), uint32_t(addr >> 32), 2, ~0u, a6xx::kDelayLoopCycles};
+            stream_.packet(a6xx::CP_WAIT_REG_MEM, wait, 6);
+            stream_.eventWrite7(a6xx::a7xxEventWrite7_0(a6xx::CACHE_FLUSH7, false));
+        } else {
+            stream_.eventWrite7(a6xx::a7xxEventWrite7_0(a6xx::CACHE_FLUSH7, false));
+        }
+    } else if (piece(16, &ts, &why)) {
         std::memset(ts.contents(), 0, 16);
         const uint64_t addr = ts.gpuAddress();
         uint32_t ev[4] = {a6xx::CP_EVENT_WRITE_0_EVENT(a6xx::CACHE_FLUSH_TS), uint32_t(addr), uint32_t(addr >> 32), 2};

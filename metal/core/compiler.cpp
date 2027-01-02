@@ -1,4 +1,5 @@
 #include "hakios-metal/compiler.hpp"
+#include "hakios-metal/a6xx_compute.hpp"
 #include "compiler_internal.hpp"
 
 #include <optional>
@@ -52,6 +53,14 @@ LinkedScope::~LinkedScope() { tLinked = std::move(saved_); }
 namespace comp {
 const std::vector<LinkedFunction>& currentLinkedFunctions() { return tLinked; }
 }  // namespace comp
+
+CompilerDevId compilerDevIdFor(const a6xx::ChipInfo& chip) {
+    CompilerDevId dev{};
+    dev.gpuId = 0;
+    dev.chipId = uint64_t(chip.chipId);
+    dev.chipGen = chip.chipGen;
+    return dev;
+}
 
 #ifndef HAKIOS_METAL_MESA
 
@@ -147,10 +156,12 @@ uint64_t monoNs() { return uint64_t(std::chrono::duration_cast<std::chrono::nano
 // (GPU-17 / GPU-47) Default-on A620 scalar ALU (HM_SCALAR_ALU=0 disables; verified clean on A620 silicon; early_preamble is NO-GO on A620)
 bool scalarAluOn() { return comp::envOn("HM_SCALAR_ALU", true); }
 
-ir3_compiler* makeCompiler(struct ::fd_dev_info* infoStorage) {
-    fd_dev_id id{};
-    id.gpu_id = 0;
-    id.chip_id = a6xx::chip().chipId;
+ir3_compiler* makeCompiler(struct ::fd_dev_id* idStorage, struct ::fd_dev_info* infoStorage) {
+    const a6xx::ChipInfo& c = a6xx::chip();
+    const CompilerDevId dev = compilerDevIdFor(c);
+    *idStorage = fd_dev_id{};
+    idStorage->gpu_id = dev.gpuId;
+    idStorage->chip_id = dev.chipId;
     // A framebuffer fetch (nir_texop_txf_ms_fb) through the FS's own texture table, at the slot after its last
     // texture, as turnip has it (tu_device.cc: -1): the zero default would make it a bindless read of descriptor
     // set 0, which this driver never binds
@@ -160,40 +171,51 @@ ir3_compiler* makeCompiler(struct ::fd_dev_info* infoStorage) {
     // is read through one); held for the life of the process, as the compiler is
     static const bool glslInit = [] { glsl_type_singleton_init_or_ref(); return true; }();
     (void)glslInit;
-    const struct ::fd_dev_info* info = ::fd_dev_info_raw(&id);
-    const a6xx::ChipInfo& c = a6xx::chip();
-    if (info == nullptr || uint32_t(info->a6xx.reg_size_vec4) != c.regSizeVec4 || uint32_t(info->fibers_per_sp) != c.fibersPerSp ||
-        uint32_t(info->wave_granularity) != c.waveGranularity || uint32_t(info->cs_shared_mem_size) != c.csSharedMemSize) {
+    const struct ::fd_dev_info* info = ::fd_dev_info_raw(idStorage);
+    if (info == nullptr || uint32_t(info->chip) != c.chipGen || uint32_t(info->a6xx.reg_size_vec4) != c.regSizeVec4 ||
+        uint32_t(info->fibers_per_sp) != c.fibersPerSp || uint32_t(info->wave_granularity) != c.waveGranularity ||
+        uint32_t(info->cs_shared_mem_size) != c.csSharedMemSize) {
         std::fprintf(stderr,
-                     "hakios-metal: Mesa fd_dev_info mismatch for chip %#llx: Mesa(reg_size_vec4=%u fibers_per_sp=%u "
-                     "wave_granularity=%u shared=%u) vs ChipInfo(%u %u %u %u)\n",
-                     (unsigned long long)id.chip_id, info ? unsigned(info->a6xx.reg_size_vec4) : 0u,
-                     info ? unsigned(info->fibers_per_sp) : 0u, info ? unsigned(info->wave_granularity) : 0u,
-                     info ? unsigned(info->cs_shared_mem_size) : 0u,
-                     c.regSizeVec4, c.fibersPerSp, c.waveGranularity, c.csSharedMemSize);
+                     "hakios-metal: Mesa fd_dev_info mismatch for chip %#llx: Mesa(chip=%u reg_size_vec4=%u fibers_per_sp=%u "
+                     "wave_granularity=%u shared=%u) vs ChipInfo(%u %u %u %u %u)\n",
+                     (unsigned long long)idStorage->chip_id, info ? unsigned(info->chip) : 0u,
+                     info ? unsigned(info->a6xx.reg_size_vec4) : 0u, info ? unsigned(info->fibers_per_sp) : 0u,
+                     info ? unsigned(info->wave_granularity) : 0u, info ? unsigned(info->cs_shared_mem_size) : 0u,
+                     c.chipGen, c.regSizeVec4, c.fibersPerSp, c.waveGranularity, c.csSharedMemSize);
         std::abort();
     }
     *infoStorage = *info;
     if (scalarAluOn()) infoStorage->a6xx.has_scalar_alu = true;
+    if (a6xx::isA7xx(c)) {
+        // (SYS-77) Our compute emitter uploads immediates/driver constants directly via ST6_CONSTANTS on all A7xx
+        // chips (A730/A740/A750); keep FD750 on the same direct-constant ABI until preamble-const UBO emission lands.
+        infoStorage->a7xx.load_shader_consts_via_preamble = false;
+        infoStorage->a7xx.load_inline_uniforms_via_preamble_ldgk = false;
+    }
     gCompilerCreates.fetch_add(1, std::memory_order_relaxed);
-    return ir3_compiler_create(nullptr, &id, infoStorage, &options);
+    return ir3_compiler_create(nullptr, idStorage, infoStorage, &options);
 }
 // Per-thread ir3_compiler (GPU-38: HM_COMPILE_TLS always on; retired legacy HM_COMPILE_SPLIT/PRIO mutexes)
 struct ThreadCompiler {
     ir3_compiler* compiler = nullptr;
+    struct ::fd_dev_id devId{};
     struct ::fd_dev_info devInfo{};
     uint32_t chipId = 0;
+    uint32_t chipGen = 0;
     uint32_t featMask = 0;
     ir3_compiler* get() {
-        const uint32_t want = a6xx::chip().chipId;
+        const a6xx::ChipInfo& c = a6xx::chip();
+        const uint32_t want = c.chipId;
+        const uint32_t wantGen = c.chipGen;
         const uint32_t wantFeat = scalarAluOn() ? 1u : 0u;
-        if (compiler != nullptr && chipId == want && featMask == wantFeat) return compiler;
+        if (compiler != nullptr && chipId == want && chipGen == wantGen && featMask == wantFeat) return compiler;
         if (compiler != nullptr) {
             ir3_compiler_destroy(compiler);
             compiler = nullptr;
         }
-        compiler = makeCompiler(&devInfo);
+        compiler = makeCompiler(&devId, &devInfo);
         chipId = want;
+        chipGen = wantGen;
         featMask = wantFeat;
         return compiler;
     }
@@ -213,12 +235,16 @@ ir3_compiler* theCompiler() {
 const nir_shader_compiler_options* compilerOptions() {
     static std::mutex lock;
     static uint32_t cachedChip = 0;
+    static uint32_t cachedGen = 0;
     static nir_shader_compiler_options cached{};
-    const uint32_t want = a6xx::chip().chipId;
+    const a6xx::ChipInfo& c = a6xx::chip();
+    const uint32_t want = c.chipId;
+    const uint32_t wantGen = c.chipGen;
     std::lock_guard<std::mutex> g(lock);
-    if (cachedChip != want) {
+    if (cachedChip != want || cachedGen != wantGen) {
         cached = *ir3_get_compiler_options(theCompiler());
         cachedChip = want;
+        cachedGen = wantGen;
     }
     return &cached;
 }
@@ -2920,10 +2946,13 @@ const char* className(uint8_t element) { return element == kElemFloat ? "floats"
 // (GPU-54 G1.3) Check Mesa's static chip table without calling theCompiler()/ir3_compiler_create()/glsl_type_singleton_init_or_ref().
 // Heavy Mesa/ir3 initialization stays deferred until the first actual shader cache miss / compile.
 bool hasCompiler() {
+    const a6xx::ChipInfo& c = a6xx::chip();
+    const CompilerDevId dev = compilerDevIdFor(c);
     fd_dev_id id{};
-    id.gpu_id = 0;
-    id.chip_id = a6xx::chip().chipId;
-    return ::fd_dev_info_raw(&id) != nullptr;
+    id.gpu_id = dev.gpuId;
+    id.chip_id = dev.chipId;
+    const struct ::fd_dev_info* info = ::fd_dev_info_raw(&id);
+    return info != nullptr && uint32_t(info->chip) == dev.chipGen;
 }
 uint64_t compilerCreateCount() { return gCompilerCreates.load(std::memory_order_relaxed); }
 

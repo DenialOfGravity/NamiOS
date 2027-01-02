@@ -1608,8 +1608,12 @@ void CommandQueue::submit(std::shared_ptr<CommandBuffer> cb) {
             pre->perfFlush();
             pre->stream_.waitMemWrites();
             pre->stream_.waitForIdle();
-            uint32_t inv = a6xx::CP_EVENT_WRITE_0_EVENT(a6xx::CACHE_INVALIDATE);
-            pre->stream_.packet(a6xx::CP_EVENT_WRITE, &inv, 1);
+            if (a6xx::isA7xx(a6xx::chip())) {
+                pre->stream_.eventWrite7(a6xx::a7xxEventWrite7_0(a6xx::CACHE_INVALIDATE7, false));
+            } else {
+                uint32_t inv = a6xx::CP_EVENT_WRITE_0_EVENT(a6xx::CACHE_INVALIDATE);
+                pre->stream_.packet(a6xx::CP_EVENT_WRITE, &inv, 1);
+            }
             pre->stream_.waitForIdle();
             std::vector<std::pair<uint32_t, uint32_t>> pr = pm4::ibRuns(pre->stream_.words());
             if (preTotalRuns + pr.size() + mainRuns.size() + 2 <= Gpu::kMaxSubmitCmds) {

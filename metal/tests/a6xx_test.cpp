@@ -1259,3 +1259,79 @@ TEST(a7xx_regs_and_compiler_dev_id_are_mesas) {
     CHECK_EQ(d750.chipId, uint64_t(0x43051401u));
     CHECK_EQ(d750.chipGen, 7u);
 }
+
+// --- (SYS-77 Stage 3D) Adreno 7xx 2D blitter & sysmem 3D register constants and builders ------------------------------
+TEST(a7xx_2d_and_3d_sysmem_regs_and_helpers) {
+    // 1. 2D blitter register addresses & A7xx SP_PS_2D_SRC_PITCH (byte pitch << 3, unscaled!)
+    CHECK_EQ(REG_A7XX_SP_2D_DST_FORMAT, 0xa9bfu);
+    CHECK_EQ(REG_A7XX_SP_PS_2D_SRC_INFO, 0xb2c0u);
+    CHECK_EQ(REG_A7XX_SP_PS_2D_SRC_SIZE, 0xb2c1u);
+    CHECK_EQ(REG_A7XX_SP_PS_2D_SRC, 0xb2c2u);
+    CHECK_EQ(REG_A7XX_SP_PS_2D_SRC_PITCH, 0xb2c4u);
+    CHECK_EQ(REG_A7XX_SP_PS_2D_SRC_FLAGS, 0xb2cau);
+    CHECK_EQ(REG_A7XX_SP_PS_2D_SRC_FLAGS_PITCH, 0xb2ccu);
+    CHECK_EQ(REG_A7XX_SP_PS_2D_WINDOW_OFFSET, 0xb2d1u);
+    CHECK_EQ(REG_A7XX_TPL1_2D_SRC_CNTL, 0xb2d2u);
+    // 256-byte pitch: A7xx shifts << 3 = 0x800; A6xx shifts (256 >> 6) << 9 = 0x800, while 32-byte pitch differs!
+    CHECK_EQ(A7XX_SP_PS_2D_SRC_PITCH_PITCH(256u), 256u << 3);
+    CHECK_EQ(A7XX_SP_PS_2D_SRC_PITCH_PITCH(32u), 32u << 3);
+    CHECK_EQ(A7XX_SP_PS_2D_SRC_FLAGS_PITCH(128u), 2u);
+    CHECK_EQ(a7xxTpl12dSrcCntl(A6XX_TEX_2D), uint32_t(A6XX_TEX_2D) << 29);
+    CHECK_EQ(a7xxTpl12dSrcCntl(A6XX_TEX_IMG_BUFFER, true, 4u),
+             A7XX_TPL1_2D_SRC_CNTL_RAW_COPY | (4u << 16) | (uint32_t(A6XX_TEX_IMG_BUFFER) << 29));
+
+    // 2. Split CCU registers: RB_CCU_CNTL (0x8e07 static flags) vs RB_CCU_CNTL2 (0x88e5 offsets/sizes)
+    CHECK_EQ(REG_A7XX_RB_CCU_CNTL, 0x8e07u);
+    CHECK_EQ(REG_A7XX_RB_CCU_CNTL2, 0x88e5u);
+    CHECK_EQ(a7xxRbCcuCntl(kChipA730), (uint32_t(CONCURRENT_RESOLVE_MODE_2) << 2) | (uint32_t(CONCURRENT_UNRESOLVE_MODE_FULL) << 5));
+    // A730: 4 * 256K = 0x100000; A740/A750: 6 * 256K = 0x180000
+    const uint32_t ccu2_730 = a7xxRbCcuCntl2Sysmem(kChipA730);
+    CHECK_EQ((ccu2_730 & A7XX_RB_CCU_CNTL2_COLOR_OFFSET__MASK) >> A7XX_RB_CCU_CNTL2_COLOR_OFFSET__SHIFT, 0x100000u >> 12);
+    CHECK_EQ((ccu2_730 & A7XX_RB_CCU_CNTL2_DEPTH_OFFSET__MASK) >> A7XX_RB_CCU_CNTL2_DEPTH_OFFSET__SHIFT, 0u);
+    const uint32_t ccu2_740 = a7xxRbCcuCntl2Sysmem(kChipA740);
+    CHECK_EQ((ccu2_740 & A7XX_RB_CCU_CNTL2_COLOR_OFFSET__MASK) >> A7XX_RB_CCU_CNTL2_COLOR_OFFSET__SHIFT, 0x180000u >> 12);
+    CHECK_EQ(a7xxRbCcuCntl2Sysmem(kChipA750), ccu2_740);
+
+    // A750 VPC/PC GMEM attr buf & RB_UNKNOWN_8E06
+    CHECK(!a7xxHasGmemVpcAttrBuf(kChipA730));
+    CHECK(!a7xxHasGmemVpcAttrBuf(kChipA740));
+    CHECK(a7xxHasGmemVpcAttrBuf(kChipA750));
+    CHECK_EQ(a7xxVpcAttrBufOffsetBypass(kChipA750), 6u * (256u * 1024u + 64u * 1024u));
+    CHECK_EQ(a7xxRbUnknown8e06(kChipA730), 0x02080000u);
+    CHECK_EQ(a7xxRbUnknown8e06(kChipA740), 0x02080000u);
+    CHECK_EQ(a7xxRbUnknown8e06(kChipA750), 0x02082000u);
+
+    // 3. Sysmem mode, per-attachment UBWC flags, relocated HLSQ/VPC/PC, and A7xx prefetch command shifts
+    CHECK_EQ(a7xxBinControlSysmem(false), 0u);
+    CHECK_EQ(a7xxBinControlSysmem(true), uint32_t(LRZ_FEEDBACK_EARLY_Z_OR_EARLY_LRZ_LATE_Z) << 24);
+    CHECK_EQ(a7xxRbMrtBufInfo(FMT6_8_8_8_8_UNORM, TILE6_3, WZYX, true),
+             rbMrtBufInfo(FMT6_8_8_8_8_UNORM, TILE6_3, WZYX) | A7XX_RB_MRT_BUF_INFO_LOSSLESSCOMPEN);
+    CHECK_EQ(a7xxRbDepthBufferInfo(DEPTH6_32, TILE6_3, true),
+             uint32_t(DEPTH6_32) | (uint32_t(TILE6_3) << 5) | A7XX_RB_DEPTH_BUFFER_INFO_LOSSLESSCOMPEN);
+    CHECK_EQ(a7xxRbStencilInfo(true, TILE6_3),
+             A7XX_RB_STENCIL_INFO_SEPARATE_STENCIL | (uint32_t(TILE6_3) << 2));
+    CHECK_EQ(a7xxSpFsPrefetchCntl(1, false),
+             spFsPrefetchCntl(1, false) | (0x1ffu << 6) | (0x1ffu << 16));
+    const uint32_t pf7 = a7xxSpFsPrefetchCmd(2u, 1u, 3u, 4u, 0xfu, true, false, TEX_PREFETCH_SAM);
+    CHECK_EQ(pf7 & A7XX_SP_FS_PREFETCH_CMD_SRC__MASK, 2u);
+    CHECK_EQ((pf7 & A7XX_SP_FS_PREFETCH_CMD_SAMP_ID__MASK) >> A7XX_SP_FS_PREFETCH_CMD_SAMP_ID__SHIFT, 1u);
+    CHECK_EQ((pf7 & A7XX_SP_FS_PREFETCH_CMD_TEX_ID__MASK) >> A7XX_SP_FS_PREFETCH_CMD_TEX_ID__SHIFT, 3u);
+    CHECK_EQ((pf7 & A7XX_SP_FS_PREFETCH_CMD_DST__MASK) >> A7XX_SP_FS_PREFETCH_CMD_DST__SHIFT, 4u);
+    CHECK_EQ((pf7 & A7XX_SP_FS_PREFETCH_CMD_WRMASK__MASK) >> A7XX_SP_FS_PREFETCH_CMD_WRMASK__SHIFT, 0xfu);
+    CHECK((pf7 & A7XX_SP_FS_PREFETCH_CMD_HALF) != 0u);
+    CHECK_EQ((pf7 & A7XX_SP_FS_PREFETCH_CMD_CMD__MASK) >> A7XX_SP_FS_PREFETCH_CMD_CMD__SHIFT, uint32_t(TEX_PREFETCH_SAM));
+    CHECK(pf7 != spFsPrefetchCmd(2u, 1u, 3u, 4u, 0xfu, true, TEX_PREFETCH_SAM));
+    CHECK_EQ(a7xxHlsqUnknownA9ae(6u), 6u | A7XX_HLSQ_UNKNOWN_A9AE_UNK8 | A7XX_HLSQ_UNKNOWN_A9AE_UNK9);
+
+    // Every relocated A7xx HLSQ/SP register MUST sit outside legacy A6xx HLSQ range 0xb800..0xbfff
+    const uint32_t a7Regs[] = {
+        REG_A7XX_HLSQ_VS_CNTL, REG_A7XX_HLSQ_HS_CNTL, REG_A7XX_HLSQ_DS_CNTL, REG_A7XX_HLSQ_GS_CNTL,
+        REG_A7XX_HLSQ_FS_CNTL, REG_A7XX_HLSQ_FS_CNTL_0, REG_A7XX_HLSQ_CONTROL_1_REG, REG_A7XX_HLSQ_CONTROL_5_REG,
+        REG_A7XX_HLSQ_FS_UNKNOWN_A9AA, REG_A7XX_HLSQ_UNKNOWN_A9AE, REG_A7XX_HLSQ_INVALIDATE_CMD,
+        REG_A7XX_SP_2D_DST_FORMAT, REG_A7XX_SP_PS_2D_SRC_INFO, REG_A7XX_TPL1_2D_SRC_CNTL,
+        REG_A7XX_SP_WINDOW_OFFSET, REG_A7XX_SP_BINDLESS_BASE,
+    };
+    for (uint32_t r : a7Regs) {
+        CHECK(r < 0xb800u || r > 0xbfffu);
+    }
+}

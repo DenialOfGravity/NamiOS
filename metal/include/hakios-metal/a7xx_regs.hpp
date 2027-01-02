@@ -1,15 +1,15 @@
-// Adreno A7xx (A730 / A740 / A750) PM4 packet fields and SP/HLSQ compute registers (SYS-77 Stage 3C).
+// Adreno A7xx (A730 / A740 / A750) PM4 packet fields, 2D blitter, compute, and sysmem 3D registers (SYS-77 Stage 3C/3D).
 // SPDX-License-Identifier: MIT
 //
 // Grounded directly in upstream Mesa 25.0.7 generated register headers (a6xx.xml.h, adreno_pm4.xml.h) and
 // validated by metal/tools/check-a6xx.py. On Adreno 7xx the A6xx HLSQ block (0xb800..0xbfff) was merged into SP
-// (0xa9xx / 0xabxx): Mesa 25.0.7 retains the REG_A7XX_HLSQ_* names in a6xx.xml for those relocated SP registers,
-// while legacy A6xx 0xb800..0xbfff offsets must never be written on A7xx.
+// (0xa8xx / 0xa9xx / 0xabxx): Mesa 25.0.7 retains the REG_A7XX_HLSQ_* names in a6xx.xml for those relocated SP
+// registers, while legacy A6xx 0xb800..0xbfff offsets must never be written on A7xx.
 #pragma once
 
 #include <cstdint>
 
-#include "hakios-metal/a6xx_enums.hpp"
+#include "hakios-metal/a6xx_render_helpers.hpp"
 
 namespace hakios::metal::a6xx {
 
@@ -308,6 +308,364 @@ constexpr uint32_t a7xxLastLocalSize(uint32_t localX, uint32_t localY, uint32_t 
     return A7XX_HLSQ_CS_LAST_LOCAL_SIZE_LOCALSIZEX(localX - 1u) |
            A7XX_HLSQ_CS_LAST_LOCAL_SIZE_LOCALSIZEY(localY - 1u) |
            A7XX_HLSQ_CS_LAST_LOCAL_SIZE_LOCALSIZEZ(localZ - 1u);
+}
+
+// --- A7xx 2D blitter registers (a6xx.xml.h, tu_clear_blit.cc) ------------------------------------------------------------
+// Shared addresses unchanged on A7xx: RB_2D_BLIT_CNTL (0x8c00), RB_2D_UNKNOWN_8C01 (0x8c01), RB_2D_DST_INFO (0x8c17),
+// RB_2D_DST (0x8c18), RB_2D_DST_PITCH (0x8c1a), RB_2D_DST_FLAGS (0x8c1e), RB_2D_SRC_SOLID_C0..3 (0x8c2c..0x8c2f),
+// GRAS_2D_BLIT_CNTL (0x8400), GRAS_2D_SRC_TL_X..GRAS_2D_DST_BR (0x8401..0x8406).
+// Relocated/changed on A7xx: SP_2D_DST_FORMAT (0xa9bf), SP_PS_2D_SRC_* (0xb2c0..0xb2d1), TPL1_2D_SRC_CNTL (0xb2d2).
+// Note: A7XX_SP_PS_2D_SRC_PITCH_PITCH shifts byte pitch << 3 with NO >> 6 scale (unlike A6XX's (pitch >> 6) << 9).
+
+inline constexpr uint32_t REG_A7XX_SP_2D_DST_FORMAT = 0xa9bf;                         // a6xx.xml.h:9540  same bitfields as A6XX_SP_2D_DST_FORMAT
+inline constexpr uint32_t A7XX_SP_2D_DST_FORMAT_NORM = 0x00000001;                    // a6xx.xml.h:9541
+inline constexpr uint32_t A7XX_SP_2D_DST_FORMAT_SINT = 0x00000002;                    // a6xx.xml.h:9542
+inline constexpr uint32_t A7XX_SP_2D_DST_FORMAT_UINT = 0x00000004;                    // a6xx.xml.h:9543
+inline constexpr uint32_t A7XX_SP_2D_DST_FORMAT_COLOR_FORMAT__MASK = 0x000007f8;      // a6xx.xml.h:9544
+inline constexpr uint32_t A7XX_SP_2D_DST_FORMAT_COLOR_FORMAT__SHIFT = 3;              // a6xx.xml.h:9545
+inline constexpr uint32_t A7XX_SP_2D_DST_FORMAT_SRGB = 0x00000800;                    // a6xx.xml.h:9550
+inline constexpr uint32_t A7XX_SP_2D_DST_FORMAT_MASK__MASK = 0x0000f000;              // a6xx.xml.h:9551
+inline constexpr uint32_t A7XX_SP_2D_DST_FORMAT_MASK__SHIFT = 12;                     // a6xx.xml.h:9552
+
+inline constexpr uint32_t REG_A7XX_SP_PS_2D_SRC_INFO = 0xb2c0;                        // a6xx.xml.h:9914
+inline constexpr uint32_t A7XX_SP_PS_2D_SRC_INFO_COLOR_FORMAT__MASK = 0x000000ff;     // a6xx.xml.h:9915
+inline constexpr uint32_t A7XX_SP_PS_2D_SRC_INFO_COLOR_FORMAT__SHIFT = 0;             // a6xx.xml.h:9916
+inline constexpr uint32_t A7XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK = 0x00000300;        // a6xx.xml.h:9921
+inline constexpr uint32_t A7XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT = 8;                // a6xx.xml.h:9922
+inline constexpr uint32_t A7XX_SP_PS_2D_SRC_INFO_COLOR_SWAP__MASK = 0x00000c00;       // a6xx.xml.h:9927
+inline constexpr uint32_t A7XX_SP_PS_2D_SRC_INFO_COLOR_SWAP__SHIFT = 10;              // a6xx.xml.h:9928
+inline constexpr uint32_t A7XX_SP_PS_2D_SRC_INFO_FLAGS = 0x00001000;                  // a6xx.xml.h:9933
+inline constexpr uint32_t A7XX_SP_PS_2D_SRC_INFO_SRGB = 0x00002000;                   // a6xx.xml.h:9934
+inline constexpr uint32_t A7XX_SP_PS_2D_SRC_INFO_SAMPLES__MASK = 0x0000c000;          // a6xx.xml.h:9935
+inline constexpr uint32_t A7XX_SP_PS_2D_SRC_INFO_SAMPLES__SHIFT = 14;                 // a6xx.xml.h:9936
+inline constexpr uint32_t A7XX_SP_PS_2D_SRC_INFO_FILTER = 0x00010000;                 // a6xx.xml.h:9941
+inline constexpr uint32_t A7XX_SP_PS_2D_SRC_INFO_SAMPLES_AVERAGE = 0x00040000;        // a6xx.xml.h:9943
+inline constexpr uint32_t A7XX_SP_PS_2D_SRC_INFO_UNK20 = 0x00100000;                  // a6xx.xml.h:9945
+inline constexpr uint32_t A7XX_SP_PS_2D_SRC_INFO_UNK22 = 0x00400000;                  // a6xx.xml.h:9947
+
+inline constexpr uint32_t REG_A7XX_SP_PS_2D_SRC_SIZE = 0xb2c1;                        // a6xx.xml.h:9958
+inline constexpr uint32_t A7XX_SP_PS_2D_SRC_SIZE_WIDTH__MASK = 0x00007fff;            // a6xx.xml.h:9959
+inline constexpr uint32_t A7XX_SP_PS_2D_SRC_SIZE_WIDTH__SHIFT = 0;                    // a6xx.xml.h:9960
+inline constexpr uint32_t A7XX_SP_PS_2D_SRC_SIZE_HEIGHT__MASK = 0x3fff8000;           // a6xx.xml.h:9965
+inline constexpr uint32_t A7XX_SP_PS_2D_SRC_SIZE_HEIGHT__SHIFT = 15;                  // a6xx.xml.h:9966
+
+inline constexpr uint32_t REG_A7XX_SP_PS_2D_SRC = 0xb2c2;                             // a6xx.xml.h:9973  64-bit LO/HI
+inline constexpr uint32_t REG_A7XX_SP_PS_2D_SRC_PITCH = 0xb2c4;                       // a6xx.xml.h:9976
+inline constexpr uint32_t A7XX_SP_PS_2D_SRC_PITCH_PITCH__MASK = 0x00fffff8;           // a6xx.xml.h:9977  byte pitch << 3 (unscaled)
+inline constexpr uint32_t A7XX_SP_PS_2D_SRC_PITCH_PITCH__SHIFT = 3;                   // a6xx.xml.h:9978
+inline constexpr uint32_t REG_A7XX_SP_PS_2D_SRC_FLAGS = 0xb2ca;                       // a6xx.xml.h:10030 64-bit LO/HI
+inline constexpr uint32_t REG_A7XX_SP_PS_2D_SRC_FLAGS_PITCH = 0xb2cc;                 // a6xx.xml.h:10033
+inline constexpr uint32_t A7XX_SP_PS_2D_SRC_FLAGS_PITCH__MASK = 0x000000ff;           // a6xx.xml.h:10034
+inline constexpr uint32_t A7XX_SP_PS_2D_SRC_FLAGS_PITCH__SHIFT = 0;                   // a6xx.xml.h:10035
+inline constexpr uint32_t A7XX_SP_PS_2D_SRC_FLAGS_PITCH__SCALE = 6;                   // a6xx.xml.h:10036 >> 6
+inline constexpr uint32_t REG_A7XX_SP_PS_2D_WINDOW_OFFSET = 0xb2d1;                   // a6xx.xml.h:10082
+
+inline constexpr uint32_t REG_A7XX_TPL1_2D_SRC_CNTL = 0xb2d2;                         // a6xx.xml.h:10097
+inline constexpr uint32_t A7XX_TPL1_2D_SRC_CNTL_RAW_COPY = 0x00000001;                // a6xx.xml.h:10098
+inline constexpr uint32_t A7XX_TPL1_2D_SRC_CNTL_START_OFFSET_TEXELS__MASK = 0x003f0000;  // a6xx.xml.h:10099
+inline constexpr uint32_t A7XX_TPL1_2D_SRC_CNTL_START_OFFSET_TEXELS__SHIFT = 16;      // a6xx.xml.h:10100
+inline constexpr uint32_t A7XX_TPL1_2D_SRC_CNTL_TYPE__MASK = 0xe0000000;              // a6xx.xml.h:10105
+inline constexpr uint32_t A7XX_TPL1_2D_SRC_CNTL_TYPE__SHIFT = 29;                     // a6xx.xml.h:10106
+
+constexpr uint32_t A7XX_SP_PS_2D_SRC_PITCH_PITCH(uint32_t bytes) {
+    return field(bytes, A7XX_SP_PS_2D_SRC_PITCH_PITCH__SHIFT, A7XX_SP_PS_2D_SRC_PITCH_PITCH__MASK);
+}
+constexpr uint32_t A7XX_SP_PS_2D_SRC_FLAGS_PITCH(uint32_t bytes) {
+    return field(bytes >> A7XX_SP_PS_2D_SRC_FLAGS_PITCH__SCALE, A7XX_SP_PS_2D_SRC_FLAGS_PITCH__SHIFT,
+                 A7XX_SP_PS_2D_SRC_FLAGS_PITCH__MASK);
+}
+constexpr uint32_t A7XX_TPL1_2D_SRC_CNTL_START_OFFSET_TEXELS(uint32_t texels) {
+    return field(texels, A7XX_TPL1_2D_SRC_CNTL_START_OFFSET_TEXELS__SHIFT, A7XX_TPL1_2D_SRC_CNTL_START_OFFSET_TEXELS__MASK);
+}
+constexpr uint32_t A7XX_TPL1_2D_SRC_CNTL_TYPE(a6xx_tex_type v) {
+    return field(v, A7XX_TPL1_2D_SRC_CNTL_TYPE__SHIFT, A7XX_TPL1_2D_SRC_CNTL_TYPE__MASK);
+}
+constexpr uint32_t a7xxTpl12dSrcCntl(a6xx_tex_type type = A6XX_TEX_2D, bool rawCopy = false, uint32_t startOffsetTexels = 0) {
+    return (rawCopy ? A7XX_TPL1_2D_SRC_CNTL_RAW_COPY : 0u) |
+           A7XX_TPL1_2D_SRC_CNTL_START_OFFSET_TEXELS(startOffsetTexels) |
+           A7XX_TPL1_2D_SRC_CNTL_TYPE(type);
+}
+
+// --- A7xx sysmem 3D render pipeline registers (a6xx.xml.h, tu_cmd_buffer.cc, tu_shader.cc, tu_pipeline.cc) --------------
+
+// Static CCU mode register (0x8e07, split from dynamic offsets/sizes which moved to RB_CCU_CNTL2 at 0x88e5)
+enum a7xx_ccu_concurrent_resolve_mode : uint32_t {
+    CONCURRENT_RESOLVE_MODE_DISABLED = 0,                                             // a6xx.xml.h:2273
+    CONCURRENT_RESOLVE_MODE_1 = 1,                                                    // a6xx.xml.h:2274
+    CONCURRENT_RESOLVE_MODE_2 = 2,                                                    // a6xx.xml.h:2275
+};
+
+enum a7xx_ccu_concurrent_unresolve_mode : uint32_t {
+    CONCURRENT_UNRESOLVE_MODE_DISABLED = 0,                                           // a6xx.xml.h:2279
+    CONCURRENT_UNRESOLVE_MODE_PARTIAL = 1,                                            // a6xx.xml.h:2280
+    CONCURRENT_UNRESOLVE_MODE_FULL = 3,                                               // a6xx.xml.h:2281
+};
+
+enum a7xx_blit_clear_mode : uint32_t {
+    CLEAR_MODE_SYSMEM = 0,                                                            // a6xx.xml.h:2261
+    CLEAR_MODE_GMEM = 1,                                                              // a6xx.xml.h:2262
+};
+
+inline constexpr uint32_t REG_A7XX_RB_CCU_CNTL = 0x8e07;                              // a6xx.xml.h:6763
+inline constexpr uint32_t A7XX_RB_CCU_CNTL_GMEM_FAST_CLEAR_DISABLE = 0x00000001;      // a6xx.xml.h:6764
+inline constexpr uint32_t A7XX_RB_CCU_CNTL_CONCURRENT_RESOLVE_MODE__MASK = 0x0000000c;    // a6xx.xml.h:6765
+inline constexpr uint32_t A7XX_RB_CCU_CNTL_CONCURRENT_RESOLVE_MODE__SHIFT = 2;            // a6xx.xml.h:6766
+inline constexpr uint32_t A7XX_RB_CCU_CNTL_CONCURRENT_UNRESOLVE_MODE__MASK = 0x00000060;  // a6xx.xml.h:6771
+inline constexpr uint32_t A7XX_RB_CCU_CNTL_CONCURRENT_UNRESOLVE_MODE__SHIFT = 5;          // a6xx.xml.h:6772
+constexpr uint32_t A7XX_RB_CCU_CNTL_CONCURRENT_RESOLVE_MODE(a7xx_ccu_concurrent_resolve_mode v) {
+    return field(v, A7XX_RB_CCU_CNTL_CONCURRENT_RESOLVE_MODE__SHIFT, A7XX_RB_CCU_CNTL_CONCURRENT_RESOLVE_MODE__MASK);
+}
+constexpr uint32_t A7XX_RB_CCU_CNTL_CONCURRENT_UNRESOLVE_MODE(a7xx_ccu_concurrent_unresolve_mode v) {
+    return field(v, A7XX_RB_CCU_CNTL_CONCURRENT_UNRESOLVE_MODE__SHIFT, A7XX_RB_CCU_CNTL_CONCURRENT_UNRESOLVE_MODE__MASK);
+}
+
+inline constexpr uint32_t REG_A7XX_RB_CCU_CNTL2 = 0x88e5;                             // a6xx.xml.h:6418
+inline constexpr uint32_t A7XX_RB_CCU_CNTL2_DEPTH_OFFSET_HI__MASK = 0x00000001;       // a6xx.xml.h:6419
+inline constexpr uint32_t A7XX_RB_CCU_CNTL2_DEPTH_OFFSET_HI__SHIFT = 0;               // a6xx.xml.h:6420
+inline constexpr uint32_t A7XX_RB_CCU_CNTL2_COLOR_OFFSET_HI__MASK = 0x00000004;       // a6xx.xml.h:6425
+inline constexpr uint32_t A7XX_RB_CCU_CNTL2_COLOR_OFFSET_HI__SHIFT = 2;               // a6xx.xml.h:6426
+inline constexpr uint32_t A7XX_RB_CCU_CNTL2_DEPTH_CACHE_SIZE__MASK = 0x00000c00;      // a6xx.xml.h:6431
+inline constexpr uint32_t A7XX_RB_CCU_CNTL2_DEPTH_CACHE_SIZE__SHIFT = 10;             // a6xx.xml.h:6432
+inline constexpr uint32_t A7XX_RB_CCU_CNTL2_DEPTH_OFFSET__MASK = 0x001ff000;          // a6xx.xml.h:6437
+inline constexpr uint32_t A7XX_RB_CCU_CNTL2_DEPTH_OFFSET__SHIFT = 12;                 // a6xx.xml.h:6438
+inline constexpr uint32_t A7XX_RB_CCU_CNTL2_DEPTH_OFFSET__SCALE = 12;                 // a6xx.xml.h:6439 >> 12
+inline constexpr uint32_t A7XX_RB_CCU_CNTL2_COLOR_CACHE_SIZE__MASK = 0x00600000;      // a6xx.xml.h:6444
+inline constexpr uint32_t A7XX_RB_CCU_CNTL2_COLOR_CACHE_SIZE__SHIFT = 21;             // a6xx.xml.h:6445
+inline constexpr uint32_t A7XX_RB_CCU_CNTL2_COLOR_OFFSET__MASK = 0xff800000;          // a6xx.xml.h:6450
+inline constexpr uint32_t A7XX_RB_CCU_CNTL2_COLOR_OFFSET__SHIFT = 23;                 // a6xx.xml.h:6451
+inline constexpr uint32_t A7XX_RB_CCU_CNTL2_COLOR_OFFSET__SCALE = 12;                 // a6xx.xml.h:6452 >> 12
+constexpr uint32_t A7XX_RB_CCU_CNTL2_DEPTH_OFFSET_HI(uint32_t v) {
+    return field(v, A7XX_RB_CCU_CNTL2_DEPTH_OFFSET_HI__SHIFT, A7XX_RB_CCU_CNTL2_DEPTH_OFFSET_HI__MASK);
+}
+constexpr uint32_t A7XX_RB_CCU_CNTL2_COLOR_OFFSET_HI(uint32_t v) {
+    return field(v, A7XX_RB_CCU_CNTL2_COLOR_OFFSET_HI__SHIFT, A7XX_RB_CCU_CNTL2_COLOR_OFFSET_HI__MASK);
+}
+constexpr uint32_t A7XX_RB_CCU_CNTL2_DEPTH_CACHE_SIZE(a6xx_ccu_cache_size v) {
+    return field(v, A7XX_RB_CCU_CNTL2_DEPTH_CACHE_SIZE__SHIFT, A7XX_RB_CCU_CNTL2_DEPTH_CACHE_SIZE__MASK);
+}
+constexpr uint32_t A7XX_RB_CCU_CNTL2_DEPTH_OFFSET(uint32_t bytes) {
+    return field(bytes >> A7XX_RB_CCU_CNTL2_DEPTH_OFFSET__SCALE, A7XX_RB_CCU_CNTL2_DEPTH_OFFSET__SHIFT,
+                 A7XX_RB_CCU_CNTL2_DEPTH_OFFSET__MASK);
+}
+constexpr uint32_t A7XX_RB_CCU_CNTL2_COLOR_CACHE_SIZE(a6xx_ccu_cache_size v) {
+    return field(v, A7XX_RB_CCU_CNTL2_COLOR_CACHE_SIZE__SHIFT, A7XX_RB_CCU_CNTL2_COLOR_CACHE_SIZE__MASK);
+}
+constexpr uint32_t A7XX_RB_CCU_CNTL2_COLOR_OFFSET(uint32_t bytes) {
+    return field(bytes >> A7XX_RB_CCU_CNTL2_COLOR_OFFSET__SCALE, A7XX_RB_CCU_CNTL2_COLOR_OFFSET__SHIFT,
+                 A7XX_RB_CCU_CNTL2_COLOR_OFFSET__MASK);
+}
+
+// RB_BIN_CONTROL / RB_RENDER_CNTL / GRAS_SU_RENDER_CNTL / RB_BLIT_CLEAR_MODE / sysmem mode registers
+inline constexpr uint32_t REG_A7XX_RB_BIN_CONTROL = 0x8800;                           // a6xx.xml.h:5295  no BUFFERS_LOCATION field on A7xx
+inline constexpr uint32_t A7XX_RB_BIN_CONTROL_BINW__MASK = 0x0000003f;                // a6xx.xml.h:5296
+inline constexpr uint32_t A7XX_RB_BIN_CONTROL_BINW__SHIFT = 0;                        // a6xx.xml.h:5297
+inline constexpr uint32_t A7XX_RB_BIN_CONTROL_BINW__SCALE = 5;                        // a6xx.xml.h:5298 >> 5
+inline constexpr uint32_t A7XX_RB_BIN_CONTROL_BINH__MASK = 0x00007f00;                // a6xx.xml.h:5303
+inline constexpr uint32_t A7XX_RB_BIN_CONTROL_BINH__SHIFT = 8;                        // a6xx.xml.h:5304
+inline constexpr uint32_t A7XX_RB_BIN_CONTROL_BINH__SCALE = 4;                        // a6xx.xml.h:5305 >> 4
+inline constexpr uint32_t A7XX_RB_BIN_CONTROL_RENDER_MODE__MASK = 0x001c0000;         // a6xx.xml.h:5310
+inline constexpr uint32_t A7XX_RB_BIN_CONTROL_RENDER_MODE__SHIFT = 18;                // a6xx.xml.h:5311
+inline constexpr uint32_t A7XX_RB_BIN_CONTROL_FORCE_LRZ_WRITE_DIS = 0x00200000;       // a6xx.xml.h:5316
+inline constexpr uint32_t A7XX_RB_BIN_CONTROL_LRZ_FEEDBACK_ZMODE_MASK__MASK = 0x07000000;   // a6xx.xml.h:5317
+inline constexpr uint32_t A7XX_RB_BIN_CONTROL_LRZ_FEEDBACK_ZMODE_MASK__SHIFT = 24;    // a6xx.xml.h:5318
+
+inline constexpr uint32_t REG_A7XX_RB_RENDER_CNTL = 0x8801;                           // a6xx.xml.h:5363
+inline constexpr uint32_t A7XX_RB_RENDER_CNTL_EARLYVIZOUTEN = 0x00000040;             // a6xx.xml.h:5364
+inline constexpr uint32_t A7XX_RB_RENDER_CNTL_BINNING = 0x00000080;                   // a6xx.xml.h:5365
+inline constexpr uint32_t REG_A7XX_GRAS_SU_RENDER_CNTL = 0x8116;                      // a6xx.xml.h:5382
+inline constexpr uint32_t A7XX_GRAS_SU_RENDER_CNTL_BINNING = 0x00000080;              // a6xx.xml.h:5383
+inline constexpr uint32_t REG_A7XX_RB_UNKNOWN_8812 = 0x8812;                          // a6xx.xml.h:5682  0x3ff = all buffers in sysmem
+inline constexpr uint32_t REG_A7XX_RB_BLIT_CLEAR_MODE = 0x88e4;                       // a6xx.xml.h:6409
+inline constexpr uint32_t A7XX_RB_BLIT_CLEAR_MODE_CLEAR_MODE__MASK = 0x00000001;      // a6xx.xml.h:6410
+inline constexpr uint32_t A7XX_RB_BLIT_CLEAR_MODE_CLEAR_MODE__SHIFT = 0;              // a6xx.xml.h:6411
+inline constexpr uint32_t REG_A7XX_RB_UNKNOWN_8E06 = 0x8e06;                          // a6xx.xml.h:6717  0x02080000 (A730/A740), 0x02082000 (A750)
+inline constexpr uint32_t REG_A7XX_RB_UNKNOWN_8E09 = 0x8e09;                          // a6xx.xml.h:6804  4 in tu6_init_hw
+
+// Per-attachment lossless UBWC & tile mode bits on A7xx (moved out of RB_RENDER_CNTL)
+inline constexpr uint32_t A7XX_RB_MRT_BUF_INFO_LOSSLESSCOMPEN = 0x00000800;           // a6xx.xml.h:5801
+inline constexpr uint32_t REG_A7XX_RB_DEPTH_BUFFER_INFO = 0x8872;                     // a6xx.xml.h:5950
+inline constexpr uint32_t A7XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT__MASK = 0x00000007;  // a6xx.xml.h:5951
+inline constexpr uint32_t A7XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT__SHIFT = 0;          // a6xx.xml.h:5952
+inline constexpr uint32_t A7XX_RB_DEPTH_BUFFER_INFO_TILEMODE__MASK = 0x00000060;      // a6xx.xml.h:5963
+inline constexpr uint32_t A7XX_RB_DEPTH_BUFFER_INFO_TILEMODE__SHIFT = 5;              // a6xx.xml.h:5964
+inline constexpr uint32_t A7XX_RB_DEPTH_BUFFER_INFO_LOSSLESSCOMPEN = 0x00000080;      // a6xx.xml.h:5969
+inline constexpr uint32_t REG_A7XX_RB_STENCIL_INFO = 0x8881;                          // a6xx.xml.h:6079
+inline constexpr uint32_t A7XX_RB_STENCIL_INFO_SEPARATE_STENCIL = 0x00000001;         // a6xx.xml.h:6080
+inline constexpr uint32_t A7XX_RB_STENCIL_INFO_TILEMODE__MASK = 0x0000000c;           // a6xx.xml.h:6082
+inline constexpr uint32_t A7XX_RB_STENCIL_INFO_TILEMODE__SHIFT = 2;                   // a6xx.xml.h:6083
+
+// GRAS / VPC / PC additions & relocations on A7xx
+inline constexpr uint32_t REG_A7XX_GRAS_UNKNOWN_8007 = 0x8007;                        // a6xx.xml.h:4347
+inline constexpr uint32_t REG_A7XX_GRAS_FSR_CONFIG = 0x80f4;                          // a6xx.xml.h:4889
+inline constexpr uint32_t REG_A7XX_GRAS_LRZ_CNTL2 = 0x810b;                           // a6xx.xml.h:5054
+inline constexpr uint32_t REG_A7XX_GRAS_LRZ_DEPTH_BUFFER_INFO = 0x8113;               // a6xx.xml.h:5071
+
+inline constexpr uint32_t REG_A7XX_PC_RASTER_CNTL = 0x9107;                           // a6xx.xml.h:7551  moved from A6XX 0x9980
+inline constexpr uint32_t A7XX_PC_RASTER_CNTL_STREAM__MASK = 0x00000003;              // a6xx.xml.h:7552
+inline constexpr uint32_t A7XX_PC_RASTER_CNTL_STREAM__SHIFT = 0;                      // a6xx.xml.h:7553
+inline constexpr uint32_t A7XX_PC_RASTER_CNTL_DISCARD = 0x00000004;                   // a6xx.xml.h:7558
+inline constexpr uint32_t REG_A7XX_PC_RASTER_CNTL_V2 = 0x9317;                        // a6xx.xml.h:7561
+inline constexpr uint32_t A7XX_PC_RASTER_CNTL_V2_STREAM__MASK = 0x00000003;           // a6xx.xml.h:7562
+inline constexpr uint32_t A7XX_PC_RASTER_CNTL_V2_STREAM__SHIFT = 0;                   // a6xx.xml.h:7563
+inline constexpr uint32_t A7XX_PC_RASTER_CNTL_V2_DISCARD = 0x00000004;                // a6xx.xml.h:7568
+
+inline constexpr uint32_t REG_A7XX_VPC_PRIMITIVE_CNTL_0 = 0x9109;                     // a6xx.xml.h:7108
+inline constexpr uint32_t A7XX_VPC_PRIMITIVE_CNTL_0_PRIMITIVE_RESTART = 0x00000001;   // a6xx.xml.h:7109
+inline constexpr uint32_t A7XX_VPC_PRIMITIVE_CNTL_0_PROVOKING_VTX_LAST = 0x00000002;  // a6xx.xml.h:7110
+inline constexpr uint32_t A7XX_VPC_PRIMITIVE_CNTL_0_D3D_VERTEX_ORDERING = 0x00000004; // a6xx.xml.h:7111
+inline constexpr uint32_t A7XX_VPC_PRIMITIVE_CNTL_0_UNK3 = 0x00000008;                // a6xx.xml.h:7112
+inline constexpr uint32_t REG_A7XX_VPC_MULTIVIEW_MASK = 0x910b;                       // a6xx.xml.h:7138
+inline constexpr uint32_t REG_A7XX_VPC_MULTIVIEW_CNTL = 0x910c;                       // a6xx.xml.h:7141
+inline constexpr uint32_t REG_A7XX_VPC_POLYGON_MODE2 = 0x9307;                        // a6xx.xml.h:7381
+inline constexpr uint32_t A7XX_VPC_POLYGON_MODE2_MODE__MASK = 0x00000003;             // a6xx.xml.h:7382
+inline constexpr uint32_t A7XX_VPC_POLYGON_MODE2_MODE__SHIFT = 0;                     // a6xx.xml.h:7383
+inline constexpr uint32_t REG_A7XX_VPC_ATTR_BUF_SIZE_GMEM = 0x9308;                   // a6xx.xml.h:7390  A750 (gen3 has_gmem_vpc_attr_buf)
+inline constexpr uint32_t REG_A7XX_VPC_ATTR_BUF_BASE_GMEM = 0x9309;                   // a6xx.xml.h:7399  A750
+inline constexpr uint32_t REG_A7XX_PC_POLYGON_MODE = 0x9809;                          // a6xx.xml.h:7532  moved from A6XX 0x9981
+inline constexpr uint32_t A7XX_PC_POLYGON_MODE_MODE__MASK = 0x00000003;               // a6xx.xml.h:7533
+inline constexpr uint32_t A7XX_PC_POLYGON_MODE_MODE__SHIFT = 0;                       // a6xx.xml.h:7534
+inline constexpr uint32_t REG_A7XX_PC_ATTR_BUF_SIZE_GMEM = 0x9b09;                    // a6xx.xml.h:7408  A750
+
+// Relocated HLSQ graphics stage controls & SP 3D registers (all in SP address range, zero 0xb800..0xbfff)
+inline constexpr uint32_t REG_A7XX_HLSQ_VS_CNTL = 0xa827;                             // a6xx.xml.h:10246
+inline constexpr uint32_t REG_A7XX_HLSQ_HS_CNTL = 0xa83f;                             // a6xx.xml.h:10258
+inline constexpr uint32_t REG_A7XX_HLSQ_DS_CNTL = 0xa867;                             // a6xx.xml.h:10270
+inline constexpr uint32_t REG_A7XX_HLSQ_GS_CNTL = 0xa898;                             // a6xx.xml.h:10282
+
+inline constexpr uint32_t REG_A7XX_HLSQ_FS_UNKNOWN_A9AA = 0xa9aa;                     // a6xx.xml.h:10294
+inline constexpr uint32_t REG_A7XX_SP_DITHER_CNTL = 0xa9ac;                           // a6xx.xml.h:10298
+inline constexpr uint32_t REG_A7XX_SP_FSR_CONFIG = 0xa9ad;                            // a6xx.xml.h:10349
+inline constexpr uint32_t REG_A7XX_HLSQ_UNKNOWN_A9AE = 0xa9ae;                        // a6xx.xml.h:10355
+inline constexpr uint32_t A7XX_HLSQ_UNKNOWN_A9AE_SYSVAL_REGS_COUNT__MASK = 0x000000ff;  // a6xx.xml.h:10356
+inline constexpr uint32_t A7XX_HLSQ_UNKNOWN_A9AE_SYSVAL_REGS_COUNT__SHIFT = 0;        // a6xx.xml.h:10357
+inline constexpr uint32_t A7XX_HLSQ_UNKNOWN_A9AE_UNK8 = 0x00000100;                   // a6xx.xml.h:10362
+inline constexpr uint32_t A7XX_HLSQ_UNKNOWN_A9AE_UNK9 = 0x00000200;                   // a6xx.xml.h:10363
+inline constexpr uint32_t REG_A7XX_SP_PS_ALIASED_COMPONENTS_CONTROL = 0xaa02;         // a6xx.xml.h:9372
+inline constexpr uint32_t REG_A7XX_SP_PS_ALIASED_COMPONENTS = 0xaa03;                 // a6xx.xml.h:9376
+inline constexpr uint32_t REG_A7XX_SP_WINDOW_OFFSET = 0xab21;                         // a6xx.xml.h:10113
+
+// A7XX_SP_FS_PREFETCH_CMD (0xa99f + i, DIFFERENT shifts from A6XX; SP_FS_PREFETCH_CNTL_CONSTSLOTID* live in a6xx_render_regs.hpp)
+inline constexpr uint32_t REG_A7XX_SP_FS_PREFETCH = 0xa99f;                           // a6xx.xml.h:9030
+inline constexpr uint32_t A7XX_SP_FS_PREFETCH_CMD_SRC__MASK = 0x0000007f;             // a6xx.xml.h:9033
+inline constexpr uint32_t A7XX_SP_FS_PREFETCH_CMD_SRC__SHIFT = 0;                     // a6xx.xml.h:9034
+inline constexpr uint32_t A7XX_SP_FS_PREFETCH_CMD_SAMP_ID__MASK = 0x00000380;         // a6xx.xml.h:9039  3 bits (A6xx was 4)
+inline constexpr uint32_t A7XX_SP_FS_PREFETCH_CMD_SAMP_ID__SHIFT = 7;                 // a6xx.xml.h:9040
+inline constexpr uint32_t A7XX_SP_FS_PREFETCH_CMD_TEX_ID__MASK = 0x00001c00;          // a6xx.xml.h:9045  3 bits at 10 (A6xx was 5 at 11)
+inline constexpr uint32_t A7XX_SP_FS_PREFETCH_CMD_TEX_ID__SHIFT = 10;                 // a6xx.xml.h:9046
+inline constexpr uint32_t A7XX_SP_FS_PREFETCH_CMD_DST__MASK = 0x0007e000;             // a6xx.xml.h:9051  shift 13 (A6xx was 16)
+inline constexpr uint32_t A7XX_SP_FS_PREFETCH_CMD_DST__SHIFT = 13;                    // a6xx.xml.h:9052
+inline constexpr uint32_t A7XX_SP_FS_PREFETCH_CMD_WRMASK__MASK = 0x00780000;          // a6xx.xml.h:9057  shift 19 (A6xx was 22)
+inline constexpr uint32_t A7XX_SP_FS_PREFETCH_CMD_WRMASK__SHIFT = 19;                 // a6xx.xml.h:9058
+inline constexpr uint32_t A7XX_SP_FS_PREFETCH_CMD_HALF = 0x00800000;                  // a6xx.xml.h:9063  bit 23 (A6xx was 26)
+inline constexpr uint32_t A7XX_SP_FS_PREFETCH_CMD_BINDLESS = 0x02000000;              // a6xx.xml.h:9064  bit 25 (A6xx was 28)
+inline constexpr uint32_t A7XX_SP_FS_PREFETCH_CMD_CMD__MASK = 0x3c000000;             // a6xx.xml.h:9065  4 bits at 26 (A6xx was 3 at 29)
+inline constexpr uint32_t A7XX_SP_FS_PREFETCH_CMD_CMD__SHIFT = 26;                    // a6xx.xml.h:9066
+
+// TPL1 / SP static init registers on A7xx
+inline constexpr uint32_t REG_A7XX_TPL1_BICUBIC_WEIGHTS_TABLE_0 = 0xb608;             // a6xx.xml.h:10179
+inline constexpr uint32_t REG_A7XX_TPL1_BICUBIC_WEIGHTS_TABLE_4 = 0xb60c;             // a6xx.xml.h:10191
+inline constexpr uint32_t REG_A7XX_SP_UNKNOWN_AE06 = 0xae06;                          // a6xx.xml.h:9575
+inline constexpr uint32_t REG_A7XX_SP_UNKNOWN_AE08 = 0xae08;                          // a6xx.xml.h:9578
+inline constexpr uint32_t REG_A7XX_SP_UNKNOWN_AE09 = 0xae09;                          // a6xx.xml.h:9581
+inline constexpr uint32_t REG_A7XX_SP_UNKNOWN_AE0A = 0xae0a;                          // a6xx.xml.h:9584
+inline constexpr uint32_t REG_A7XX_SP_UNKNOWN_AE6A = 0xae6a;                          // a6xx.xml.h:9600
+inline constexpr uint32_t REG_A7XX_SP_UNKNOWN_AE6B = 0xae6b;                          // a6xx.xml.h:9603
+inline constexpr uint32_t REG_A7XX_SP_UNKNOWN_AE6C = 0xae6c;                          // a6xx.xml.h:9606
+inline constexpr uint32_t REG_A7XX_SP_READ_SEL = 0xae6d;                              // a6xx.xml.h:9609
+inline constexpr uint32_t REG_A7XX_SP_UNKNOWN_AE73 = 0xae73;                          // a6xx.xml.h:9645
+
+// --- A7xx 3D sysmem state word helpers (tu_cmd_buffer.cc, tu_shader.cc, tu_pipeline.cc) ----------------------------------
+
+inline constexpr uint32_t kA7xxVpcAttrBufSizeBypass = 131072;                         // not-in-headers: A750 sysmem VPC/PC attr buf size (128 KiB)
+
+constexpr uint32_t a7xxRbCcuCntl(const ChipInfo& c) {
+    return (c.hasGmemFastClear ? 0u : A7XX_RB_CCU_CNTL_GMEM_FAST_CLEAR_DISABLE) |
+           A7XX_RB_CCU_CNTL_CONCURRENT_RESOLVE_MODE(CONCURRENT_RESOLVE_MODE_2) |
+           A7XX_RB_CCU_CNTL_CONCURRENT_UNRESOLVE_MODE(CONCURRENT_UNRESOLVE_MODE_FULL);
+}
+
+constexpr uint32_t a7xxRbCcuCntl2Sysmem(const ChipInfo& c) {
+    const uint32_t colorOffset = c.numCcu * c.sysmemPerCcuDepthCacheSize;
+    return A7XX_RB_CCU_CNTL2_DEPTH_OFFSET_HI(0) |
+           A7XX_RB_CCU_CNTL2_COLOR_OFFSET_HI(colorOffset >> 21) |
+           A7XX_RB_CCU_CNTL2_DEPTH_CACHE_SIZE(CCU_CACHE_SIZE_FULL) |
+           A7XX_RB_CCU_CNTL2_DEPTH_OFFSET(0) |
+           A7XX_RB_CCU_CNTL2_COLOR_CACHE_SIZE(CCU_CACHE_SIZE_FULL) |
+           A7XX_RB_CCU_CNTL2_COLOR_OFFSET(colorOffset & 0x1fffffu);
+}
+
+constexpr bool a7xxHasGmemVpcAttrBuf(const ChipInfo& c) {
+    return isA7xx(c) && c.gen >= 3u;  // A750 (a7xx gen3)
+}
+
+constexpr uint32_t a7xxVpcAttrBufOffsetBypass(const ChipInfo& c) {
+    return c.numCcu * (c.sysmemPerCcuDepthCacheSize + c.sysmemPerCcuColorCacheSize);
+}
+
+constexpr uint32_t a7xxRbUnknown8e06(const ChipInfo& c) {
+    return a7xxHasGmemVpcAttrBuf(c) ? 0x02082000u : 0x02080000u;
+}
+
+constexpr uint32_t a7xxBinControlSysmem(bool lrzFeedback) {
+    return field(uint32_t(RENDERING_PASS), A7XX_RB_BIN_CONTROL_RENDER_MODE__SHIFT, A7XX_RB_BIN_CONTROL_RENDER_MODE__MASK) |
+           field(uint32_t(lrzFeedback ? LRZ_FEEDBACK_EARLY_Z_OR_EARLY_LRZ_LATE_Z : LRZ_FEEDBACK_NONE),
+                 A7XX_RB_BIN_CONTROL_LRZ_FEEDBACK_ZMODE_MASK__SHIFT, A7XX_RB_BIN_CONTROL_LRZ_FEEDBACK_ZMODE_MASK__MASK);
+}
+
+constexpr uint32_t a7xxRbMrtBufInfo(a6xx_format fmt, a6xx_tile_mode tile, a3xx_color_swap swap, bool ubwc = false) {
+    return rbMrtBufInfo(fmt, tile, swap) | (ubwc ? A7XX_RB_MRT_BUF_INFO_LOSSLESSCOMPEN : 0u);
+}
+
+constexpr uint32_t a7xxRbDepthBufferInfo(a6xx_depth_format fmt, a6xx_tile_mode tile = TILE6_LINEAR, bool ubwc = false) {
+    return field(uint32_t(fmt), A7XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT__SHIFT, A7XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT__MASK) |
+           field(uint32_t(tile), A7XX_RB_DEPTH_BUFFER_INFO_TILEMODE__SHIFT, A7XX_RB_DEPTH_BUFFER_INFO_TILEMODE__MASK) |
+           (ubwc ? A7XX_RB_DEPTH_BUFFER_INFO_LOSSLESSCOMPEN : 0u);
+}
+
+constexpr uint32_t a7xxRbStencilInfo(bool separateStencil, a6xx_tile_mode tile = TILE6_LINEAR) {
+    return (separateStencil ? A7XX_RB_STENCIL_INFO_SEPARATE_STENCIL : 0u) |
+           field(uint32_t(tile), A7XX_RB_STENCIL_INFO_TILEMODE__SHIFT, A7XX_RB_STENCIL_INFO_TILEMODE__MASK);
+}
+
+constexpr uint32_t a7xxSpFsPrefetchCntl(uint32_t count, bool ijWriteDisable, bool endOfQuad = false) {
+    return spFsPrefetchCntl(count, ijWriteDisable, endOfQuad) |
+           field(0x1ffu, A6XX_SP_FS_PREFETCH_CNTL_CONSTSLOTID__SHIFT, A6XX_SP_FS_PREFETCH_CNTL_CONSTSLOTID__MASK) |
+           field(0x1ffu, A6XX_SP_FS_PREFETCH_CNTL_CONSTSLOTID4COORD__SHIFT, A6XX_SP_FS_PREFETCH_CNTL_CONSTSLOTID4COORD__MASK);
+}
+
+constexpr uint32_t a7xxSpFsPrefetchCmd(uint32_t src, uint32_t sampId, uint32_t texId, uint32_t dst, uint32_t wrmask,
+                                       bool half, bool bindless, uint32_t cmd) {
+    return field(src, A7XX_SP_FS_PREFETCH_CMD_SRC__SHIFT, A7XX_SP_FS_PREFETCH_CMD_SRC__MASK) |
+           field(sampId, A7XX_SP_FS_PREFETCH_CMD_SAMP_ID__SHIFT, A7XX_SP_FS_PREFETCH_CMD_SAMP_ID__MASK) |
+           field(texId, A7XX_SP_FS_PREFETCH_CMD_TEX_ID__SHIFT, A7XX_SP_FS_PREFETCH_CMD_TEX_ID__MASK) |
+           field(dst, A7XX_SP_FS_PREFETCH_CMD_DST__SHIFT, A7XX_SP_FS_PREFETCH_CMD_DST__MASK) |
+           field(wrmask, A7XX_SP_FS_PREFETCH_CMD_WRMASK__SHIFT, A7XX_SP_FS_PREFETCH_CMD_WRMASK__MASK) |
+           (half ? A7XX_SP_FS_PREFETCH_CMD_HALF : 0u) |
+           (bindless ? A7XX_SP_FS_PREFETCH_CMD_BINDLESS : 0u) |
+           field(cmd, A7XX_SP_FS_PREFETCH_CMD_CMD__SHIFT, A7XX_SP_FS_PREFETCH_CMD_CMD__MASK);
+}
+
+constexpr uint32_t a7xxHlsqUnknownA9ae(uint32_t sysvalRegsCount) {
+    return field(sysvalRegsCount, A7XX_HLSQ_UNKNOWN_A9AE_SYSVAL_REGS_COUNT__SHIFT,
+                 A7XX_HLSQ_UNKNOWN_A9AE_SYSVAL_REGS_COUNT__MASK) |
+           A7XX_HLSQ_UNKNOWN_A9AE_UNK8 | A7XX_HLSQ_UNKNOWN_A9AE_UNK9;
+}
+
+constexpr uint32_t a7xxVpcPolygonMode2(a6xx_polygon_mode mode) {
+    return field(uint32_t(mode), A7XX_VPC_POLYGON_MODE2_MODE__SHIFT, A7XX_VPC_POLYGON_MODE2_MODE__MASK);
+}
+
+constexpr uint32_t a7xxPcPolygonMode(a6xx_polygon_mode mode) {
+    return field(uint32_t(mode), A7XX_PC_POLYGON_MODE_MODE__SHIFT, A7XX_PC_POLYGON_MODE_MODE__MASK);
+}
+
+constexpr uint32_t a7xxPcRasterCntl(uint32_t stream = 0, bool discard = false) {
+    return field(stream, A7XX_PC_RASTER_CNTL_STREAM__SHIFT, A7XX_PC_RASTER_CNTL_STREAM__MASK) |
+           (discard ? A7XX_PC_RASTER_CNTL_DISCARD : 0u);
+}
+
+constexpr uint32_t a7xxRbBlitClearMode(a7xx_blit_clear_mode mode) {
+    return field(uint32_t(mode), A7XX_RB_BLIT_CLEAR_MODE_CLEAR_MODE__SHIFT, A7XX_RB_BLIT_CLEAR_MODE_CLEAR_MODE__MASK);
 }
 
 }  // namespace hakios::metal::a6xx

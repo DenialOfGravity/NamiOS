@@ -4630,3 +4630,125 @@ TEST(a7xx_ir3_compiler_create_and_compile_compute) {
     }
 #endif
 }
+
+// (SYS-77 Stage 3D) Live Mesa 25.0.7 ir3 VS + FS compilation across A730/A740/A750/A620 + FakeGpu sysmem 3D draw validation.
+TEST(a7xx_ir3_live_vs_fs_compile_and_fake_gpu_draw) {
+#ifdef HAKIOS_METAL_MESA
+    struct ChipGuard {
+        const a6xx::ChipInfo& prev;
+        ChipGuard() : prev(a6xx::chip()) {}
+        ~ChipGuard() { a6xx::selectChip(prev); }
+    } guard;
+
+    const std::vector<uint8_t> colorVsBc = bitcodeOf("tri_color_vs");
+    const std::vector<uint8_t> colorFsBc = bitcodeOf("tri_color_fs");
+    const std::vector<uint8_t> attrVsBc = bitcodeOf("tri_attr_vs");
+    const std::vector<uint8_t> texFsBc = bitcodeOf("tri_tex_fs");
+    CHECK(!colorVsBc.empty() && !colorFsBc.empty() && !attrVsBc.empty() && !texFsBc.empty());
+    if (colorVsBc.empty() || colorFsBc.empty() || attrVsBc.empty() || texFsBc.empty()) return;
+
+    const a6xx::ChipInfo* const chips[] = {&a6xx::kChipA730, &a6xx::kChipA740, &a6xx::kChipA750, &a6xx::kChipA620};
+    for (const a6xx::ChipInfo* chipPtr : chips) {
+        auto fakeOwned = std::make_unique<FakeGpu>(*chipPtr);
+        FakeGpu* fake = fakeOwned.get();
+        Gpu gpu(std::move(fakeOwned));
+        CHECK_EQ(a6xx::chip().chipId, chipPtr->chipId);
+
+        // 1. Live ir3 compile + link of VS+FS with interpolated varying (tri_color_vs + tri_color_fs)
+        std::string why;
+        std::shared_ptr<CompiledStage> vs = compileStage(colorVsBc.data(), colorVsBc.size(), &why);
+        if (!vs) std::printf("       %s tri_color_vs failed: %s\n", chipPtr->name, why.c_str());
+        std::shared_ptr<CompiledStage> fs = compileStage(colorFsBc.data(), colorFsBc.size(), &why);
+        if (!fs) std::printf("       %s tri_color_fs failed: %s\n", chipPtr->name, why.c_str());
+        CHECK(vs != nullptr && fs != nullptr);
+        if (!vs || !fs) continue;
+        CHECK(!vs->words.empty() && !fs->words.empty());
+        CHECK_EQ(vs->stage.k.numWords, uint32_t(vs->words.size()));
+        CHECK_EQ(fs->stage.k.numWords, uint32_t(fs->words.size()));
+
+        auto linked = linkProgram(vs, fs, PixelFormat::kRGBA8Unorm, &why);
+        if (!linked) std::printf("       %s link(tri_color) failed: %s\n", chipPtr->name, why.c_str());
+        CHECK(linked != nullptr);
+
+        // 2. Live ir3 compile + link of vertex-attribute VS + sampled-texture FS (tri_attr_vs + tri_tex_fs)
+        std::shared_ptr<CompiledStage> avs = compileStage(attrVsBc.data(), attrVsBc.size(), &why);
+        if (!avs) std::printf("       %s tri_attr_vs failed: %s\n", chipPtr->name, why.c_str());
+        std::shared_ptr<CompiledStage> tfs = compileStage(texFsBc.data(), texFsBc.size(), &why);
+        if (!tfs) std::printf("       %s tri_tex_fs failed: %s\n", chipPtr->name, why.c_str());
+        CHECK(avs != nullptr && tfs != nullptr);
+        if (avs && tfs) {
+            auto tlinked = linkProgram(avs, tfs, PixelFormat::kRGBA8Unorm, &why);
+            if (!tlinked) std::printf("       %s link(tri_attr+tri_tex) failed: %s\n", chipPtr->name, why.c_str());
+            CHECK(tlinked != nullptr);
+        }
+
+        // 3. Encode & execute live-compiled VS+FS sysmem 3D pass through FakeGpu!
+        if (linked) {
+            const uint32_t W = 64, H = 64;
+            TextureDesc td{};
+            td.format = PixelFormat::kRGBA8Unorm;
+            td.width = W;
+            td.height = H;
+            td.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+            auto color = Texture::make(gpu, td, &why);
+            auto tbl = newBuffer(gpu, render::kTableBytes, &why);
+            auto vsBo = newBuffer(gpu, std::max<size_t>(4096, vs->words.size() * 4), &why);
+            auto fsBo = newBuffer(gpu, std::max<size_t>(4096, fs->words.size() * 4), &why);
+            CHECK(color && tbl && vsBo && fsBo);
+            if (color && tbl && vsBo && fsBo) {
+                memcpy(vsBo->contents(), vs->words.data(), vs->words.size() * 4);
+                memcpy(fsBo->contents(), fs->words.data(), fs->words.size() * 4);
+                RenderPass pass{};
+                pass.color0 = color.get();
+                pass.load = LoadAction::kClear;
+                pass.store = StoreAction::kStore;
+                pass.clearColor[0] = 0.0;
+                pass.clearColor[1] = 0.0;
+                pass.clearColor[2] = 1.0;
+                pass.clearColor[3] = 1.0;
+                Draw draw{};
+                draw.primitive = Primitive::kTriangle;
+                draw.vertexCount = 3;
+                draw.instanceCount = 1;
+                draw.viewport = Viewport{0, 0, double(W), double(H), 0, 1};
+                pm4::Stream st;
+                CHECK(render::encode(st, linked->program, pass, draw, Bindings{}, Bindings{},
+                                     vsBo->gpuAddress(), fsBo->gpuAddress(), tbl->gpuAddress(),
+                                     static_cast<uint8_t*>(tbl->contents()), &why));
+                if (!why.empty()) std::printf("       %s live encode failed: %s\n", chipPtr->name, why.c_str());
+
+                // Enforce zero legacy 0xb800..0xbfff HLSQ writes on A7xx
+                if (a6xx::isA7xx(*chipPtr)) {
+                    const auto& words = st.words();
+                    for (size_t i = 0; i < words.size();) {
+                        const pm4::Header h = pm4::decode(words[i]);
+                        CHECK(h.kind != pm4::Header::kBad);
+                        if (h.kind == pm4::Header::kRegisters) {
+                            for (uint32_t j = 0; j < h.count; j++) {
+                                const uint32_t r = h.reg + j;
+                                CHECK(r < 0xb800u || r > 0xbfffu);
+                            }
+                        }
+                        i += 1 + h.count;
+                    }
+                }
+
+                int err = 0;
+                auto cmdBo = gpu.newBo(std::max<size_t>(4096, st.size() * 4), 0, &err);
+                CHECK(cmdBo != nullptr);
+                if (cmdBo) {
+                    memcpy(cmdBo->cpu(), st.words().data(), st.size() * 4);
+                    uint32_t fence = 0;
+                    CHECK_EQ(gpu.submit(0, *cmdBo, 0, uint32_t(st.size()), {}, &fence), 0);
+                    CHECK_EQ(gpu.wait(0, fence, 1000000000), 0);
+                    if (fake->stats().faults != 0) {
+                        std::printf("       %s live VS+FS FakeGpu fault: %s\n", chipPtr->name, fake->stats().lastFault.c_str());
+                    }
+                    CHECK_EQ(fake->stats().faults, 0u);
+                    CHECK_EQ(fake->stats().draws, 1u);
+                }
+            }
+        }
+    }
+#endif
+}

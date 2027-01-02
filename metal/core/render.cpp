@@ -115,6 +115,7 @@ static bool dedupKeeps(uint32_t opcode) {
     case CP_LOAD_STATE6_FRAG: case CP_LOAD_STATE6: case CP_DRAW_INDX_OFFSET: case CP_DRAW_INDIRECT_MULTI: case CP_WAIT_REG_MEM:
     case CP_EVENT_WRITE: case CP_SET_MODE: case CP_SET_VISIBILITY_OVERRIDE: case CP_SET_MARKER: case CP_REG_TO_MEM:
     case CP_COND_REG_EXEC: case CP_REG_WRITE: case CP_SET_SUBDRAW_SIZE:
+    case pm4::kThreadControl: case pm4::kSetAmble:
     case pm4::kMemcpy: case pm4::kWaitMemWrites: case pm4::kWaitForMe:
         return true;
     case CP_SET_DRAW_STATE:
@@ -122,6 +123,10 @@ static bool dedupKeeps(uint32_t opcode) {
     default:
         return false;
     }
+}
+
+static uint32_t hlsqInvalidateCmdReg() {
+    return a6xx::isA7xx(a6xx::chip()) ? a6xx::REG_A7XX_HLSQ_INVALIDATE_CMD : a6xx::REG_A6XX_HLSQ_INVALIDATE_CMD;
 }
 
 // (redfin hm-perf) HM_DRAW_DIRECT (default 1): a draw that goes on in the open sysmem pass is encoded straight onto the
@@ -149,7 +154,7 @@ struct DirectDedup {
     bool hasInv = false, hasSc = false, hasScTl = false, hasScBr = false;
     static bool hold(void* c, uint32_t reg, uint32_t value) {
         DirectDedup* d = static_cast<DirectDedup*>(c);
-        return d->regs->hold(reg, value) && reg != a6xx::REG_A6XX_HLSQ_INVALIDATE_CMD;
+        return d->regs->hold(reg, value) && reg != hlsqInvalidateCmdReg();
     }
     static void packet(void* c, uint32_t opcode) {
         DirectDedup* d = static_cast<DirectDedup*>(c);
@@ -160,8 +165,9 @@ struct DirectDedup {
     }
     static void onRegWrite(void* c, uint32_t reg, uint32_t count, size_t firstValWord) {
         DirectDedup* d = static_cast<DirectDedup*>(c);
-        if (reg <= a6xx::REG_A6XX_HLSQ_INVALIDATE_CMD && a6xx::REG_A6XX_HLSQ_INVALIDATE_CMD < reg + count) {
-            d->inv = uint32_t(firstValWord + (a6xx::REG_A6XX_HLSQ_INVALIDATE_CMD - reg));
+        const uint32_t invReg = hlsqInvalidateCmdReg();
+        if (reg <= invReg && invReg < reg + count) {
+            d->inv = uint32_t(firstValWord + (invReg - reg));
             d->hasInv = true;
         }
         // (GPU-50 B28) Track TL and BR independently so 1-reg dedup updates curTl/curBr accurately
@@ -194,9 +200,10 @@ bool appendDeduped(pm4::Stream& to, const pm4::Stream& from, CommandBuffer::RegS
         pm4::Header h = pm4::decode(w[i]);
         if (h.kind == pm4::Header::kRegisters) {
             uint32_t runStart = 0, runLen = 0;
+            const uint32_t invReg = hlsqInvalidateCmdReg();
             for (uint32_t k = 0; k < h.count; k++) {
                 const uint32_t reg = h.reg + k, value = w[i + 1 + k];
-                const bool same = regs.hold(reg, value) && reg != REG_A6XX_HLSQ_INVALIDATE_CMD;
+                const bool same = regs.hold(reg, value) && reg != invReg;
                 if (!same) {
                     if (runLen == 0) runStart = k;
                     runLen++;
@@ -1620,8 +1627,9 @@ bool cullFindDraws(const pm4::Stream& s, size_t from, PassCullNote* n) {
         const pm4::Header h = pm4::decode(w[i]);
         if (h.kind == pm4::Header::kBad) return false;
         // (ws-hm-int11) the HLSQ_INVALIDATE_CMD write's value word (programConfig's, every draw)
-        if (h.kind == pm4::Header::kRegisters && h.reg <= a6xx::REG_A6XX_HLSQ_INVALIDATE_CMD && a6xx::REG_A6XX_HLSQ_INVALIDATE_CMD < h.reg + h.count) {
-            n->inv = uint32_t(i + 1 + (a6xx::REG_A6XX_HLSQ_INVALIDATE_CMD - h.reg));
+        const uint32_t invReg = hlsqInvalidateCmdReg();
+        if (h.kind == pm4::Header::kRegisters && h.reg <= invReg && invReg < h.reg + h.count) {
+            n->inv = uint32_t(i + 1 + (invReg - h.reg));
             n->hasInv = true;
         }
         // (GPU-33 / GPU-50 B28) screen scissor TL and BR words (tracked independently for 1-reg dedup)
@@ -2138,7 +2146,7 @@ bool CommandBuffer::draw(const Program& program, const RenderPass& passGiven, co
         gmem = open_->gmem;
         dual = open_->dual;
         plan = open_->plan;
-    } else if (options.gmem && gmem_) {
+    } else if (options.gmem && gmem_ && !a6xx::isA7xx(a6xx::chip())) {
         // (redfin memless) HM_MEMLESS: the memoryless attachments the pass at this place did not touch last time (nor
         // this first draw, nor a Clear) are left out of the bins, and a pass that keeps one in them is let past
         // HM_GMEM's tile limit (=2: any pass with one), for the tuner to measure: in tiles a memoryless attachment

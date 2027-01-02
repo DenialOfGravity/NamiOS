@@ -7,14 +7,25 @@ CLT=$TC/CommandLineTools/usr
 XCT=$TC/XcodeDefault.xctoolchain/usr
 LBIN=$TC/lb-bin                       # our wrappers (xcrun, codesign, plutil, nm, strip, ios-cc, ...), from localbuild/bin
 JOBS=${JOBS:-$(nproc)}
-# Builds fetch REF from the local repo, so any local branch builds without a push or a bundle (2026-11-30, INT-01).
-REPO_URL=${REPO_URL:-$HOME/ios27-redfin}
+# Builds fetch REF from the calling worktree/checkout when REPO_URL is unset, falling back to $HOME/ios27-redfin (INT-01, AGT-18).
+_detect_repo_url() {
+	local top
+	if top=$(git rev-parse --show-toplevel 2>/dev/null) &&
+	   { [ -d "$top/xnu/src" ] || [ -f "$top/tools/agent/localbuild/build.sh" ]; }; then
+		printf '%s\n' "$top"
+		return 0
+	fi
+	printf '%s\n' "$HOME/ios27-redfin"
+}
+if [ -z "${REPO_URL:-}" ]; then
+	REPO_URL=$(_detect_repo_url)
+fi
 UNIXNU_URL=https://github.com/UniXNU/UniXNU.git
 UNIXNU_COMMIT=ae687009348296e97e49ce6e925795044f363ce6   # scripts/linux (BSD-2-Clause-Patent), 2026-10-26
 # Apple SDKs from xtool (Xcode .xip extracted by `xtool setup`)
 _PLAT=$HOME/.swiftpm/swift-sdks/darwin.artifactbundle/Developer/Platforms
-IOS_SDK=${IOS_SDK:-$(ls -d "$_PLAT"/iPhoneOS.platform/Developer/SDKs/iPhoneOS[0-9]*.sdk 2>/dev/null | sort -V | tail -1)}
-MAC_SDK=${MAC_SDK:-$(ls -d "$_PLAT"/MacOSX.platform/Developer/SDKs/MacOSX[0-9]*.sdk 2>/dev/null | sort -V | tail -1)}
+IOS_SDK=${IOS_SDK:-$({ ls -d "$_PLAT"/iPhoneOS.platform/Developer/SDKs/iPhoneOS[0-9]*.sdk 2>/dev/null || true; } | sort -V | tail -1)}
+MAC_SDK=${MAC_SDK:-$({ ls -d "$_PLAT"/MacOSX.platform/Developer/SDKs/MacOSX[0-9]*.sdk 2>/dev/null || true; } | sort -V | tail -1)}
 # The clang that has __builtin_xnu_type_* (xnu-8796's kalloc_type needs them): ours, built by `setup llvm`
 XNU_CLANG=${XNU_CLANG:-$TC/llvm/bin/clang}
 # HK-05: ccache across build slots & branch switches (PA_CCACHE=0 disables)

@@ -11,7 +11,7 @@ Every agent, session and the owner share three files in the workspace (PF):
 
   phonelog.py add ACTION [--args S] [--rc N] [--detail S]   journal one action
   phonelog.py log [N] [--task T] [--json]                   the newest N entries (default 20)
-  phonelog.py start TASK [--agent NAME] [--model M] [--effort E] [--force] | end | holder | touch
+  phonelog.py start TASK [--agent NAME] [--model M] [--effort E] [--host-only] [--exclusive [--ttl S]] [--force] | end | holder | touch
                                                             the holder's lease ends after PA_HOLD_LEASE_MIN (20) min
                                                             without pa27 activity: then anyone may pa27 start (journaled)
   phonelog.py approve ACTION NAME [--owner-said WORDS]      allow ACTION (flash-boot) for NAME once: the owner in a terminal,
@@ -323,14 +323,20 @@ def active_sessions():
 
 def cmd_start(a):
     me = f'{a.task}/{a.agent}'
+    if a.host_only and a.exclusive:
+        print('phonelog start: --host-only cannot be combined with --exclusive', file=sys.stderr)
+        sys.exit(2)
     leases = palock.active_leases()
     excl = [v for v in leases.values() if v.get('class') == 'exclusive' and v.get('task') != a.task]
-    if excl and not a.force:
-        b = excl[0]
-        rem = int(max(1, b['expires_at'] - now()))
-        print(f"phone exclusively leased by {b['task']} ({rem}s remaining). Wait, ask the owner, or --force with owner's OK.")
-        sys.exit(1)
-    if excl and a.force:
+    if excl and not a.host_only:
+        if not a.force:
+            b = excl[0]
+            rem = int(max(1, b['expires_at'] - now()))
+            print(
+                f"phone exclusively leased by {b['task']} ({rem}s remaining). "
+                "Wait, pass --host-only for host-only work, ask the owner, or --force with owner's OK."
+            )
+            sys.exit(1)
         with palock.broker_lock():
             cur = palock.atomic_load_json(palock.leases_path(), dict)
             for b in excl:
@@ -340,7 +346,15 @@ def cmd_start(a):
     with palock.broker_lock():
         sess = palock.atomic_load_json(SESSIONS, dict)
         prev_since = sess.get(a.task, {}).get('since', now())
-        sess[a.task] = {'task': a.task, 'agent': a.agent, 'since': prev_since, 'touched': now(), 'exclusive': bool(a.exclusive)}
+        sess[a.task] = {
+            'task': a.task,
+            'agent': a.agent,
+            'since': prev_since,
+            'touched': now(),
+            'exclusive': bool(a.exclusive),
+        }
+        if a.host_only:
+            sess[a.task]['host_only'] = True
         # AGT-05: optional, for stats only (which model / reasoning effort did the work); kept in the journal too.
         sess[a.task].update({k: v for k, v in (('model', a.model.strip()), ('effort', a.effort.strip())) if v})
         palock.atomic_save_json(SESSIONS, sess)
@@ -353,6 +367,8 @@ def cmd_start(a):
             sys.exit(rc)
         save(HOLDER, {'task': a.task, 'agent': a.agent, 'since': prev_since, 'touched': now(), 'exclusive': True})
         detail = f'exclusive lease ({ttl}s)'
+    elif a.host_only:
+        detail = 'host-only session (no phone access)'
     else:
         # Non-blocking concurrent session registration (HK-05): clear any expired legacy holder
         h = load(HOLDER)
@@ -424,7 +440,10 @@ def cmd_holder(a):
         print('phone: idle (no active sessions or exclusive locks; concurrent `pa` ready)')
         return
     if sess:
-        parts = [f"{v['task']}/{v.get('agent', '?')} ({ago(v.get('touched', v['since']))} idle)" for v in sess.values()]
+        parts = [
+            f"{v['task']}/{v.get('agent', '?')}{' [host-only]' if v.get('host_only') else ''} ({ago(v.get('touched', v['since']))} idle)"
+            for v in sess.values()
+        ]
         print('sessions: ' + ', '.join(parts))
     for k, v in st['leases'].items():
         rem = int(max(0, v['expires_at'] - now()))
@@ -828,6 +847,8 @@ def main():
     p = sp.add_parser('start'); p.add_argument('task'); p.add_argument('--agent', default=os.environ.get('PA_AGENT') or getpass.getuser())
     p.add_argument('--model', default=os.environ.get('PA_MODEL', ''), help='optional, for stats (e.g. claude-opus-5-5)')
     p.add_argument('--effort', default=os.environ.get('PA_EFFORT', ''), help='optional, for stats (e.g. high)')
+    p.add_argument('--host-only', action='store_true',
+                   help='register a host-only session without blocking on or modifying an active exclusive phone lease')
     p.add_argument('--exclusive', action='store_true'); p.add_argument('--ttl', type=int, default=600)
     p.add_argument('--force', action='store_true'); p.set_defaults(f=cmd_start)
     p = sp.add_parser('end'); p.add_argument('task', nargs='?', default=''); p.set_defaults(f=cmd_end)

@@ -32,7 +32,7 @@ Kexts have their own tool, `tools/build-device-kexts.py`: see [the kext guide](.
    this repository.
 3. **Toolchain:** `bash tools/agent/localbuild/setup.sh all`. It builds a patched clang, which is the slow part (about 30 to 40 minutes on 16
    threads), Apple's linker, `mig`, `iig`, `ldid` and Rust, without root. For the kernel alone, `setup.sh xnu-tools` is enough.
-4. **Your clone:** builds fetch from `~/ios27-redfin`. If yours is elsewhere, set `REPO_URL=/path/to/clone`.
+4. **Your clone:** when invoked from inside a NamiOS checkout or git worktree, builds automatically fetch from that worktree root; outside a checkout they fall back to `~/ios27-redfin`. Set `REPO_URL=/path/to/clone` to override.
 
 | Folder | What | Change it with |
 |---|---|---|

@@ -100,7 +100,8 @@ These rules bind every agent the same way: Claude, Gemini, Antigravity, Codex an
   or prefix it with `PA_ACTOR=<ID>/<you>`: agent shells do
   not keep `export` between tool calls. Without it actions, checkpoints and learnings are recorded as `local` and nobody can tell
   who did what; `pa27` warns on every such call that changes something. `pa27 start` registers a concurrent session and prints the
-  learnings named in the task's `Learnings` row. Host-only tasks still start this way. Add `--model` and `--effort`
+  learnings named in the task's `Learnings` row. Host-only tasks still start this way (pass `--host-only` so another
+  session's active exclusive phone lease does not block session registration). Add `--model` and `--effort`
   (`--model <your model ID> --effort <level>`) when you know them; they are optional and only feed usage stats.
 - **The phone is shared.** Other sessions may be live (`pa27 holder`). While your temp overrides (`state set|put
   --temp`, `perf on`) are on the phone, keep a lease (`pa27 lease acquire ID --class perf|exclusive`).

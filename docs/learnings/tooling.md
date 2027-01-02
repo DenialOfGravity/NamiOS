@@ -428,3 +428,7 @@ Evidence: r27-sys54-ncm-1 (ACD2BDBD): pa27 merge-check SYS-54 --ref bda054c7 fla
 ### L105 · 2027-01-02 01:10 · AGT-16/antigravity · r27-usr17-1 (BD04A1CD) · observed
 External command wrappers like timeout and setsid execute binaries via execvp(PATH) and completely bypass bash shell functions: defining pa() { .../pa "$@"; } in a script does not intercept 'timeout 25 pa sh', which still invokes ~/bin/pa (the iOS 16 tool) instead of this checkout's pa27. Always pass an explicit PA_BIN path variable (e.g. timeout 25 "$PA_BIN" sh) to external wrappers, and define pa27() rather than pa() for direct calls.
 Evidence: tools/agent/usb-wedge-repro.sh:25,44,92 (before d6ca56d5); tools/tests/test_subsystems_toml.py TestAgentShellScriptsNoBarePa
+
+### L106 · 2027-01-02 01:24 · AGT-18/antigravity · r27-sys80-1 (29523299) · observed
+tools/agent/localbuild/env.sh resolves unset REPO_URL via git rev-parse --show-toplevel when the calling directory is inside a NamiOS checkout/worktree (xnu/src or tools/agent/localbuild/build.sh present), because git fetch against a linked worktree path resolves that worktree's own HEAD rather than main; and pa27 start --host-only registers a host_only session in state/sessions.json without blocking on or modifying another session's exclusive phone lease in state/leases.json.
+Evidence: commit 8670ed5e (branch t3/agt-18-fix-build-sh-worktree-repo_url), verified host-only by tools/agent/test_agt18.py and pre-commit 28-check suite

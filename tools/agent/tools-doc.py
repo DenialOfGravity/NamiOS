@@ -35,6 +35,9 @@ GROUPS = [
     ('Benchmarks and A/B experiments', 'They drive the phone through a fixed script and compare results.', '''
         tools/agent/: redfin-fpsbench.sh bench-pace.py realuse-bench.py replay-bench.py transition-bench.py leg-ab.py
         sleep-ab.py exp-run.py exp-agg.py'''),
+    ('Benchmark for language models', 'Three finished bugs (BENCH-PANIC, BENCH-SLEEP, BENCH-HANG) as tasks for a model in a sandbox without a phone.', '''
+        tools/agent/llmbench/: llmbench.py
+        tools/agent/llmbench/graders/: common.py panic.py sleep.py hang.py'''),
     ('GPU and shaders', '', '''
         tools/agent/: hm-trace.py hm-passes.py rd-summary.py seed_check.py
         tools/agent/prof/: prof.sh prof-an.py mainpass.py frame.py drawcost.py framecap.py repeats.py perfrun.sh

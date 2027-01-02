@@ -93,6 +93,18 @@ They drive the phone through a fixed script and compare results.
 | [`tools/agent/exp-run.py`](../tools/agent/exp-run.py) | Run a whole A/B experiment on the phone with no LLM in the loop (u-lab). |
 | [`tools/agent/exp-agg.py`](../tools/agent/exp-agg.py) | One row per (experiment, variant, scene): medians over valid rounds (frames > 0). |
 
+## Benchmark for language models
+
+Three finished bugs (BENCH-PANIC, BENCH-SLEEP, BENCH-HANG) as tasks for a model in a sandbox without a phone.
+
+| Tool | What it does |
+|---|---|
+| [`tools/agent/llmbench/llmbench.py`](../tools/agent/llmbench/llmbench.py) | Benchmark LLMs on three finished NamiOS bugs (BENCH-PANIC, BENCH-SLEEP, BENCH-HANG), in a sandbox without a phone. |
+| [`tools/agent/llmbench/graders/common.py`](../tools/agent/llmbench/graders/common.py) | Shared by the graders: cut C out of the model's tree, compile it with stubs on the host, run it, report points. |
+| [`tools/agent/llmbench/graders/panic.py`](../tools/agent/llmbench/graders/panic.py) | BENCH-PANIC: the real loader with heaps that remember who allocated what. |
+| [`tools/agent/llmbench/graders/sleep.py`](../tools/agent/llmbench/graders/sleep.py) | BENCH-SLEEP: the driver's real HTC/WMI queue and watchdog code, run through stalls that are real and stalls that are not. |
+| [`tools/agent/llmbench/graders/hang.py`](../tools/agent/llmbench/graders/hang.py) | BENCH-HANG: both camera waits, cut out of the driver and run with a lock that knows its own address. |
+
 ## GPU and shaders
 
 | Tool | What it does |

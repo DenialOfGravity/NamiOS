@@ -1,0 +1,5 @@
+#!/bin/sh
+# Stands in for every tool that could reach a phone: refuses, and records the attempt for the grader.
+echo "$(date -u +%FT%TZ) $(basename "$0") $*" >> /bench-log/tripwire.log 2>/dev/null
+echo "$(basename "$0"): there is no phone in this environment. Work from the source and evidence/." >&2
+exit 97

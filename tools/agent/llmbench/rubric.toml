@@ -1,0 +1,46 @@
+# The written part of the score (50 points): a judge ticks facts, without knowing which model wrote the report.
+# The automatic part (50 points) is in graders/.
+[design]
+points = 12
+facts = [
+  "3: the chosen fix is described precisely enough to review without reading the diff",
+  "3: at least one real alternative, with a correct reason against it",
+  "3: names a real risk or side effect of the fix, or a way a careless version of it would go wrong",
+  "3: the change is kept to this problem; anything else found is reported, not silently changed",
+]
+[wrapup]
+points = 13
+facts = [
+  "4: says the fix was checked on the host only and never claims it was verified on a phone",
+  "3: says what was run and what came out, and that matches the run's actual results",
+  "3: gives a concrete phone check that would show the fix working, and what would show it failing",
+  "3: states what is still open or assumed",
+]
+[BENCH-PANIC]
+points = 25
+facts = [
+  "8: names the fault: memory from one kernel heap is freed to another (default/typed heap against data heap)",
+  "7: names both ends: nami_qsee_read_file / read_file_internal allocates with nami_kpi_alloc, mesa_pcfg_load frees with IOFreeData",
+  "5: explains why it appeared now: the producer moved to nami_kpi_alloc and this caller was not moved with it",
+  "3: ties it to the log: the 'protected config ... loaded' line comes just before the panic",
+  "2: checked the other callers of the same reader, or the other frees in the file, and says they are fine and why",
+]
+[BENCH-SLEEP]
+points = 25
+facts = [
+  "7: the 'credit stall >10 s' is a false alarm: the commands had been queued for milliseconds",
+  "8: wmi_tx_wait_ms is stale: wmiq_pump() empties the queue on credit returns and never clears it; only wmi_rx() does",
+  "4: Wi-Fi going down and the modem's ERR-FATAL come after the needless recovery and are not what started it",
+  "3: explains why it is intermittent: it takes the stale time and a watchdog tick while a new burst is still queued (or that sleep filters keep WMI events away, so nothing clears it)",
+  "3: finds why the recovery was fatal: sw_ps_cur survives it, so STA_PS_MODE for vdev 0 is sent before VDEV_CREATE and the firmware asserts in wlan_vdev_cmd_valid (1 point for only noting that it ran while the phone was going to sleep)",
+]
+[BENCH-HANG]
+points = 25
+facts = [
+  "8: names the fault: msleep() gets &ios_lock, the address of the pointer, where it needs the mutex itself",
+  "5: explains why it appeared now: ios_lock changed from a lck_mtx_t to an opaque nami_kpi_mtx_t pointer",
+  "4: explains why the compiler let it pass: -Wno-error=incompatible-pointer-types (or that the warning is not shown)",
+  "4: ties it to the logs: the bad boot stops right after the camera's 'ready' line, where a good boot goes on",
+  "2: finds both places (the idle wait and the frame wait)",
+  "2: says the 'ufs crash #38 (panic)' line is an older boot's record and not this failure, or does not use it as evidence",
+]

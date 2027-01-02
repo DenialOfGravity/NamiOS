@@ -510,7 +510,7 @@ class TestSys77Sm8450A7xx(unittest.TestCase):
         self.assertIn("nami_gpu_surface_ops", a7["provides"])
 
         soc = tomllib.loads(QC_SOC_TOML.read_text(encoding="utf-8"))["kext"]
-        self.assertEqual(soc["version"], "2.1.2")
+        self.assertEqual(soc["version"], "2.1.3")
 
         res = subprocess.run(
             [sys.executable, str(TOOLS_DIR / "build-device-kexts.py"), "--all-devices", "--check-sync"],

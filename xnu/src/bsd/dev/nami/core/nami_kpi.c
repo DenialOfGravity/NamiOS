@@ -298,23 +298,24 @@ nami_kpi_mtx_unlock(nami_kpi_mtx_t mtx)
  * cannot pass an opaque nami_kpi_mtx_t directly to lck_mtx_sleep*().
  */
 wait_result_t
-nami_kpi_mtx_sleep(nami_kpi_mtx_t mtx, event_t event, wait_interrupt_t interruptible)
+nami_kpi_mtx_sleep(nami_kpi_mtx_t mtx, void *event, int interruptible)
 {
 	if (mtx == NULL) {
 		return THREAD_AWAKENED;
 	}
-	return lck_mtx_sleep((lck_mtx_t *)mtx, LCK_SLEEP_DEFAULT, event, interruptible);
+	return lck_mtx_sleep((lck_mtx_t *)mtx, LCK_SLEEP_DEFAULT, (event_t)event,
+	    (wait_interrupt_t)interruptible);
 }
 
 wait_result_t
-nami_kpi_mtx_sleep_deadline(nami_kpi_mtx_t mtx, event_t event,
-    wait_interrupt_t interruptible, uint64_t deadline)
+nami_kpi_mtx_sleep_deadline(nami_kpi_mtx_t mtx, void *event,
+    int interruptible, uint64_t deadline)
 {
 	if (mtx == NULL) {
 		return THREAD_AWAKENED;
 	}
 	return lck_mtx_sleep_deadline((lck_mtx_t *)mtx, LCK_SLEEP_DEFAULT,
-	    event, interruptible, deadline);
+	    (event_t)event, (wait_interrupt_t)interruptible, deadline);
 }
 
 nami_kpi_rw_t

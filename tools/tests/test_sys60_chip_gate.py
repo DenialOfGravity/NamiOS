@@ -75,12 +75,17 @@ static bool PE_parse_boot_argn(const char *n, void *v, int sz)
 }
 
 /* camera processor */
+static void *nami_kpi_mtx_alloc(const char *name) { (void)name; return (void *)1; }
+static void *sweet_icp_lock;
+static void sweet_icp_register_sysctls(void) {}
 static struct { char status[64]; } icp;
 static int icp_mode = 1;
 static void *icp_boot_thread;
 static const int sweet_icp_isp_ops;
 #define nami_camera_register_isp(o, c) (registered++, 0)
 /* camera */
+static void *sweet_cam_lock, *sweet_cam_common_lock, *sweet_cam_smmu_mtx, *ios_lock;
+static void sweet_cam_register_sysctls(void) {}
 static struct { uint32_t mode; } cm;
 static uint32_t camdev = 1;
 static struct { uint32_t flags; } sweet_cam_ops;
@@ -88,6 +93,8 @@ static struct { uint32_t flags; } sweet_cam_ops;
 #define nami_camera_register_ops(o, c) (registered++, 0)
 static void *cam_thread;
 /* video */
+static void *sv_lock;
+static void sv_register_sysctls(void) {}
 static struct { int owner, win_cb, etag_next; struct { int slot; } np_saved; } sv;
 static bool sv_initialized;
 static int sv_kernel_on = 1;
@@ -123,6 +130,7 @@ static struct nami_mdss_warm_pipes sweet_flip_warm;
 static bool sweet_flip_warm_probed;
 static void sweet_flip_take(void) {}
 static void sweet_flip_give(void) {}
+static void nami_fb_sysctl_register(void) {}
 #define NAMI_IO_MAP_DEVICE 0
 #define NAMI_IO_MAP_PERMANENT 0
 static int maps;

@@ -115,10 +115,10 @@ void            nami_kpi_mtx_free(nami_kpi_mtx_t mtx);
 void            nami_kpi_mtx_lock(nami_kpi_mtx_t mtx);
 bool            nami_kpi_mtx_trylock(nami_kpi_mtx_t mtx);
 void            nami_kpi_mtx_unlock(nami_kpi_mtx_t mtx);
-wait_result_t   nami_kpi_mtx_sleep(nami_kpi_mtx_t mtx, event_t event,
-                    wait_interrupt_t interruptible);
-wait_result_t   nami_kpi_mtx_sleep_deadline(nami_kpi_mtx_t mtx, event_t event,
-                    wait_interrupt_t interruptible, uint64_t deadline);
+wait_result_t   nami_kpi_mtx_sleep(nami_kpi_mtx_t mtx, void *event,
+                    int interruptible);
+wait_result_t   nami_kpi_mtx_sleep_deadline(nami_kpi_mtx_t mtx, void *event,
+                    int interruptible, uint64_t deadline);
 
 nami_kpi_rw_t   nami_kpi_rw_alloc(const char *name);
 void            nami_kpi_rw_free(nami_kpi_rw_t rw);

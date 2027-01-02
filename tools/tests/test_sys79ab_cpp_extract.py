@@ -101,19 +101,19 @@ class TestSys79abCppExtract(unittest.TestCase):
         venus_toml = tomllib.loads(
             (REPO_ROOT / "kexts/soc/qcom/QcomVenus/kext.toml").read_text(encoding="utf-8")
         )
-        self.assertEqual(venus_toml["kext"]["version"], "2.0.0")
+        self.assertEqual(venus_toml["kext"]["version"], "2.0.1")
         self.assertTrue(all(s.endswith(".c") for s in venus_toml["kext"]["sources"]))
 
         cam_toml = tomllib.loads(
             (REPO_ROOT / "kexts/soc/qcom/QcomCamera/kext.toml").read_text(encoding="utf-8")
         )
-        self.assertEqual(cam_toml["kext"]["version"], "2.0.0")
+        self.assertEqual(cam_toml["kext"]["version"], "2.0.1")
         self.assertTrue(all(s.endswith(".c") for s in cam_toml["kext"]["sources"]))
 
         mdss_toml = tomllib.loads(
             (REPO_ROOT / "kexts/soc/qcom/QcomDisplayMDSS/kext.toml").read_text(encoding="utf-8")
         )
-        self.assertEqual(mdss_toml["kext"]["version"], "2.0.6")
+        self.assertEqual(mdss_toml["kext"]["version"], "2.0.7")
         self.assertTrue(all(s.endswith(".c") for s in mdss_toml["kext"]["sources"]))
         self.assertIn("xnu/src/bsd/dev/nami/qcom/nami_mdss_fb.c", mdss_toml["kext"]["sources"])
         self.assertIn("xnu/src/bsd/dev/nami/qcom/nami_mdss_m2scaler.c", mdss_toml["kext"]["sources"])

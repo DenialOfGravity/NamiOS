@@ -785,7 +785,7 @@ class TestSys78ExynosUSB(unittest.TestCase):
 
     def test_manifest_cheetah_10_kexts_and_redfin_isolation(self):
         reg = bdk.load_kext_registry(REPO_ROOT)
-        self.assertEqual(len(reg), 44)
+        self.assertEqual(len(reg), 46)
         self.assertIn("ExynosUSB", reg)
         kd = reg["ExynosUSB"]
         self.assertEqual(kd["class"], "portable")
@@ -798,7 +798,7 @@ class TestSys78ExynosUSB(unittest.TestCase):
 
         _, cheetah_kexts = bdk.resolve_device_kexts("cheetah", repo_root=REPO_ROOT, registry=reg)
         cheetah_names = [k["name"] for k in cheetah_kexts]
-        self.assertEqual(len(cheetah_names), 10)
+        self.assertEqual(len(cheetah_names), 12)
         self.assertIn("ExynosUSB", cheetah_names)
         self.assertNotIn("QcomUSB", cheetah_names)
 
@@ -830,9 +830,9 @@ class TestSys78ExynosUSB(unittest.TestCase):
                 repo_root=REPO_ROOT,
                 jobs=1,
             )
-            self.assertEqual(len(summary["kexts"]), 10)
+            self.assertEqual(len(summary["kexts"]), 12)
             self.assertIsNotNone(summary["prelink_check"])
-            self.assertEqual(summary["prelink_check"]["count"], 10)
+            self.assertEqual(summary["prelink_check"]["count"], 12)
 
             kp = out_dir / "ExynosUSB.kext"
             self.assertTrue(kp.is_file(), f"missing {kp}")

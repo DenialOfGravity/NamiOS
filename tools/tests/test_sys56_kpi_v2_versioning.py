@@ -120,7 +120,7 @@ class TestSys56KpiV2AndVersioning(unittest.TestCase):
         self.assertEqual(export_lines & layer_audit.REMOVED_V1_SYMBOLS, set())
 
         reg = bdk.load_kext_registry(REPO_ROOT)
-        self.assertEqual(len(reg), 44)
+        self.assertEqual(len(reg), 46)
         for name, kd in reg.items():
             self.assertEqual(kd["kpi_abi_version"], 2, name)
             self.assertRegex(kd["version"], r"^2\.\d+\.\d+$", name)
@@ -131,7 +131,7 @@ class TestSys56KpiV2AndVersioning(unittest.TestCase):
 
         # Current repository must pass --check-versions against latest v* tag (v27.3-alpha4 -> 2.0.0)
         res = kv.check_kext_versions(REPO_ROOT)
-        self.assertEqual(res["total"], 44)
+        self.assertEqual(res["total"], 46)
 
     def test_semver_and_abi_validation_rules(self):
         """Part 2: Strict numeric MAJOR.MINOR.PATCH, max 23 chars, no hex suffixes, MAJOR >= kpi_abi_version."""

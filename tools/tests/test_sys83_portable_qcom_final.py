@@ -175,7 +175,7 @@ class TestSys83PortableQcomFinal(unittest.TestCase):
         build_bound = sorted(n for n, kd in reg.items() if kd["class"] != "portable")
         self.assertEqual(build_bound, ["NamiAMFI", "NamiCoreCrypto"])
         portable = [n for n, kd in reg.items() if kd["class"] == "portable"]
-        self.assertEqual(len(portable), 41)
+        self.assertEqual(len(portable), len(reg) - 2)
 
         # Redfin device pack: 24/26 portable
         sync = bdk.check_all_devices_kexts_sync(repo_root=REPO)

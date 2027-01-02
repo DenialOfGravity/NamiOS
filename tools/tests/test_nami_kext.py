@@ -1119,7 +1119,7 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
 
         bdk = _load_module("build_device_kexts", TOOLS_DIR / "build-device-kexts.py")
         reg = bdk.load_kext_registry(REPO_ROOT)
-        self.assertEqual(len(reg), 44, f"expected 44 canonical registry kexts, got {sorted(reg)}")
+        self.assertEqual(len(reg), 46, f"expected 46 canonical registry kexts, got {sorted(reg)}")
         self.assertEqual(
             sorted(k for k, v in reg.items() if v.get("category") == "base"),
             ["NamiAMFI", "NamiCoreCrypto"],
@@ -1138,7 +1138,10 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
         )
         self.assertEqual(
             sorted(k for k, v in reg.items() if v.get("category") == "soc/exynos"),
-            ["ExynosDisplayDECON", "ExynosPCIeDWC", "ExynosSoC", "ExynosSysMMU", "ExynosUSB"],
+            [
+                "ExynosCPUFreq", "ExynosDisplayDECON", "ExynosPCIeDWC",
+                "ExynosSoC", "ExynosSysMMU", "ExynosThermalTMU", "ExynosUSB",
+            ],
         )
         self.assertEqual(
             len([k for k, v in reg.items() if str(v.get("category", "")).startswith("periph/")]),
@@ -1146,9 +1149,9 @@ OSDefineMetaClassAndStructors(NamiTestKextService, IOService);
         )
 
         # Verify all 6 device packs are thin name-only manifests with zero inline [[kext]] blocks
-        expected_devices = {"redfin": 26, "bramble": 24, "barbet": 23, "sunfish": 22, "flame": 18, "cheetah": 10}
+        expected_devices = {"redfin": 26, "bramble": 24, "barbet": 23, "sunfish": 22, "flame": 18, "cheetah": 12}
         sync = bdk.check_all_devices_kexts_sync(repo_root=REPO_ROOT)
-        self.assertEqual(sync["registry_count"], 44)
+        self.assertEqual(sync["registry_count"], 46)
         by_dev = {d["device"]: d for d in sync["devices"]}
         self.assertTrue(set(expected_devices).issubset(by_dev), f"missing expected devices: {set(expected_devices) - set(by_dev)}")
         for dev, count in expected_devices.items():

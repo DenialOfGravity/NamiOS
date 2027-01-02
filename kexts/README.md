@@ -35,6 +35,8 @@ Kexts that other people build and host are listed in [community/](community/READ
 | `ExynosDisplayDECON` | DECON0 / DPP0 / DSIM0 display controller & MIPI DSI host (`!in_tree`, experimental) | – |
 | `ExynosPCIeDWC` | Synopsys DesignWare PCIe Gen3 Root Complex (ELBI + DBI + iATU v2) for BCM4389 Wi-Fi 6E & Modem 5300 (`!in_tree`, experimental) | – |
 | `ExynosUSB` | Synopsys DWC3 USB Ethernet gadget (CDC-ECM/CDC-NCM 1.0, `ue0`, UDP netlog; `!in_tree`, experimental) | – |
+| `ExynosThermalTMU` | GS201 TMU_TOP/TMU_SUB thermal sensors, TRIMINFO 1/2-pt calibration, ACPM TMU ch9 telemetry & cooling policy (`!in_tree`, experimental) | – |
+| `ExynosCPUFreq` | GS201 tri-cluster ACPM DVFS CPU frequency scaling (4× A55 + 2× A78 + 2× X1, `FREQ_REQ`/`FREQ_GET`, FVMAP; `!in_tree`, experimental) | – |
 | **`periph/`: separate chips on the board** | | |
 | `NamiPanelS6E3HC2` | Samsung 90 Hz OLED panel | – |
 | `NamiPanelS6E3HC4` | Samsung 120 Hz LTPO OLED panel (`!in_tree`, experimental) | – |
@@ -62,7 +64,7 @@ they are not tied to Qualcomm. Leaving out or swapping a `periph/` kext does not
 | Pixel 5a (`barbet`) | 15 | experimental, never booted |
 | Pixel 4a (`sunfish`) | 15 | experimental, never booted |
 | Pixel 4 (`flame`) | 11 | experimental, never booted |
-| Pixel 7 Pro (`cheetah`) | 10 | experimental, never booted |
+| Pixel 7 Pro (`cheetah`) | 12 | experimental, never booted |
 
 The other phones have a different panel (`sofef01` or `nt37280`) and STMicro FTM5 touch. **Neither has a kext yet**, which makes
 them good first contributions. Each `kexts.toml` says what it leaves out and why.

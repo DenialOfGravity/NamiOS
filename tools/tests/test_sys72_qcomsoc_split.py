@@ -297,7 +297,7 @@ class TestSys72BuiltKextsResilience(unittest.TestCase):
         self.out_dir = Path(self.tmp.name)
         self.addCleanup(self.tmp.cleanup)
 
-    def test_redfin_25_kexts_imports_resilience_and_dep_masks(self):
+    def test_redfin_26_kexts_imports_resilience_and_dep_masks(self):
         summary = bdk.build_device_kexts(
             "redfin",
             self.out_dir,
@@ -306,8 +306,8 @@ class TestSys72BuiltKextsResilience(unittest.TestCase):
             repo_root=REPO_ROOT,
             verify_sync=True,
         )
-        self.assertEqual(len(summary["kexts"]), 25)
-        self.assertEqual(summary["prelink_check"]["count"], 25)
+        self.assertEqual(len(summary["kexts"]), 26)
+        self.assertEqual(summary["prelink_check"]["count"], 26)
 
         kext_map = {Path(p).stem: Path(p) for p in summary["kexts"]}
         ksyms, _ = nkl.extract_kernel_symbols(self.kernel)

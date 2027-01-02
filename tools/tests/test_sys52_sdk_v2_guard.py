@@ -344,9 +344,9 @@ class TestSys52PortabilityGuards(unittest.TestCase):
                 repo_root=REPO_ROOT,
                 verify_sync=True,
             )
-            self.assertEqual(len(summary["kexts"]), 25)
+            self.assertEqual(len(summary["kexts"]), 26)
             self.assertIsNotNone(summary["prelink_check"])
-            self.assertEqual(summary["prelink_check"]["count"], 25)
+            self.assertEqual(summary["prelink_check"]["count"], 26)
             for ent in summary["kext_entries"]:
                 self.assertRegex(ent["version"], r"^2\.\d+\.\d+$")
                 self.assertEqual(ent["kpi_abi_version"], 2)

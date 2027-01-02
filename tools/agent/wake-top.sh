@@ -1,9 +1,9 @@
 #!/bin/bash
 # wake-top.sh [--kernel BUILD_DIR] [--image-dir IMG_DIR] [--kexts KEXTS_DIR] [--file SAVED] [--irq] [--reset] [--secs N]
 # Symbolised nami.power.wake_top (xnu 1310 kernel_task wakeup profiler) from the phone.
-#   nami.power.wake_prof must be 1 (pa state set nami.power.wake_prof 1 --temp); --reset clears the counts first and,
+#   nami.power.wake_prof must be 1 (pa27 state set nami.power.wake_prof 1 --temp); --reset clears the counts first and,
 #   with --secs N, waits N s before reading (rates per second are shown from the header's "ms").
-#   --file reads a saved `sctl nami.power.wake_top` output instead of the phone (no pa call).
+#   --file reads a saved `sctl nami.power.wake_top` output instead of the phone (no pa27 call).
 #   --irq also prints nami.power.irq_top (INTID counts).
 # Addresses: raw (slid) kernel VAs; the header's "slide" (vm_kernel_slide) is subtracted, then looked up with llvm-nm in
 # BUILD_DIR/kernel.{release,development}.nami.gz plus prelinked drop-in .kext symbols merged via tools/agent/kext_syms.py from
@@ -12,7 +12,8 @@
 set -uo pipefail
 HERE=$(dirname "$(readlink -f "$0")")
 . "$HERE/pf-env.sh"
-pa() { "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/pa" "$@"; }	# pa27 of this checkout
+PA_BIN=${PA_BIN:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/pa}
+pa27() { "$PA_BIN" "$@"; }	# pa27 of this checkout, never ~/bin/pa (iOS 16)
 KDIR= IMGDIR= KEXTS_DIR= FILE= IRQ=0 RESET=0 SECS=0
 while [ $# -gt 0 ]; do
 	case $1 in
@@ -47,11 +48,11 @@ if [ -n "$FILE" ]; then
 	cp "$FILE" "$TMP/top.txt"
 else
 	if [ "$RESET" = 1 ]; then
-		pa sh '/var/local/bin/sctl nami.power.wake_reset 1' >/dev/null
+		pa27 sh '/var/local/bin/sctl nami.power.wake_reset 1' >/dev/null
 		[ "$SECS" -gt 0 ] && sleep "$SECS"
 	fi
-	pa sh '/var/local/bin/sctl nami.power.wake_top' > "$TMP/top.txt" || { echo "pa sh failed"; exit 1; }
-	[ "$IRQ" = 1 ] && pa sh '/var/local/bin/sctl nami.power.irq_top' > "$TMP/irq.txt"
+	pa27 sh '/var/local/bin/sctl nami.power.wake_top' > "$TMP/top.txt" || { echo "pa27 sh failed"; exit 1; }
+	[ "$IRQ" = 1 ] && pa27 sh '/var/local/bin/sctl nami.power.irq_top' > "$TMP/irq.txt"
 fi
 # symbol table (cached beside the other symbolisers' kernels)
 SYMS=$PF/work/syms/$(basename "$KDIR").nm

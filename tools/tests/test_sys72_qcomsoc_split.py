@@ -52,19 +52,25 @@ QCOM_DEVICES = ("redfin", "barbet", "bramble", "sunfish", "flame")
 
 
 def _find_nodrivers_kernel() -> tuple[Path | None, Path | None]:
-    """Find a local NAMI_NO_DRIVERS=1 kernel that exports SYS-72 core/ symbols."""
+    """Find a local NAMI_NO_DRIVERS=1 kernel that exports current core/ symbols."""
     candidates: list[Path] = []
-    env_k = os.environ.get("NAMI_SYS72_KERNEL")
-    if env_k:
-        candidates.append(Path(env_k).expanduser())
+    for var in ("NAMI_SYS72_KERNEL", "NAMI_TEST_KERNEL"):
+        env_k = os.environ.get(var)
+        if env_k:
+            candidates.append(Path(env_k).expanduser())
     home = Path.home()
-    candidates.extend([
-        home / "redfin27-build/work/xnu-nodrivers/build/xnu.obj/kernel.release.nami",
-        home / "redfin27-build/work/xnu-nodrivers/build/xnu.obj/kernel.development.nami",
-        home / "redfin27-build/sys72-kernel.development.nami",
-    ])
-    for d in sorted((home / "ios27-redfin-data/builds/xnu").glob("*-sys72-nodrivers"), reverse=True):
-        candidates.append(d / "kernel.development.nami")
+    xnu_nodrivers = Path(
+        os.environ.get("NAMI_XNU_BUILD_DIR")
+        or (home / "redfin27-build/work/xnu-nodrivers")
+    )
+    for slot in (xnu_nodrivers, home / "redfin27-build/work/xnu-nodrivers-slot-1"):
+        for rel in (
+            "dst/System/Library/Kernels/kernel.release.nami",
+            "dst/System/Library/Kernels/kernel.development.nami",
+            "build/xnu.obj/kernel.release.nami",
+            "build/xnu.obj/kernel.development.nami",
+        ):
+            candidates.append(slot / rel)
     for cand in candidates:
         if not cand.is_file():
             continue
@@ -72,9 +78,12 @@ def _find_nodrivers_kernel() -> tuple[Path | None, Path | None]:
             ksyms, kabi = nkl.extract_kernel_symbols(cand)
         except Exception:
             continue
-        if kabi == 2 and "_nami_rpmb_register" in ksyms and "_nami_blkdev_recovery_level" in ksyms:
-            # Find matching EXPORT_HDRS dir
-            xnu_build = home / "redfin27-build/work/xnu-nodrivers"
+        if (
+            kabi == 2
+            and "_nami_rpmb_register" in ksyms
+            and "_nami_blkdev_recovery_level" in ksyms
+        ):
+            xnu_build = xnu_nodrivers
             if (xnu_build / "build/xnu.obj/EXPORT_HDRS").is_dir():
                 return cand, xnu_build
             return cand, None
@@ -132,7 +141,7 @@ class TestSys72ManifestAndGraphContracts(unittest.TestCase):
     def test_all_six_device_packs_sync_versions_and_headroom(self):
         sync = bdk.check_all_devices_kexts_sync(repo_root=REPO_ROOT)
         self.assertEqual(sync["device_count"], 6)
-        self.assertEqual(sync["registry_count"], 37)
+        self.assertEqual(sync["registry_count"], 39)
         by_dev = {d["device"]: d for d in sync["devices"]}
 
         for dev in QCOM_DEVICES:
@@ -157,7 +166,7 @@ class TestSys72ManifestAndGraphContracts(unittest.TestCase):
 
         # Versions check passes cleanly
         vres = kv.check_kext_versions(REPO_ROOT)
-        self.assertEqual(vres["total"], 37)
+        self.assertEqual(vres["total"], 39)
 
         # core/nami_iface.c tracks nami_rpmb_ops
         iface_c = (CORE_DIR / "nami_iface.c").read_text(encoding="utf-8")

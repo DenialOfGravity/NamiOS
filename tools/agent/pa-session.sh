@@ -1,9 +1,9 @@
 #!/bin/bash
-# pa-session.sh: free-form UI session recorder (called as `pa session ...`; also runs on its own).
+# pa-session.sh: free-form UI session recorder (called as `pa27 session ...`; also runs on its own).
 #
-#   pa session NAME [SECS] [--chunk S] [--shots S] [--pull auto|live|end] [--classes LIST] [--no-analyse]
+#   pa27 session NAME [SECS] [--chunk S] [--shots S] [--pull auto|live|end] [--classes LIST] [--no-analyse]
 #                          [--no-lock] [--min-free-mb N] [--no-rotate]
-#   pa session-stop          stop a running session early (= Ctrl-C in its terminal)
+#   pa27 session-stop          stop a running session early (= Ctrl-C in its terminal)
 #
 # The owner uses the phone freely (taps, swipes, apps) while this records; nothing is injected, the display is not
 # woken or slept, no process is restarted. SECS default 180 (max 900).
@@ -67,7 +67,7 @@ now() { date +%s.%N; }
 hms() { date +%T; }
 [ -n "${PA_SESSION_TEST:-}" ] && source "$PA_SESSION_TEST"	# offline test: local mocks for ssh_to/run/sweettrace
 
-cycle_running && { echo "session: a cycle is using the phone (pa cycle-status)"; exit 1; }
+cycle_running && { echo "session: a cycle is using the phone (pa27 cycle-status)"; exit 1; }
 # pa runs us under palock's perf class, which already holds /tmp/pa-phone.lock (tag legacy-phone) in the parent:
 # a second flock here would refuse against our own parent ("phone is busy"), so only lock when nobody did.
 if [ -n "$lock" ] && [[ ${PA_LOCK_HELD:-} == *legacy-phone* || ${PA_LOCK_HELD:-} == *train:EX* ]]; then lock=; fi
@@ -83,9 +83,9 @@ ssh_to $H "test -x $ST" || { echo "session: no $ST on the phone"; exit 1; }
 # rotate: sweettrace 2 (-s SECS, one kdebug session, files with no gap); else the per-chunk loop
 stver=$(ssh_to $H "$ST -V 2>/dev/null" </dev/null | head -1 | tr -d '\r')
 if [ "$rotate" = auto ]; then case $stver in *rotate*) rotate=yes;; *) rotate=no;; esac; fi
-ssh_to $H "$PT pgrep -x sweettrace" >/dev/null 2>&1 && { echo "session: a sweettrace runs on the phone already (pa trace?)"; exit 1; }
+ssh_to $H "$PT pgrep -x sweettrace" >/dev/null 2>&1 && { echo "session: a sweettrace runs on the phone already (pa27 trace?)"; exit 1; }
 old=$(ssh_to $H "$PT ls /var/tmp/pa-sess-$name 2>/dev/null | $PT grep -c 'swtr\$'" </dev/null | tr -d ' \r')
-[ "${old:-0}" -gt 0 ] && { echo "session: /var/tmp/pa-sess-$name holds $old chunk(s) of an earlier session not pulled yet: pull them (pa get) or use another NAME"; exit 1; }
+[ "${old:-0}" -gt 0 ] && { echo "session: /var/tmp/pa-sess-$name holds $old chunk(s) of an earlier session not pulled yet: pull them (pa27 get) or use another NAME"; exit 1; }
 
 dir=$P/logs/sessions/$name-$(date +%m%d-%H%M%S)
 mkdir -p "$dir/chunks" "$dir/shots"
@@ -230,7 +230,7 @@ if ! grep -q '^CHUNK 1 START' "$dir/chain.log"; then
 fi
 t_start=$(now)
 echo "================================================================"
-log "RECORDING STARTED $(date '+%F %T') (for ${secs}s, until ~$(date -d "@$(( ${t_start%.*} + secs ))" +%T)); use the phone now. Stop early: pa session-stop"
+log "RECORDING STARTED $(date '+%F %T') (for ${secs}s, until ~$(date -d "@$(( ${t_start%.*} + secs ))" +%T)); use the phone now. Stop early: pa27 session-stop"
 echo "================================================================"
 
 # ---- screenshots (background loop) + live pulls (foreground loop)

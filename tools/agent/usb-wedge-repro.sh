@@ -8,7 +8,8 @@
 # Output: $P/logs/usb01/RUN/ (pull files are deleted after their size check; repro.log, state-*.txt, hosterr.txt =
 # the host interface's rx error counters each time one moves).
 set -u
-pa() { "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/pa" "$@"; }	# pa27 of this checkout, never ~/bin/pa (iOS 16)
+PA_BIN=${PA_BIN:-$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/pa}
+pa27() { "$PA_BIN" "$@"; }	# pa27 of this checkout, never ~/bin/pa (iOS 16)
 N=${1:-10}; MB=${2:-30}; STALL_S=${STALL_S:-5}; GIVEUP_S=${GIVEUP_S:-90}
 : "${PA_ACTOR:?export PA_ACTOR=<TASK>/<agent> first}"
 source "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/pf-env.sh"	# P = the project (data) folder, as pa27 uses
@@ -22,12 +23,12 @@ host_stats() {
 	echo "$i rx_err $(cat /sys/class/net/$i/statistics/rx_errors) rx_over $(cat /sys/class/net/$i/statistics/rx_over_errors) rx_drop $(cat /sys/class/net/$i/statistics/rx_dropped) rx_pk $(cat /sys/class/net/$i/statistics/rx_packets)"
 }
 phone_state() {	# $1 = link, $2 = file
-	PA_LINK=$1 timeout 25 pa sh 'sctl nami.usb.state; sctl -a 2>/dev/null | grep -E "sweet_usb_(tx_|stuck|rearms|resets|autore|reattach|wdtx|txbatch|poll_us)"; sctl nami.usb.netlog_stats' >"$2" 2>&1
+	PA_LINK=$1 timeout 25 "$PA_BIN" sh 'sctl nami.usb.state; sctl -a 2>/dev/null | grep -E "sweet_usb_(tx_|stuck|rearms|resets|autore|reattach|wdtx|txbatch|poll_us)"; sctl nami.usb.netlog_stats' >"$2" 2>&1
 }
 
 log "run $RUN: $N x $MB MB from $SRC, stall after ${STALL_S}s without growth, give up after ${GIVEUP_S}s; PMEM=${PMEM:-0}"
 usb_ok || { log "USB link down at start: not running"; exit 1; }
-PA_LINK=usb pa sh "test -s $SRC || dd if=/dev/urandom of=$SRC bs=1048576 count=$MB 2>/dev/null; toybox stat -c %s $SRC" | tail -1 | tee -a "$LOG"
+PA_LINK=usb pa27 sh "test -s $SRC || dd if=/dev/urandom of=$SRC bs=1048576 count=$MB 2>/dev/null; toybox stat -c %s $SRC" | tail -1 | tee -a "$LOG"
 phone_state usb "$OUT/state-start.txt"; log "host: $(host_stats)"
 # host error counters every 0.25 s, a line when one moves: the interface is gone ~1 s after the phone reattaches
 ( prev=; while :; do
@@ -41,7 +42,7 @@ phone_state usb "$OUT/state-start.txt"; log "host: $(host_stats)"
 done ) & spid=$!
 kpid=
 if [ "${PMEM:-0}" = 1 ]; then
-	( while :; do PA_LINK=usb timeout 60 pa klog >/dev/null 2>&1; sleep 5; done ) & kpid=$!
+	( while :; do PA_LINK=usb timeout 60 "$PA_BIN" klog >/dev/null 2>&1; sleep 5; done ) & kpid=$!
 	log "pmem-dump loop pid $kpid"
 fi
 trap 'kill $spid 2>/dev/null; [ -n "$kpid" ] && kill $kpid 2>/dev/null; [ -n "${pid:-}" ] && kill -- -$pid 2>/dev/null; pkill -P $$ 2>/dev/null' EXIT
@@ -51,7 +52,7 @@ for i in $(seq 1 "$N"); do
 	f=$OUT/pull-$i.bin; rm -f "$f" "$f.part"
 	t0=$(date +%s.%N)
 	# own process group: giving up must also end palock's child ssh, or its shared lock blocks `pa27 to-fastboot`
-	PA_LINK=usb setsid "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/pa" get "$SRC" "$REL/pull-$i.bin" >"$OUT/pull-$i.out" 2>&1 & pid=$!
+	PA_LINK=usb setsid "$PA_BIN" get "$SRC" "$REL/pull-$i.bin" >"$OUT/pull-$i.out" 2>&1 & pid=$!
 	last=0; still=0; stall_at=; stalled=0; res=""
 	while kill -0 $pid 2>/dev/null; do
 		sleep 1
@@ -89,7 +90,7 @@ for i in $(seq 1 "$N"); do
 		for w in $(seq 1 60); do usb_ok && break; sleep 1; done
 		if usb_ok; then log "USB back after ${w}s"
 		elif [ "${MANUAL:-0}" = 1 ]; then
-			log "still down: soft reattach over Wi-Fi"; PA_LINK=wifi timeout 40 pa sh 'sctl nami.usb.reattach 1' >>"$LOG" 2>&1
+			log "still down: soft reattach over Wi-Fi"; PA_LINK=wifi timeout 40 "$PA_BIN" sh 'sctl nami.usb.reattach 1' >>"$LOG" 2>&1
 			for w in $(seq 1 40); do usb_ok && break; sleep 1; done; usb_ok && log "USB back after manual reattach" || { log "USB still down: stopping"; break; }
 		else log "USB still down: stopping (MANUAL=1 to reattach over Wi-Fi and go on)"; break; fi
 	fi

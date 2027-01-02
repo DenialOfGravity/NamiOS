@@ -30,10 +30,28 @@ static uint64_t now_ms(void) { return ++clock_ms; }
 static void sleep_ms(uint32_t ms) { clock_ms += ms; }
 static uint32_t rd_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static void put_u32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+enum {
+	NAMI_BIO_IRQ_COUNT     = 1,
+	NAMI_BIO_IRQ_LEVEL     = 2,
+	NAMI_BIO_IRQ_WAIT      = 3,
+	NAMI_BIO_IRQ_WAIT_EDGE = 4,
+};
 static uint32_t irqs;
-static uint32_t nami_fpc_irq_count(void) { return irqs; }
-static int nami_fpc_level(void) { return 0; }
-static int nami_fpc_wait_edge(int ms) { (void)ms; irqs++; return 1; }
+static int64_t
+nami_bio_irq_ctl(uint32_t op, int arg)
+{
+	(void)arg;
+	switch (op) {
+	case NAMI_BIO_IRQ_COUNT: return (int64_t)irqs;
+	case NAMI_BIO_IRQ_LEVEL: return 0;
+	case NAMI_BIO_IRQ_WAIT:
+	case NAMI_BIO_IRQ_WAIT_EDGE:
+		irqs++;
+		return 1;
+	default:
+		return -1;
+	}
+}
 static int fpc_irq_storm(void) { return 0; }
 static uint32_t fail_cmd = 99, status_cmd = 99;
 static int32_t status_val;

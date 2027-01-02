@@ -4,9 +4,12 @@ import json
 import os
 import sys
 
-import pytest
-
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _pytest_compat import ensure_pf_sandbox, pytest, run_module  # noqa: E402
+
+if __name__ == '__main__':
+    ensure_pf_sandbox()
+
 import selftest  # noqa: E402
 
 
@@ -138,3 +141,7 @@ def test_cli_rejects_unknown_subsystem(capsys):
     rc = selftest.main(['--no-klog', 'bogus_subsys'])
     assert rc == 2
     assert 'unknown subsystem' in capsys.readouterr().err
+
+
+if __name__ == '__main__':
+    sys.exit(run_module(globals()))

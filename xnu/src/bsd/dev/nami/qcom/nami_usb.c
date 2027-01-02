@@ -45,6 +45,7 @@ static void sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot);
 #include <pexpert/arm64/nami_board.h>
 #include "nami_fdt.h"
 #include "nami_kpi.h"
+#include "nami_usb_ncm.h"
 static uint64_t usb_dwc3_pa;
 #define QMP_SIZE                0x00003000
 /* DWC3 stream ID in the apps SMMU loaded from NAMI_STREAM_USB_DWC3 */
@@ -1032,9 +1033,90 @@ static vm_offset_t ud_rxb_va;
 static uint64_t ud_rxb_pa;
 static unsigned ud_rx_head;
 static bool ud_rx_ring_active;
+/* SYS-54: CDC-NCM 1.0 support alongside CDC-ECM, controlled by nami.usb.net (default ecm). */
+enum { UD_NET_ECM = 0, UD_NET_NCM = 1 };
+#define UD_NCM_RX_SLOTS 8u
+#define UD_NCM_RX_BUF(i) (0x1000u + NAMI_NCM_NTB_DEFAULT_SIZE * (i))
+#define UD_NCM_RX_SIZE  (0x1000u + NAMI_NCM_NTB_DEFAULT_SIZE * UD_NCM_RX_SLOTS)
+static int ud_net_want = UD_NET_ECM;
+static int ud_net_active = UD_NET_ECM;
+static struct nami_ncm_ctrl_state ud_ncm_ctrl;
+static uint16_t ud_ncm_tx_seq;
+static bool ud_int_speed_pending;
+static uint8_t ud_ep0_out_req;
+static vm_offset_t ud_ncm_rxb_va;
+static uint64_t ud_ncm_rxb_pa;
+static bool ud_ncm_rx_ring_active;
+static uint64_t ud_ncm_rx_ntbs, ud_ncm_rx_bad, ud_ncm_tx_ntbs, ud_ncm_tx_dgrams;
 static uint64_t ud_reattach_count, ud_suspends, ud_resumes;
 static uint32_t ud_last_disc_dsts;
 static const char *ud_last_disc_reason = "none";
+
+static inline bool
+ud_is_ncm(void)
+{
+	return __atomic_load_n(&ud_net_active, __ATOMIC_ACQUIRE) == UD_NET_NCM;
+}
+
+static const char *
+ud_net_mode_str(int mode)
+{
+	return mode == UD_NET_NCM ? "ncm" : "ecm";
+}
+
+static bool
+ud_parse_net_mode(const char *s, int *out)
+{
+	if (strcmp(s, "ecm") == 0 || strcmp(s, "0") == 0) {
+		*out = UD_NET_ECM;
+		return true;
+	}
+	if (strcmp(s, "ncm") == 0 || strcmp(s, "1") == 0) {
+		*out = UD_NET_NCM;
+		return true;
+	}
+	return false;
+}
+
+static void
+ud_latch_net_mode(void)
+{
+	int want = __atomic_load_n(&ud_net_want, __ATOMIC_ACQUIRE);
+	int cur = __atomic_load_n(&ud_net_active, __ATOMIC_ACQUIRE);
+	if (want != cur) {
+		__atomic_store_n(&ud_net_active, want, __ATOMIC_RELEASE);
+		printf("NAMI USB: active net protocol switched %s -> %s\n",
+		    ud_net_mode_str(cur), ud_net_mode_str(want));
+	}
+	uint32_t cap = (ud_rxring && ud_txb_va != 0 && ud_ncm_rxb_va != 0) ?
+	    NAMI_NCM_NTB_DEFAULT_SIZE : UD_FRAME_MAX;
+	ud_ncm_ctrl.ntb_cap = cap;
+	if (ud_ncm_ctrl.ntb_in_max > cap || ud_ncm_ctrl.ntb_in_max < NAMI_NCM_NTB_MIN_SIZE) {
+		ud_ncm_ctrl.ntb_in_max = cap;
+	}
+}
+
+static int
+sysctl_nami_usb_net SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char buf[16];
+	int changed = 0;
+	int cur = __atomic_load_n(&ud_net_want, __ATOMIC_ACQUIRE);
+	strlcpy(buf, ud_net_mode_str(cur), sizeof(buf));
+	int error = nami_kpi_sysctl_io_string(req, buf, sizeof(buf), 0, &changed);
+	if (error || !changed) {
+		return error;
+	}
+	int want = cur;
+	if (!ud_parse_net_mode(buf, &want)) {
+		return EINVAL;
+	}
+	__atomic_store_n(&ud_net_want, want, __ATOMIC_RELEASE);
+	printf("NAMI USB: net %s (active %s; apply with nami.usb.reattach=1)\n",
+	    ud_net_mode_str(want), ud_net_mode_str(__atomic_load_n(&ud_net_active, __ATOMIC_ACQUIRE)));
+	return 0;
+}
 
 static int
 sysctl_sweet_usb_rxring SYSCTL_HANDLER_ARGS
@@ -1155,9 +1237,11 @@ sysctl_sweet_usb_state SYSCTL_HANDLER_ARGS
 		uint32_t hlt = (dsts & DSTS_DEVCTRLHLT) ? 1u : 0u;
 		uint32_t run = (dctl & DCTL_RUN_STOP) ? 1u : 0u;
 		snprintf(buf, sizeof(buf),
-		    "cold=%d cfg=%d alt=%u up=%d tx_busy=%d dsts=0x%08x(spd=%s,lnk=%s,hlt=%u) "
+		    "net=%s(want=%s) cold=%d cfg=%d alt=%u up=%d tx_busy=%d dsts=0x%08x(spd=%s,lnk=%s,hlt=%u) "
 		    "dctl=0x%08x(run=%u) rx=%llu tx=%llu rst=%llu rearm=%llu stuck=%llu "
 		    "susp=%llu res=%llu reatt=%llu last=%s@0x%08x",
+		    ud_net_mode_str(__atomic_load_n(&ud_net_active, __ATOMIC_ACQUIRE)),
+		    ud_net_mode_str(__atomic_load_n(&ud_net_want, __ATOMIC_ACQUIRE)),
 		    ud_cold_boot ? 1 : 0, ud.configured ? 1 : 0, (unsigned)ud.data_alt,
 		    ud.data_up ? 1 : 0, ud.tx_busy ? 1 : 0, dsts, ud_speed_str(spd), ud_lnk_str(lnk), hlt,
 		    dctl, run, ud.rx_frames, ud.tx_frames, ud_resets, ud_rearms, ud_stuck,
@@ -1341,7 +1425,7 @@ ud_string(unsigned idx, uint8_t *out)
 	if (idx >= sizeof(ud_strings) / sizeof(ud_strings[0])) {
 		return 0;
 	}
-	const char *str = ud_strings[idx];
+	const char *str = (idx == 2 && ud_is_ncm()) ? "NamiOS USB Ethernet (NCM)" : ud_strings[idx];
 	uint32_t n = 2;
 	for (; *str && n < 126; str++) {
 		out[n++] = (uint8_t)*str;
@@ -1361,11 +1445,22 @@ static void
 ud_notify_connected(void)
 {
 	uint8_t *n = (uint8_t *)(ud.dma + UD_NOTIFY);
-	n[0] = 0xa1; n[1] = 0x00;       /* NETWORK_CONNECTION */
-	n[2] = 1; n[3] = 0;             /* connected */
-	n[4] = 0; n[5] = 0;             /* interface 0 */
+	n[0] = 0xa1; n[1] = NAMI_CDC_NOTIFY_NETWORK_CONN;       /* NETWORK_CONNECTION */
+	n[2] = 1; n[3] = 0;                                     /* connected */
+	n[4] = 0; n[5] = 0;                                     /* interface 0 */
 	n[6] = 0; n[7] = 0;
+	ud_int_speed_pending = ud_is_ncm();
 	ud_start_trb(EP_INT, UD_TRB_INT, UD_NOTIFY, 8, TRBCTL_NORMAL);
+}
+
+/* CDC-NCM 1.0 §6.3: CONNECTION_SPEED_CHANGE sent right after NETWORK_CONNECTION (needed by Windows UsbNcm). */
+static void
+ud_notify_speed_change(void)
+{
+	uint8_t *n = (uint8_t *)(ud.dma + UD_NOTIFY);
+	uint32_t bps = ud.is_ss ? 4000000000u : 480000000u;
+	nami_ncm_fill_speed_notify(n, bps, bps);
+	ud_start_trb(EP_INT, UD_TRB_INT, UD_NOTIFY, 16, TRBCTL_NORMAL);
 }
 
 /* SET_CONFIGURATION(1): bulk IN/OUT and the interrupt endpoint. */
@@ -1398,9 +1493,10 @@ ud_configure(void)
 	ud_rx_arm();
 	if (ud_cfg_count++ > 0) {
 		ud_rearms++;
-		printf("SWEET USB: ECM endpoints configured again (rearms %llu)\n", ud_rearms);
+		printf("SWEET USB: %s endpoints configured again (rearms %llu)\n",
+		    ud_is_ncm() ? "NCM" : "ECM", ud_rearms);
 	} else {
-		printf("SWEET USB: ECM endpoints configured\n");
+		printf("SWEET USB: %s endpoints configured\n", ud_is_ncm() ? "NCM" : "ECM");
 	}
 }
 
@@ -1446,6 +1542,14 @@ ud_data_down(const char *why, bool link_off)
 	bool was = ud.configured;
 	ud.configured = false;
 	ud.data_up = false;
+	ud_int_speed_pending = false;
+	ud_ep0_out_req = 0;
+	ud_ncm_tx_seq = 0;
+	if (link_off) {
+		/* Bus reset / disconnect / SET_CONFIGURATION / reattach reset negotiated NCM params;
+		 * ud_data_rearm() passes link_off=false so SET_NTB_INPUT_SIZE before alt 1 is preserved. */
+		nami_ncm_ctrl_reset_params(&ud_ncm_ctrl);
+	}
 	unsigned dropped = ud_eps_stop_locked(&ended);
 	nami_kpi_mtx_unlock(ud.lock);
 	dwc_wr(DALEPENA, dwc_rd(DALEPENA) & ~((1u << EP_RX) | (1u << EP_TX) | (1u << EP_INT)));
@@ -1482,14 +1586,24 @@ ud_setup(void)
 
 	printf("SWEET USB: setup %02x %02x %04x %04x len %u\n", type, req, value, index, length);
 	ud.data_in = (type & 0x80) != 0;
-	if ((type & 0x60) == 0x20) {    /* class request (e.g. SET_ETHERNET_PACKET_FILTER) */
-		ok = (length == 0);
+	ud_ep0_out_req = 0;
+	if ((type & 0x60) == 0x20) {    /* class request */
+		if (ud_is_ncm()) {
+			ok = nami_ncm_ctrl_setup(&ud_ncm_ctrl, type, req, value, index, length,
+			    data, &n, &ud_ep0_out_req);
+		} else {
+			ok = (length == 0);
+		}
 	} else if ((type & 0x60) != 0) {
 		ok = false;
 	} else if (req == 6) {          /* GET_DESCRIPTOR */
 		switch (value >> 8) {
 		case 1:
-			if (ud.is_ss) {
+			if (ud_is_ncm()) {
+				const uint8_t *dd = ud.is_ss ? nami_ncm_dev_desc_ss : nami_ncm_dev_desc;
+				memcpy(data, dd, 18);
+				n = 18;
+			} else if (ud.is_ss) {
 				memcpy(data, ud_dev_desc_ss, sizeof(ud_dev_desc_ss));
 				n = sizeof(ud_dev_desc_ss);
 			} else {
@@ -1498,7 +1612,15 @@ ud_setup(void)
 			}
 			break;
 		case 2:
-			if (ud.is_ss) {
+			if (ud_is_ncm()) {
+				if (ud.is_ss) {
+					memcpy(data, nami_ncm_cfg_desc_ss, sizeof(nami_ncm_cfg_desc_ss));
+					n = sizeof(nami_ncm_cfg_desc_ss);
+				} else {
+					memcpy(data, nami_ncm_cfg_desc, sizeof(nami_ncm_cfg_desc));
+					n = sizeof(nami_ncm_cfg_desc);
+				}
+			} else if (ud.is_ss) {
 				memcpy(data, ud_cfg_desc_ss, sizeof(ud_cfg_desc_ss));
 				n = sizeof(ud_cfg_desc_ss);
 			} else {
@@ -1532,7 +1654,11 @@ ud_setup(void)
 	} else if (req == 11) {         /* SET_INTERFACE */
 		if (index == 1) {
 			ud.data_alt = (uint8_t)value;
-			if (value == 1 && ud.configured && ud_recover && (ud.data_up || ud_xact[EP_INT])) {
+			if (value == 0 && ud_is_ncm()) {
+				/* CDC-NCM 1.0 §7.2: alt 0 resets NCM negotiation state before host configures NTB size. */
+				nami_ncm_ctrl_reset_params(&ud_ncm_ctrl);
+				ud_ncm_tx_seq = 0;
+			} else if (value == 1 && ud.configured && ud_recover && (ud.data_up || ud_xact[EP_INT])) {
 				/* 1045: the host reset its toggles (alt 1 again): endpoints from scratch */
 				ud_data_rearm("set interface alt 1 again");
 				ud_link_event(true);
@@ -1574,7 +1700,29 @@ ud_setup(void)
 static void
 ud_rx_arm(void)
 {
-	if (ud_rxring && ud_rxb_va != 0) {
+	if (ud_is_ncm() && ud_rxring && ud_ncm_rxb_va != 0) {
+		for (unsigned i = 0; i < UD_NCM_RX_SLOTS; i++) {
+			volatile uint32_t *t = (volatile uint32_t *)(ud_ncm_rxb_va + 16u * i);
+			uint64_t bpa = ud_ncm_rxb_pa + UD_NCM_RX_BUF(i);
+			t[0] = (uint32_t)bpa;
+			t[1] = (uint32_t)(bpa >> 32);
+			t[2] = NAMI_NCM_NTB_DEFAULT_SIZE;
+			t[3] = TRBCTL_NORMAL | TRB_HWO | TRB_ISP_IMI | TRB_IOC;
+		}
+		volatile uint32_t *lt = (volatile uint32_t *)(ud_ncm_rxb_va + 16u * UD_NCM_RX_SLOTS);
+		lt[0] = (uint32_t)ud_ncm_rxb_pa;
+		lt[1] = (uint32_t)(ud_ncm_rxb_pa >> 32);
+		lt[2] = 0;
+		lt[3] = TRBCTL_LINK | TRB_HWO;
+		nami_kpi_dcache_op(ud_ncm_rxb_pa, 16u * (UD_NCM_RX_SLOTS + 1u), NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
+		ud_rx_head = 0;
+		ud_ncm_rx_ring_active = (ud_epcmd(EP_RX, DEPCMD_STARTTRANSFER,
+		    (uint32_t)(ud_ncm_rxb_pa >> 32), (uint32_t)ud_ncm_rxb_pa, 0) == 0);
+		ud_rx_ring_active = ud_ncm_rx_ring_active;
+		return;
+	}
+	ud_ncm_rx_ring_active = false;
+	if (!ud_is_ncm() && ud_rxring && ud_rxb_va != 0) {
 		for (unsigned i = 0; i < UD_RXB_SLOTS; i++) {
 			volatile uint32_t *t = (volatile uint32_t *)(ud_rxb_va + 16u * i);
 			uint64_t bpa = ud_rxb_pa + UD_RXB_BUF(i);
@@ -1662,37 +1810,85 @@ ud_rx_deliver(const uint8_t *buf, uint32_t len)
 }
 
 static void
+ud_ncm_rx_cb(void *ctx __unused, const uint8_t *dgram, uint32_t dlen)
+{
+	ud_rx_deliver(dgram, dlen);
+}
+
+static void
+ud_ncm_rx_deliver(const uint8_t *buf, uint32_t len)
+{
+	if (len == 0) {
+		return;
+	}
+	int rc = nami_ncm_unpack(buf, len, ud_ncm_rx_cb, NULL);
+	if (rc < 0) {
+		if (ud_ncm_rx_bad++ < 20) {
+			printf("NAMI USB: bad NTB-16 rc=%d len=%u hdr=%02x%02x%02x%02x %02x%02x %02x%02x %02x%02x %02x%02x\n",
+			    rc, len,
+			    len > 0 ? buf[0] : 0, len > 1 ? buf[1] : 0, len > 2 ? buf[2] : 0, len > 3 ? buf[3] : 0,
+			    len > 4 ? buf[4] : 0, len > 5 ? buf[5] : 0, len > 6 ? buf[6] : 0, len > 7 ? buf[7] : 0,
+			    len > 8 ? buf[8] : 0, len > 9 ? buf[9] : 0, len > 10 ? buf[10] : 0, len > 11 ? buf[11] : 0);
+		}
+		return;
+	}
+	ud_ncm_rx_ntbs++;
+}
+
+static void
 ud_rx_done(void)
 {
 	volatile uint32_t *t = (volatile uint32_t *)(ud.dma + UD_TRB_RX);
 	ud_sync(UD_TRB_RX, 16);
 	uint32_t len = UD_FRAME_MAX - (t[2] & 0xffffff);
 	ud_sync(UD_RX, UD_FRAME_MAX);
-	ud_rx_deliver((const uint8_t *)(ud.dma + UD_RX), len);
+	if (ud_is_ncm()) {
+		ud_ncm_rx_deliver((const uint8_t *)(ud.dma + UD_RX), len);
+	} else {
+		ud_rx_deliver((const uint8_t *)(ud.dma + UD_RX), len);
+	}
 	ud_rx_arm();
 }
 
 static void
 ud_rx_ring_drain(void)
 {
+	bool ncm_ring = ud_ncm_rx_ring_active;
+	unsigned slots = ncm_ring ? UD_NCM_RX_SLOTS : UD_RXB_SLOTS;
+	uint32_t slot_sz = ncm_ring ? NAMI_NCM_NTB_DEFAULT_SIZE : UD_FRAME_MAX;
+	vm_offset_t rva = ncm_ring ? ud_ncm_rxb_va : ud_rxb_va;
+	uint64_t rpa = ncm_ring ? ud_ncm_rxb_pa : ud_rxb_pa;
 	unsigned drained = 0;
-	while (drained < UD_RXB_SLOTS) {
+
+	while (drained < slots) {
 		unsigned idx = ud_rx_head;
-		uint64_t tpa = ud_rxb_pa + 16u * idx;
-		volatile uint32_t *t = (volatile uint32_t *)(ud_rxb_va + 16u * idx);
+		uint64_t tpa = rpa + 16u * idx;
+		volatile uint32_t *t = (volatile uint32_t *)(rva + 16u * idx);
 		ud_sync_any(tpa, 16);
 		if (t[3] & TRB_HWO) {
 			break;
 		}
-		uint32_t len = UD_FRAME_MAX - (t[2] & 0xffffff);
-		uint64_t bpa = ud_rxb_pa + UD_RXB_BUF(idx);
-		ud_sync_any(bpa, UD_FRAME_MAX);
-		ud_rx_deliver((const uint8_t *)(ud_rxb_va + UD_RXB_BUF(idx)), len);
+		uint32_t rem = t[2] & 0xffffffu;
+		uint32_t len = rem <= slot_sz ? (slot_sz - rem) : 0u;
+		uint32_t boff = ncm_ring ? UD_NCM_RX_BUF(idx) : UD_RXB_BUF(idx);
+		uint64_t bpa = rpa + boff;
+		uint32_t sync_len = ncm_ring ? ((len + 63u) & ~63u) : slot_sz;
+		if (sync_len > slot_sz) {
+			sync_len = slot_sz;
+		}
+		if (sync_len > 0) {
+			ud_sync_any(bpa, sync_len);
+		}
+		if (ncm_ring) {
+			ud_ncm_rx_deliver((const uint8_t *)(rva + boff), len);
+		} else {
+			ud_rx_deliver((const uint8_t *)(rva + boff), len);
+		}
 		/* Re-arm this slot for the next packet. */
-		t[2] = UD_FRAME_MAX;
+		t[2] = slot_sz;
 		t[3] = TRBCTL_NORMAL | TRB_HWO | TRB_ISP_IMI | TRB_IOC;
 		nami_kpi_dcache_op(tpa, 16, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
-		ud_rx_head = (idx + 1u) % UD_RXB_SLOTS;
+		ud_rx_head = (idx + 1u) % slots;
 		drained++;
 	}
 	if (drained > 0 && ud_xact[EP_RX] && ud.configured) {
@@ -1702,7 +1898,7 @@ ud_rx_ring_drain(void)
 
 /* Copy one queued frame to fr (2 KiB), with the fix-ups below; frees m. 0 = dropped. */
 static uint32_t
-ud_tx_fill(mbuf_t m, uint8_t *fr)
+ud_tx_fill(mbuf_t m, uint8_t *fr, bool ecm_zlp_pad)
 {
 	size_t len = mbuf_pkthdr_len(m);
 	if (len > ETHER_MAX_LEN - ETHER_CRC_LEN) {
@@ -1728,9 +1924,10 @@ ud_tx_fill(mbuf_t m, uint8_t *fr)
 	while (len < 60) {
 		fr[len++] = 0;
 	}
-	/* A frame of a multiple of 512 bytes would need a zero-length
-	 * packet to end it; one pad byte does the same (IP ignores it). */
-	if ((len % 512) == 0) {
+	/* ECM only: a frame of a multiple of 512 bytes would need a zero-length
+	 * packet to end it; one pad byte does the same (IP ignores it). In NCM,
+	 * outer NTB short-packet padding in nami_ncm_tx_finish() handles this. */
+	if (ecm_zlp_pad && (len % 512) == 0) {
 		fr[len++] = 0;
 	}
 	return (uint32_t)len;
@@ -1747,7 +1944,7 @@ ud_tx_kick_batch_locked(unsigned max)
 		mbuf_t m = ud.txq[ud.txq_head];
 		ud.txq_head = (ud.txq_head + 1) % UD_TXQ_MAX;
 		ud.txq_count--;
-		uint32_t len = ud_tx_fill(m, (uint8_t *)(ud_txb_va + UD_TXB_BUF(k)));
+		uint32_t len = ud_tx_fill(m, (uint8_t *)(ud_txb_va + UD_TXB_BUF(k)), true);
 		if (len == 0) {
 			continue;
 		}
@@ -1776,10 +1973,117 @@ ud_tx_kick_batch_locked(unsigned max)
 	}
 }
 
+/* SYS-54: pack 1..N queued Ethernet frames into one NTB-16 and submit a single bulk-IN TRB. ud.lock held. */
+static void
+ud_tx_kick_ncm_locked(void)
+{
+	/* CDC-NCM 1.0 §7.2: never transmit NTBs while data interface is at alt 0 (before SET_NTB_INPUT_SIZE). */
+	if (ud.tx_busy || ud.txq_count == 0 || !ud.configured || ud.data_alt != 1) {
+		return;
+	}
+	uint32_t max_ntb = ud_ncm_ctrl.ntb_in_max;
+	if (max_ntb < NAMI_NCM_NTB_MIN_SIZE) {
+		max_ntb = NAMI_NCM_NTB_MIN_SIZE;
+	}
+	bool use_big = (ud_txb_va != 0 && max_ntb > UD_FRAME_MAX);
+	uint8_t *ntb_buf;
+	uint64_t ntb_pa;
+	vm_offset_t trb_va;
+	uint64_t trb_pa;
+	if (use_big) {
+		if (max_ntb > NAMI_NCM_NTB_DEFAULT_SIZE) {
+			max_ntb = NAMI_NCM_NTB_DEFAULT_SIZE;
+		}
+		ntb_buf = (uint8_t *)(ud_txb_va + UD_TXB_BUF(0));
+		ntb_pa = ud_txb_pa + UD_TXB_BUF(0);
+		trb_va = ud_txb_va;
+		trb_pa = ud_txb_pa;
+	} else {
+		max_ntb = UD_FRAME_MAX;
+		ntb_buf = (uint8_t *)(ud.dma + UD_TX);
+		ntb_pa = ud.dma_pa + UD_TX;
+		trb_va = ud.dma + UD_TRB_TX;
+		trb_pa = ud.dma_pa + UD_TRB_TX;
+	}
+
+	unsigned max_dgrams = (ud_txbatch >= 2) ? (unsigned)ud_txbatch : 1u;
+	if (max_dgrams > NAMI_NCM_TX_MAX_DGRAMS) {
+		max_dgrams = NAMI_NCM_TX_MAX_DGRAMS;
+	}
+
+	struct nami_ncm_tx_builder b;
+	nami_ncm_tx_begin(&b, ntb_buf, max_ntb, ud_ncm_tx_seq);
+
+	while (b.count < max_dgrams && ud.txq_count > 0) {
+		mbuf_t m = ud.txq[ud.txq_head];
+		size_t raw_len = mbuf_pkthdr_len(m);
+		if (raw_len > ud_ncm_ctrl.max_dgram || raw_len > NAMI_NCM_MAX_DATAGRAM) {
+			ud.txq_head = (ud.txq_head + 1) % UD_TXQ_MAX;
+			ud.txq_count--;
+			mbuf_freem(m);
+			ud_tx_drops++;
+			continue;
+		}
+		uint32_t eff_len = (uint32_t)(raw_len < NAMI_NCM_MIN_DATAGRAM ? NAMI_NCM_MIN_DATAGRAM : raw_len);
+		if (!nami_ncm_tx_can_fit(&b, eff_len)) {
+			if (b.count > 0) {
+				break;          /* leave at head for the next NTB */
+			}
+			ud.txq_head = (ud.txq_head + 1) % UD_TXQ_MAX;
+			ud.txq_count--;
+			mbuf_freem(m);
+			ud_tx_drops++;
+			continue;
+		}
+		ud.txq_head = (ud.txq_head + 1) % UD_TXQ_MAX;
+		ud.txq_count--;
+		uint32_t flen = ud_tx_fill(m, nami_ncm_tx_dst(&b), false);
+		if (flen == 0) {
+			continue;
+		}
+		(void)nami_ncm_tx_commit(&b, flen);
+	}
+
+	uint32_t ntb_len = nami_ncm_tx_finish(&b);
+	if (ntb_len == 0) {
+		return;
+	}
+	ud_ncm_tx_seq++;
+
+	volatile uint32_t *t = (volatile uint32_t *)trb_va;
+	t[0] = (uint32_t)ntb_pa;
+	t[1] = (uint32_t)(ntb_pa >> 32);
+	t[2] = ntb_len;
+	t[3] = TRBCTL_NORMAL | TRB_HWO | TRB_LST | TRB_ISP_IMI | TRB_IOC;
+	if (use_big) {
+		nami_kpi_dcache_op(ntb_pa, ntb_len, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
+		nami_kpi_dcache_op(trb_pa, 16u, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
+	} else {
+		ud_sync(UD_TX, ntb_len);
+		ud_sync(UD_TRB_TX, 16u);
+	}
+
+	ud.tx_busy = true;
+	ud.tx_frames += b.count;
+	ud_tx_xfers++;
+	ud_ncm_tx_ntbs++;
+	ud_ncm_tx_dgrams += b.count;
+	ud_tx_trb = trb_va;
+	ud_tx_trb_pa = trb_pa;
+	if (ud_epcmd(EP_TX, DEPCMD_STARTTRANSFER, (uint32_t)(trb_pa >> 32), (uint32_t)trb_pa, 0) != 0) {
+		ud.tx_busy = false;
+		ud_tx_drops += b.count;
+	}
+}
+
 /* Start the next queued frame if the IN endpoint is idle. ud.lock held. */
 static void
 ud_tx_kick_locked(void)
 {
+	if (ud_is_ncm()) {
+		ud_tx_kick_ncm_locked();
+		return;
+	}
 	unsigned batch = (unsigned)ud_txbatch;
 	if (batch >= 2 && ud_txb_va != 0) {
 		if (!ud.tx_busy && ud.txq_count > 0 && ud.configured) {
@@ -1791,7 +2095,7 @@ ud_tx_kick_locked(void)
 		mbuf_t m = ud.txq[ud.txq_head];
 		ud.txq_head = (ud.txq_head + 1) % UD_TXQ_MAX;
 		ud.txq_count--;
-		uint32_t len = ud_tx_fill(m, (uint8_t *)(ud.dma + UD_TX));
+		uint32_t len = ud_tx_fill(m, (uint8_t *)(ud.dma + UD_TX), true);
 		if (len == 0) {
 			continue;
 		}
@@ -1835,9 +2139,9 @@ static const uint8_t nl_host_mac[ETHER_ADDR_LEN] = { 0x02, 0x00, 0x5e, 0x77, 0xe
 
 /* Ethernet + IPv4 + UDP around pl[0..n) into fr; returns the frame length (padded as ud_tx_fill does) */
 static uint32_t
-nl_frame(uint8_t *fr, const char *pl, uint32_t n)
+nl_frame(uint8_t *fr, const char *pl, uint32_t n, bool ecm_zlp_pad)
 {
-	memcpy(fr, nl_host_mac, 6);
+	memcpy(fr, ud_ncm_ctrl.host_mac, 6);
 	memcpy(fr + 6, ud_phone_mac, 6);
 	fr[12] = 0x08;
 	fr[13] = 0x00;
@@ -1867,7 +2171,7 @@ nl_frame(uint8_t *fr, const char *pl, uint32_t n)
 	while (len < 60) {
 		fr[len++] = 0;
 	}
-	if ((len % 512) == 0) {
+	if (ecm_zlp_pad && (len % 512) == 0) {
 		fr[len++] = 0;
 	}
 	return len;
@@ -1950,7 +2254,7 @@ ud_netlog_thread(void *arg __unused, wait_result_t wr __unused)
 				break;
 			}
 			if (on > 0) {
-				uint32_t len = nl_frame((uint8_t *)fr, pl, on);
+				uint32_t len = nl_frame((uint8_t *)fr, pl, on, !ud_is_ncm());
 				mbuf_t m = NULL;
 				if (mbuf_allocpacket(MBUF_DONTWAIT, len, NULL, &m) != 0 || m == NULL) {
 					nl_drops++;
@@ -1986,8 +2290,12 @@ nl_tx_hw_busy(void)
 	if (ud_txb_va != 0 && ud_tx_trb == ud_txb_va) {
 		nami_kpi_dcache_op(ud_txb_pa, 16u * UD_TXB_MAX, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
 		for (unsigned k = 0; k < UD_TXB_MAX; k++) {
-			if (*(volatile uint32_t *)(ud_txb_va + 16u * k + 12) & TRB_HWO) {
+			uint32_t ctl = *(volatile uint32_t *)(ud_txb_va + 16u * k + 12);
+			if (ctl & TRB_HWO) {
 				return true;
+			}
+			if (ctl & TRB_LST) {
+				break;
 			}
 		}
 	}
@@ -2011,7 +2319,17 @@ nl_send_polled(const char *pl, uint32_t n)
 		nami_kpi_delay_us(20);
 	}
 	uint8_t *fr = (uint8_t *)(ud.dma + UD_NL_BUF);
-	uint32_t len = nl_frame(fr, pl, n);
+	uint32_t len;
+	if (ud_is_ncm()) {
+		uint32_t flen = nl_frame(fr + NAMI_NCM_NTH16_LEN, pl, n, false);
+		len = nami_ncm_pack_one(fr, UD_SIZE - UD_NL_BUF, ud_ncm_tx_seq++,
+		    fr + NAMI_NCM_NTH16_LEN, flen);
+		if (len == 0) {
+			return false;
+		}
+	} else {
+		len = nl_frame(fr, pl, n, true);
+	}
 	volatile uint32_t *t = (volatile uint32_t *)(ud.dma + UD_NL_TRB);
 	uint64_t bpa = ud.dma_pa + UD_NL_BUF, tpa = ud.dma_pa + UD_NL_TRB;
 	t[0] = (uint32_t)bpa;
@@ -2170,8 +2488,8 @@ ud_if_output(ifnet_t ifp, mbuf_t m)
 {
 	nami_kpi_mtx_lock(ud.lock);
 	unsigned cap = (ud_txbatch >= 2 && ud_txb_va != 0) ? UD_TXQ_MAX : UD_TXQ;
-	if (ud.txq_count >= cap || !ud.configured) {
-		if (ud.configured) {
+	if (ud.txq_count >= cap || !ud.configured || (ud_is_ncm() && ud.data_alt != 1)) {
+		if (ud.configured && (!ud_is_ncm() || ud.data_alt == 1)) {
 			ud_tx_drops++;
 		}
 		nami_kpi_mtx_unlock(ud.lock);
@@ -2325,6 +2643,7 @@ ud_event(uint32_t ev)
 				ud.data_alt = 0;
 				ud_data_down("bus reset", true);        /* re-enumeration follows; LINK_ON again at alt 1 */
 			}
+			ud_latch_net_mode();
 		} else if (type == 2) { /* connect done */
 			uint32_t speed = dwc_rd(DSTS) & 7;
 			ud.speed = speed;
@@ -2346,6 +2665,7 @@ ud_event(uint32_t ev)
 				ud.data_alt = 0;
 				ud_data_down("disconnect", true);
 			}
+			ud_latch_net_mode();
 		} else if (type == 4) { /* wakeup / resume */
 			uint32_t dsts = dwc_rd(DSTS);
 			ud_resumes++;
@@ -2423,6 +2743,10 @@ ud_event(uint32_t ev)
 	}
 	if (ep == EP_INT && type == 1) {
 		ud_xact[EP_INT] = false;
+		if (ud_int_speed_pending && ud.configured && ud.data_alt == 1) {
+			ud_int_speed_pending = false;
+			ud_notify_speed_change();
+		}
 		return;
 	}
 	if (ep > 1) {
@@ -2441,6 +2765,28 @@ ud_event(uint32_t ev)
 			ud_setup();
 			break;
 		case EP0_DATA:
+			if (!ud.data_in && ud_ep0_out_req != 0) {
+				uint32_t ep0_mps = ud.is_ss ? 512u : 64u;
+				volatile uint32_t *t = (volatile uint32_t *)(ud.dma + UD_TRB_OUT);
+				ud_sync(UD_TRB_OUT, 16);
+				uint32_t rem = t[2] & 0xffffffu;
+				uint32_t got = rem <= ep0_mps ? (ep0_mps - rem) : 0u;
+				ud_sync(UD_DATA, ep0_mps);
+				uint8_t oreq = ud_ep0_out_req;
+				ud_ep0_out_req = 0;
+				if (!nami_ncm_ctrl_out_complete(&ud_ncm_ctrl, oreq,
+				    (const uint8_t *)(ud.dma + UD_DATA), got)) {
+					ud_stall();
+					break;
+				}
+				if (oreq == NAMI_NCM_REQ_SET_NTB_INPUT_SIZE) {
+					printf("NAMI USB: NCM SET_NTB_INPUT_SIZE %u (cap %u)\n",
+					    ud_ncm_ctrl.ntb_in_max, ud_ncm_ctrl.ntb_cap);
+				} else if (oreq == NAMI_NCM_REQ_SET_MAX_DGRAM_SIZE) {
+					printf("NAMI USB: NCM SET_MAX_DATAGRAM_SIZE %u\n",
+					    ud_ncm_ctrl.max_dgram);
+				}
+			}
 			ud.state = EP0_WAIT_STATUS3;
 			break;
 		case EP0_STATUS:
@@ -2479,6 +2825,7 @@ ud_soft_reattach(int mode)
 
 	ud.data_alt = 0;
 	ud_data_down("reattach", true);
+	ud_latch_net_mode();
 
 	dwc_wr(DCTL, dwc_rd(DCTL) & ~DCTL_RUN_STOP);
 	for (i = 0; i < 500 && !(dwc_rd(DSTS) & DSTS_DEVCTRLHLT); i++) {
@@ -3873,10 +4220,34 @@ sweet_usb_gadget_start(vm_offset_t dwc, bool cold_boot)
 				nami_kpi_kmem_free(rva, UD_RXB_SIZE);
 			}
 		}
+		vm_offset_t nrva = 0;
+		if (nami_kpi_alloc_contig(&nrva, UD_NCM_RX_SIZE, PAGE_MASK, 0,
+		    NAMI_CONTIG_DATA | NAMI_CONTIG_ZERO) == KERN_SUCCESS) {
+			uint64_t nrpa = nami_kpi_kvtophys(nrva);
+			if (nrpa) {
+				/* Flush zeroed RX DMA pages once so no dirty CPU cache lines remain. */
+				nami_kpi_dcache_op(nrpa, UD_NCM_RX_SIZE, NAMI_DCACHE_FLUSH | NAMI_DCACHE_PHYS);
+				ud_ncm_rxb_pa = nrpa;
+				ud_ncm_rxb_va = nrva;
+			} else {
+				nami_kpi_kmem_free(nrva, UD_NCM_RX_SIZE);
+			}
+		}
 	}
+	char net_arg[16] = { 0 };
+	int boot_net = UD_NET_ECM;
+	if ((PE_parse_boot_arg_str("nami.usb.net", net_arg, sizeof(net_arg)) ||
+	    PE_parse_boot_arg_str("namiusbnet", net_arg, sizeof(net_arg))) &&
+	    ud_parse_net_mode(net_arg, &boot_net)) {
+		__atomic_store_n(&ud_net_want, boot_net, __ATOMIC_RELEASE);
+		__atomic_store_n(&ud_net_active, boot_net, __ATOMIC_RELEASE);
+	}
+	uint32_t ncm_cap = (ud_txb_va != 0 && ud_ncm_rxb_va != 0) ? NAMI_NCM_NTB_DEFAULT_SIZE : UD_FRAME_MAX;
+	nami_ncm_ctrl_init(&ud_ncm_ctrl, ncm_cap, nl_host_mac);
 	ud_txbatch = (txb >= 2 && txb <= UD_TXB_MAX && ud_txb_va) ? txb : 0;
 	ud_poll_us = (pollus >= 50 && pollus <= 1000) ? pollus : 0;
-	printf("SWEET USB: fast path: txbatch %d (0x%llx) rxring %d (%s at 0x%llx) poll_us %d; recover %d\n",
+	printf("SWEET USB: fast path: net %s (ncm_cap %u, ncm_rx %s) txbatch %d (0x%llx) rxring %d (%s at 0x%llx) poll_us %d; recover %d\n",
+	    ud_net_mode_str(ud_net_active), ncm_cap, ud_ncm_rxb_va ? "ok" : "fallback",
 	    ud_txbatch, ud_txb_pa, ud_rxring, ud_rxb_va ? "ok" : "none", ud_rxb_pa, ud_poll_us, ud_recover);
 	ud_if_create();
 	if (ud_smmu_setup(ud.dma_pa) != 0) {
@@ -4073,6 +4444,17 @@ ud_register_sysctls(void)
 	(void)nami_kpi_sysctl_add_proc("usb", "netlog_stats", NAMI_SYSCTL_RD, "A",
 	    NULL, 0, sysctl_sweet_netlog_stats,
 	    "redfin 1313: netlog counters");
+	(void)nami_kpi_sysctl_add_proc("usb", "net", NAMI_SYSCTL_RW, "A",
+	    NULL, 0, sysctl_nami_usb_net,
+	    "SYS-54: USB Ethernet gadget protocol (ecm default, ncm for driverless Windows/macOS/Linux; apply with nami.usb.reattach=1)");
+	(void)nami_kpi_sysctl_add_quad("usb", "ncm_rx_ntbs", NAMI_SYSCTL_RD, (int64_t *)&ud_ncm_rx_ntbs,
+	    "SYS-54: valid CDC-NCM NTB-16 blocks received");
+	(void)nami_kpi_sysctl_add_quad("usb", "ncm_rx_bad", NAMI_SYSCTL_RD, (int64_t *)&ud_ncm_rx_bad,
+	    "SYS-54: malformed CDC-NCM NTB-16 blocks rejected");
+	(void)nami_kpi_sysctl_add_quad("usb", "ncm_tx_ntbs", NAMI_SYSCTL_RD, (int64_t *)&ud_ncm_tx_ntbs,
+	    "SYS-54: CDC-NCM NTB-16 blocks transmitted");
+	(void)nami_kpi_sysctl_add_quad("usb", "ncm_tx_dgrams", NAMI_SYSCTL_RD, (int64_t *)&ud_ncm_tx_dgrams,
+	    "SYS-54: Ethernet datagrams packed into CDC-NCM TX NTB-16 blocks");
 	(void)nami_kpi_sysctl_add_proc("usb", "reboot_sync_ms", NAMI_SYSCTL_RW, "I",
 	    &sweet_reboot_sync_ms, UD_RANGE(0, 30000), sysctl_ud_bounded_int,
 	    "SYS-12: timeout (ms) for SWEET CMD sync/reboot before forcing PSCI reset (default 5000, 0 = skip sync)");

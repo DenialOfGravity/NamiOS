@@ -9,12 +9,15 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 AGENT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = AGENT_DIR.parent.parent
 if str(AGENT_DIR) not in sys.path:
     sys.path.insert(0, str(AGENT_DIR))
+
+from _pytest_compat import ensure_pf_sandbox, pytest, run_module  # noqa: E402
+
+if __name__ == '__main__':
+    ensure_pf_sandbox()
 
 import kext_cycle  # noqa: E402
 
@@ -301,3 +304,7 @@ def test_cleanup_prune_builds_skips_booted_and_flashed(tmp_path: Path, monkeypat
     assert flashed_dir.is_dir()
     assert uuid_dir.is_dir()
     assert other_task.is_dir()
+
+
+if __name__ == '__main__':
+    sys.exit(run_module(globals()))

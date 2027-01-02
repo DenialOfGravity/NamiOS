@@ -83,8 +83,8 @@ class TestSys61Contracts(unittest.TestCase):
             portable,
             sorted([
                 "QcomSM7150Profile", "QcomSM8150Profile", "QcomSM7250Profile",
-                "QcomSM8250Profile", "QcomSM8350Profile",
-                "QcomPCIeDWC", "QcomMHI",
+                "QcomSM8250Profile", "QcomSM8350Profile", "QcomSM8450Profile",
+                "QcomAdrenoA7xx", "QcomPCIeDWC", "QcomMHI",
                 "QcomSMMU", "QcomThermal", "QcomQSEE",
                 "ExynosSoC", "ExynosDisplayDECON",
                 "NamiPanelS6E3HC2", "NamiPanelS6E3HC4",

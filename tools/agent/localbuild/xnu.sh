@@ -68,14 +68,16 @@ apple() {	# project -> $SRC/<project>-<tag> (reuse read-only cache in ~/redfin-b
 	echo "$d"
 }
 
-# The private kernel overlay (PRIVATE/camera, never in git): patches applied on top of the public kernel when the
-# folder exists; XNU_PRIVATE_OVERLAY= (empty) builds the public kernel only. Recorded in BUILD.txt.
-# HK-05: snapshot clean git state from private/camera (XNU_CAMERA_REF, default HEAD) so WIP edits never leak across tasks.
+# Optional private kernel overlay (never in git): explicit opt-in only via XNU_PRIVATE_OVERLAY=<dir>.
+# Defaults to empty since SYS-30/SYS-75 (base XNU is driverless and camera lives in QcomCamera.kext, so
+# auto-applying legacy $P/private/camera/kernel/series patches against removed in-tree camera paths breaks builds).
+# When a caller explicitly opts into $P/private/camera/kernel/series and private/camera/.git exists, snapshot clean
+# git state (XNU_CAMERA_REF, default HEAD) so WIP edits never leak across tasks. Recorded in BUILD.txt.
 . "$(dirname "$(readlink -f "$0")")/../pf-env.sh"
 DEFAULT_CAM_SERIES=$P/private/camera/kernel/series
-OVERLAY=${XNU_PRIVATE_OVERLAY-$DEFAULT_CAM_SERIES}
+OVERLAY=${XNU_PRIVATE_OVERLAY:-}
 CAM_META=""
-if [ "$OVERLAY" = "$DEFAULT_CAM_SERIES" ] && [ -d "$P/private/camera/.git" ]; then
+if [ -n "$OVERLAY" ] && [ "$OVERLAY" = "$DEFAULT_CAM_SERIES" ] && [ -d "$P/private/camera/.git" ]; then
 	CREF=${XNU_CAMERA_REF:-HEAD}
 	CSHA=$(git -C "$P/private/camera" rev-parse --verify "$CREF" 2>/dev/null) || die "bad XNU_CAMERA_REF $CREF"
 	rm -rf "$X/cam-ovl"; mkdir -p "$X/cam-ovl"

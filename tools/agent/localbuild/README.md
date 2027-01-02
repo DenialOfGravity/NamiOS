@@ -58,6 +58,7 @@ A first build takes a few minutes. After that only changed files are compiled, u
 | `XNU_KEEP_GOING=0` | Stop at the first error |
 | `JOBS=N` | Number of parallel compilers. Use fewer if memory is short |
 | `PA_CCACHE=0` | Do not use the compiler cache |
+| `XNU_PRIVATE_OVERLAY` | Optional directory of out-of-git `.patch` files to apply on top of base XNU (defaults to empty; explicit opt-in only) |
 | `PA_DISK_WARN_GB` / `PA_DISK_MIN_GB` | Host disk free-space thresholds on `/mnt/c` (defaults `30` / `12` GiB; warns below warn, refuses below min to prevent WSL `ext4.vhdx` exhaustion; override path via `PA_HOST_DISK_PATH`, bypass via `PA_IGNORE_DISK_LOW=1`) |
 
 Two base kernels can build at the same time in `flock`-locked slots (`work/xnu-nodrivers` as slot 0 and
@@ -74,7 +75,7 @@ Each build gets a folder `builds/<TARGET>/<REF>-<commit>/`:
 | `SHA256SUMS` | Checksums of the results |
 | `errors.txt`, `errors-context.txt`, `tail.txt` | Kernel only, after a failure: the compiler errors, the same with context, and the end of the log |
 | `COMPILER.txt`, `KLOG_PA.txt` | Kernel only: compiler and flags, and where the kernel log lies in memory |
-| `PRIVATE-OVERLAY.txt` | Kernel only: private patches applied on top; `none` in a normal clone |
+| `PRIVATE-OVERLAY.txt` | Kernel only: private patches applied on top when opted in via `XNU_PRIVATE_OVERLAY`; `none` by default |
 
 Try a kernel in QEMU before you put it on a phone: `python3 tools/qemu-smoke.py --kernel FILE` (base kernel only).
 

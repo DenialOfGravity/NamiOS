@@ -44,7 +44,7 @@ _check_host_disk_space
 if [ "$T" = xnu-tree ]; then
 	REF=${2:-main}; [ -n "${XNU_TREE_URL:-}" ] && REPO_URL=$XNU_TREE_URL
 fi
-case $REF in cam:*@*) export XNU_CAMERA_REF=${REF#cam:}; XNU_CAMERA_REF=${XNU_CAMERA_REF%%@*}; REF=${REF#*@};; esac
+case $REF in cam:*@*) export XNU_CAMERA_REF=${REF#cam:}; XNU_CAMERA_REF=${XNU_CAMERA_REF%%@*}; export XNU_PRIVATE_OVERLAY="${XNU_PRIVATE_OVERLAY-$P/private/camera/kernel/series}"; REF=${REF#*@};; esac
 MIRROR=$SRC/ios27-redfin.git
 SLOT_TAG=$T
 

@@ -1259,6 +1259,12 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
         ('mac-address-wifi0', bytes([0x02, 0x50, 0x49, 0x58, 0x45, 0x4c])),
         ('mac-address-bluetooth0', bytes([0x02, 0x50, 0x49, 0x58, 0x45, 0x4d])),
         ('mac-address-ethernet0', bytes([0x02, 0x50, 0x49, 0x58, 0x45, 0x4e])),
+        # USR-17: iBoot normally provides /chosen/syscfg-v2-data (SysCfg v2
+        # header, magic 0x53436667 LE, 0 entries). Without it, MobileGestalt's
+        # copySyscfgDictionary() blocks 5 s waiting for
+        # AppleDiagnosticDataAccessReadOnly on first SysCfg lookup (stalling
+        # CoreBrightness/backboardd past chronod's 5 s query_displays deadline).
+        ('syscfg-v2-data', struct.pack('<6I', 0x53436667, 0x18, 0x18, 0x00020000, 0, 0)),
         # Panic region size (with /pram below): XNU's SavePanicInfo spins forever
         # without one, so panics printed no backtrace.
         ('embedded-panic-log-size', u32(PANIC_LOG_SIZE)),

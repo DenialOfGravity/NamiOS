@@ -333,10 +333,15 @@ sweet_ui_appmain_task_locked(task_t task, const char *why, bool sweep)
 	const char *name = bp != NULL ? proc_name_address((struct proc *)bp) : "?";
 	int role = task->effective_policy.tep_role;
 	bool is_sb = bp != NULL && strncmp(name, "SpringBoard", sizeof("SpringBoard")) == 0;
+	bool is_bb = bp != NULL && strncmp(name, "backboardd", sizeof("backboardd")) == 0;
 	bool is_inputui = bp != NULL && strncmp(name, "InputUI", sizeof("InputUI")) == 0;
 	bool is_fg_app = task->active && bp != NULL &&
 	    (is_sb || (role == TASK_FOREGROUND_APPLICATION && !sweet_ui_is_non_app_fg(name)));
-	sweet_clpc_task_fg(task, is_fg_app, is_sb ? 1 : 0);
+	if (is_bb) {
+		sweet_clpc_task_fg(task, task->active, 2);
+	} else {
+		sweet_clpc_task_fg(task, is_fg_app, is_sb ? 1 : 0);
+	}
 	int mode = os_atomic_load(&sweet_ui_bigcore, relaxed);
 	int ppin = __atomic_load_n(&sweet_edge_p_pin, __ATOMIC_RELAXED);
 	bool ppin_am = (ppin & 4) != 0;

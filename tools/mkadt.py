@@ -6,7 +6,8 @@ Target identity is iPhone 11 Pro (iPhone12,3 / D421AP, A13 t8030), matching the 
 xiaomi,sweet / google,flame compat strings are kept for NamiPlatformExpert matching.
 Usage:  mkadt.py OUT.adt [--device NAME] [--adt D421AP.adt] [--dump] [--qemu] [--highmem]
                  [--camera|--no-camera] [--flash|--no-flash] [--backlight|--no-backlight]
-                 [--gamut [P3|sRGB]] [--mesa|--no-mesa] [--haptics|--no-haptics] [--pixel5-buttons [SPEC]]
+                 [--gamut [P3|sRGB]] [--mesa|--no-mesa] [--nfc|--no-nfc] [--haptics|--no-haptics]
+                 [--pixel5-buttons [SPEC]]
 """
 import hashlib, os, re, struct, subprocess, sys, tomllib
 from pathlib import Path
@@ -274,6 +275,51 @@ def mesa_node(ph, mesa_type=2):
         ('power-on-1v8-3v0-delay', u32(3)),
         ('power-off-3v0-1v8-delay', u32(4)),
     ])
+
+
+# SYS-06: IODeviceTree:/arm-io/stockholm, plain-property MobileGestalt node only.
+# NFProductSupportsNFCReader() -> MGGetBoolAnswer(@"nfc") walks IODeviceTree exclusively for a
+# "stockholm" node with property "supports-nfc-reader-mode" (0-byte empty property); without it,
+# both background tag reading and foreground CoreNFC reader sessions stay disabled.
+# Intentionally omits nfcWithRadio, compatible, device_type, reg, interrupts, and function-*:
+# NFProductHasNFCRadio() falls back to IOService "stockholm" (published dynamically by NamiNFC.cpp
+# only when nami.input.nfc_p1=1), keeping default nfc_p1=0 boots safe and unchanged.
+def stockholm_node(ph):
+    return node('stockholm', [
+        ph(),
+        ('supports-nfc-reader-mode', b''),
+    ])
+
+
+def apply_stockholm(root, enable=True):
+    """Idempotently add or remove /arm-io/stockholm (supports-nfc-reader-mode only, no nfcWithRadio).
+
+    Returns a short summary string if the tree changed, or None if already in the requested state.
+    """
+    arm_io = next((c for c in root.children if c.name == 'arm-io'), None)
+    if arm_io is None:
+        raise ValueError('ADT has no /arm-io node')
+    existing_idx = next((i for i, c in enumerate(arm_io.children) if c.name == 'stockholm'), None)
+    if not enable:
+        if existing_idx is None:
+            return None
+        arm_io.children.pop(existing_idx)
+        return 'removed /arm-io/stockholm'
+    if existing_idx is not None:
+        old = arm_io.children[existing_idx]
+        old_ph = old.prop('AAPL,phandle')
+        ph_val = struct.unpack('<I', old_ph[:4])[0] if old_ph and len(old_ph) >= 4 else (_max_phandle(root) + 1)
+    else:
+        old = None
+        ph_val = _max_phandle(root) + 1
+    new_node = stockholm_node(lambda: ('AAPL,phandle', u32(ph_val)))
+    if old is not None and old.props == new_node.props and old.children == new_node.children:
+        return None
+    if existing_idx is not None:
+        arm_io.children[existing_idx] = new_node
+        return f'updated /arm-io/stockholm (phandle {ph_val:#x}, supports-nfc-reader-mode)'
+    arm_io.children.append(new_node)
+    return f'added /arm-io/stockholm (phandle {ph_val:#x}, supports-nfc-reader-mode)'
 
 
 def node(name, props=(), children=()):
@@ -1087,7 +1133,7 @@ def apply_nami_board(root, repo_dir=None, codename=None, device_data=None, git_s
 
 
 def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlight=None, gamut=None, mesa=None,
-          pixel5_buttons=None, adt_path=None, device=None, device_data=None, haptics=None, qemu_cpus=4):
+          nfc=None, pixel5_buttons=None, adt_path=None, device=None, device_data=None, haptics=None, qemu_cpus=4):
     """Build an Apple Device Tree for NamiOS.
 
     When `device` or `device_data` is provided (declarative mode, SYS-18), [ios], [display], [buttons],
@@ -1134,6 +1180,10 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
     else:
         want_mesa = bool(mesa)
     mesa_type = int(feat_tbl.get('mesa_type', 2))
+    if nfc is None:
+        want_nfc = bool(feat_tbl.get('nfc', False)) if (declarative and not qemu) else False
+    else:
+        want_nfc = bool(nfc) and not qemu
 
     # Gamut: explicit True -> 'sRGB', explicit str ('P3'/'sRGB') -> str, else device.toml [display].gamut
     if isinstance(gamut, str) and gamut.strip():
@@ -1401,6 +1451,8 @@ def build(seed=None, qemu=False, highmem=False, camera=None, flash=None, backlig
         arm_io_children.append(isp_node(ph, rear=cam_rear, front=cam_front))
     if want_mesa:
         arm_io_children.append(mesa_node(ph, mesa_type=mesa_type))
+    if want_nfc:
+        arm_io_children.append(stockholm_node(ph))
 
     arm_io = node('arm-io', [
         ph(),
@@ -1567,6 +1619,7 @@ if __name__ == '__main__':
         backlight=_cli_tri_flag(sys.argv, '--backlight', '--no-backlight'),
         gamut=gamut_arg,
         mesa=_cli_tri_flag(sys.argv, '--mesa', '--no-mesa'),
+        nfc=_cli_tri_flag(sys.argv, '--nfc', '--no-nfc'),
         haptics=_cli_tri_flag(sys.argv, '--haptics', '--no-haptics'),
         pixel5_buttons=btn_spec,
         adt_path=adt_path,

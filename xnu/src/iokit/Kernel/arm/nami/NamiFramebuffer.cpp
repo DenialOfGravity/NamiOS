@@ -2197,8 +2197,12 @@ sweet_dpu_set_power(void *ctx, bool on)
 	if (fb == NULL) {
 		return ENODEV;
 	}
+	bool was_off = nami_rt_param_get(NAMI_RT_DISPLAY_OFF) != 0;
 	(void)nami_rt_param_set(NAMI_RT_DISPLAY_OFF, on ? 0u : 1u);
 	__asm__ volatile ("dsb ishst" ::: "memory");
+	if (was_off == on) {
+		sweet_hid_touch_set_ready(on);
+	}
 	fb->sleepBlank(!on, false);
 	return 0;
 }
@@ -8630,6 +8634,7 @@ AppleCLCD::fbCmd(const char *s, const char *end)
 		if (want >= 0) {
 			bool off = want == 1;
 			bool needVsync = false;
+			bool powerChanged = false;
 			bool blanking = off && (nami_rt_param_get(NAMI_RT_FB_SLEEP_BLANK) & 1);
 			if (blanking) {
 				sleepBlank(true);
@@ -8639,6 +8644,7 @@ AppleCLCD::fbCmd(const char *s, const char *end)
 			__asm__ volatile("dsb ishst" ::: "memory");
 			IOLockLock(fLock);
 			if (off != fPowerOff) {
+				powerChanged = true;
 				fPowerOff = off;
 				fFadeStep = blanking ? 7 : 0;
 				if (off) {
@@ -8664,6 +8670,9 @@ AppleCLCD::fbCmd(const char *s, const char *end)
 			vidleKick();    /* 1310: off needs its fade ticks; on its redraw */
 			nami_fb_hw_notify_display_changed();
 			nami_sensors_wake();
+			if (powerChanged) {
+				sweet_hid_touch_set_ready(!off);
+			}
 			(void)nami_pm_event(NAMI_PM_NOTIFY_DISPLAY, off ? 1 : 0);
 			if (off) {
 				if (blanking && fPixels != 0) {
@@ -10795,6 +10804,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		if (args->scalarInputCount >= 1) {
 			bool off = args->scalarInput[0] == 0;
 			bool resumeVsync = false;
+			bool powerChanged = false;
 			bool blanking = off && (nami_rt_param_get(NAMI_RT_FB_SLEEP_BLANK) & 1);
 			if (blanking) {
 				/* DSP-17: blank OLED (DCS 0x28 + 0x51 0) BEFORE leaving direct scanout so no stale buffer flashes */
@@ -10805,6 +10815,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			__asm__ volatile("dsb ishst" ::: "memory");
 			IOLockLock(fFB->fLock);
 			if (off != fFB->fPowerOff) {
+				powerChanged = true;
 				fFB->fPowerOff = off;
 				fFB->fFadeStep = blanking ? 7 : 0;
 				if (off) {
@@ -10836,6 +10847,9 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 			fFB->vidleKick();       /* 1310: off pauses vsync; on restarts ticks */
 			nami_fb_hw_notify_display_changed();
 			nami_sensors_wake();
+			if (powerChanged) {
+				sweet_hid_touch_set_ready(!off);
+			}
 			(void)nami_pm_event(NAMI_PM_NOTIFY_DISPLAY, off ? 1 : 0);
 			if (off) {
 				/* DSP-17: clear buffer 0 to pure black and point panel buffer at it while panel is blanked */

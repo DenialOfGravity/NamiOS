@@ -31,6 +31,8 @@
 #include "IOHIDKeys.h"
 #include "IOHIDPrivateKeys.h"
 #include "IOHIDUsageTables.h"
+#include "AppleHIDUsageTables.h"
+#include "IOHIDEventFieldDefs.h"
 #include "NamiDisplayMask.h"
 #include "NamiTrace.h"   /* 0994 */
 #include "nami_display.h"
@@ -375,7 +377,9 @@ class NamiHIDTouch : public IOHIDEventService {
 	OSDeclareDefaultStructors(NamiHIDTouch);
 public:
 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+	virtual IOHIDEvent *copyEvent(IOHIDEventType type, IOHIDEvent *matching = 0, IOOptionBits options = 0) APPLE_KEXT_OVERRIDE;
 	void touch(int finger, bool down, int x, int y, uint64_t stamp = 0);
+	void notifyReady(bool ready);
 protected:
 	virtual UInt32 getPrimaryUsagePage() APPLE_KEXT_OVERRIDE { return kHIDPage_Digitizer; }
 	virtual UInt32 getPrimaryUsage() APPLE_KEXT_OVERRIDE { return kHIDUsage_Dig_TouchScreen; }
@@ -515,10 +519,51 @@ NamiHIDTouch::start(IOService *provider)
 	setProperty("DisplayIntegrated", kOSBooleanTrue);
 	setProperty("SurfaceWidth", (unsigned long long)(surfWmm << 16), 32);	/* mm, 16.16 */
 	setProperty("SurfaceHeight", (unsigned long long)(surfHmm << 16), 32);
-	gSweetTouch = this;
+	__atomic_store_n(&gSweetTouch, this, __ATOMIC_RELEASE);
 	registerService();
 	IOLog("SWEET HID: touch registered (panel=%dx%d surface=%ux%umm)\n", fPanelW, fPanelH, surfWmm, surfHmm);
 	return true;
+}
+
+/*
+ * SYS-06: Apple's MultitouchHID.plugin!MTSimpleHIDManager::copyEvent answers
+ * vendor-defined queries {kHIDPage_AppleVendorMultitouch (0xFF60), usage 9, version 1}
+ * with a 1-byte touch-readiness flag (1 = ready / display on, 0 = display off).
+ * nfcd's NFTouchSensorMonitor polls this on start and listens for live pushes on
+ * display power transitions.
+ */
+static IOHIDEvent *
+sweetMakeTouchReadyEvent(bool ready)
+{
+	UInt8 state = ready ? 1u : 0u;
+	return IOHIDEvent::vendorDefinedEvent(mach_absolute_time(),
+	    kHIDPage_AppleVendorMultitouch, 9u, 1u, &state, (UInt32)sizeof(state), 0);
+}
+
+IOHIDEvent *
+NamiHIDTouch::copyEvent(IOHIDEventType type, IOHIDEvent *matching, IOOptionBits options __unused)
+{
+	if (type != kIOHIDEventTypeVendorDefined || matching == NULL ||
+	    matching->getType() != kIOHIDEventTypeVendorDefined) {
+		return NULL;
+	}
+	if ((UInt32)matching->getIntegerValue(kIOHIDEventFieldVendorDefinedUsagePage) !=
+	    kHIDPage_AppleVendorMultitouch ||
+	    (UInt32)matching->getIntegerValue(kIOHIDEventFieldVendorDefinedUsage) != 9u) {
+		return NULL;
+	}
+	bool ready = __atomic_load_n(&sweet_display_off, __ATOMIC_ACQUIRE) == 0;
+	return sweetMakeTouchReadyEvent(ready);
+}
+
+void
+NamiHIDTouch::notifyReady(bool ready)
+{
+	IOHIDEvent *event = sweetMakeTouchReadyEvent(ready);
+	if (event) {
+		dispatchEvent(event);
+		event->release();
+	}
 }
 
 /*
@@ -840,6 +885,15 @@ sweet_hid_touch(int finger, int down, int x, int y)
 	SWEET_TRACE(SWT_TOUCH, finger, down, x, y);     /* 0994 */
 	if (gSweetTouch) {
 		gSweetTouch->touch(finger, down != 0, x, y);
+	}
+}
+
+extern "C" void
+sweet_hid_touch_set_ready(bool ready)
+{
+	NamiHIDTouch *touch = __atomic_load_n(&gSweetTouch, __ATOMIC_ACQUIRE);
+	if (touch != NULL) {
+		touch->notifyReady(ready);
 	}
 }
 

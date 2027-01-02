@@ -393,12 +393,16 @@ NamiPlatformExpert::processTopLevel(IORegistryEntry *root)
 	/*
 	 * No AppleARMIO driver publishes the /arm-io children: do it here so
 	 * built-in drivers (the display, AppleCLCD) can match them. The GIC is
-	 * driven by the platform code and gets no nub. The nubs hang off this
-	 * platform expert: IOPlatformDevice::compareName asks its provider.
+	 * driven by the platform code and gets no nub. stockholm is a
+	 * MobileGestalt-only DT node (NamiNFC.cpp publishes the runtime IOService
+	 * stockholm nub + AppleStockholmControl when nami.input.nfc_p1=1, so an
+	 * IOPlatformDevice nub here would shadow it in IOServiceNameMatching).
+	 * The nubs hang off this platform expert: IOPlatformDevice::compareName
+	 * asks its provider.
 	 */
 	IORegistryEntry *armio = root->childFromPath("arm-io", gIODTPlane);
 	if (armio != NULL) {
-		createNubs(this, IODTFindMatchingEntries(armio, kIODTExclusive, "('gic')"));
+		createNubs(this, IODTFindMatchingEntries(armio, kIODTExclusive, "('gic', 'stockholm')"));
 		armio->release();
 	}
 }

@@ -92,6 +92,7 @@ class TestSys18PersonaAdt(unittest.TestCase):
                     backlight=True,
                     gamut=False,
                     mesa=True,
+                    nfc=True,
                     pixel5_buttons=True,
                     adt_path=adt_path,
                 )
@@ -107,7 +108,7 @@ class TestSys18PersonaAdt(unittest.TestCase):
                     f"Full serialized ADT must match byte-for-byte for {adt_path}",
                 )
                 for path in ("/", "/product", "/product/haptics", "/product/camera",
-                             "/buttons", "/backlight", "/arm-io/mesa", "/arm-io/isp"):
+                             "/buttons", "/backlight", "/arm-io/mesa", "/arm-io/isp", "/arm-io/stockholm"):
                     ln = _node_by_path(legacy, path)
                     dn = _node_by_path(decl, path)
                     self.assertIsNotNone(ln, f"missing legacy node {path}")

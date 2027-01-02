@@ -260,7 +260,8 @@ def apply_adt_edits(adt_bytes, mp_dir, repo_dir, kernel_sha=None):
     eff_bb, ov_bb = _eff('MKIMAGE_ADT_BB', 'baseband')
     eff_btn, ov_btn = _eff('MKIMAGE_ADT_BUTTONS', 'buttons')
     eff_env, ov_env = _eff('MKIMAGE_ADT_OSENV', 'osenvironment')
-    env_overrode = ov_mesa or ov_soc or ov_excl or ov_flash or ov_bb or ov_btn or ov_env
+    eff_nfc, ov_nfc = _eff('MKIMAGE_ADT_NFC', 'nfc')
+    env_overrode = ov_mesa or ov_soc or ov_excl or ov_flash or ov_bb or ov_btn or ov_env or ov_nfc
 
     edits = []
     if eff_mesa == '1':
@@ -308,6 +309,7 @@ def apply_adt_edits(adt_bytes, mp_dir, repo_dir, kernel_sha=None):
             changed = True
             edits.append(f'/chosen/osenvironment={eff_env} NULs')
 
+    dev_data = None
     board_env = os.environ.get('MKIMAGE_ADT_BOARD', '').strip()
     if board_env and _adt_off(board_env):
         chosen = next((c for c in root.children if c.name == 'chosen'), None)
@@ -350,6 +352,22 @@ def apply_adt_edits(adt_bytes, mp_dir, repo_dir, kernel_sha=None):
             note = ios_profile.apply_nami_ios(root, dev_data, repo_dir=repo_dir, git_sha=kernel_sha)
         except ValueError as e:
             die(f'adt nami-ios: {e}')
+        if note:
+            changed = True
+            edits.append(note)
+
+    want_nfc = None
+    if eff_nfc != '':
+        want_nfc = not _adt_off(eff_nfc)
+    elif dev_data is not None:
+        feat_tbl = dev_data.get('features') or {}
+        if 'nfc' in feat_tbl:
+            want_nfc = bool(feat_tbl['nfc'])
+    if want_nfc is not None:
+        try:
+            note = mkadt.apply_stockholm(root, enable=want_nfc)
+        except ValueError as e:
+            die(f'adt stockholm: {e}')
         if note:
             changed = True
             edits.append(note)
@@ -414,13 +432,14 @@ def apply_adt_edits(adt_bytes, mp_dir, repo_dir, kernel_sha=None):
         if note:
             changed = True
             edits.append(note)
-        # MobileGestalt caches answers taken from this tree: MKIMAGE_MG_EPOCH=UNIXTIME hides an older cache once
-        # (bsd/dev/sweet_dsc.c), so iOS rebuilds it.
-        epoch = os.environ.get('MKIMAGE_MG_EPOCH', '').strip()
-        chosen = next((c for c in root.children if c.name == 'chosen'), None)
-        if epoch and chosen is not None and _set_adt_prop(chosen, 'sweet-mg-epoch', struct.pack('<I', int(epoch))):
-            changed = True
-            edits.append(f'/chosen/sweet-mg-epoch={epoch}')
+
+    # MobileGestalt caches answers taken from this tree: MKIMAGE_MG_EPOCH=UNIXTIME hides an older cache once
+    # (bsd/dev/nami/core/nami_dsc.c), so iOS rebuilds it.
+    epoch = os.environ.get('MKIMAGE_MG_EPOCH', '').strip()
+    chosen = next((c for c in root.children if c.name == 'chosen'), None)
+    if epoch and chosen is not None and _set_adt_prop(chosen, 'sweet-mg-epoch', struct.pack('<I', int(epoch))):
+        changed = True
+        edits.append(f'/chosen/sweet-mg-epoch={epoch}')
 
     if changed:
         new_bytes = adtlib.serialize(root)

@@ -71,7 +71,7 @@ voldown = [62200, 10500, 1]
 pmic_volup = [4, 0xc400, 1]
 
 # Declarative ADT hardware feature presentation (drives /arm-io/isp, /product/camera, /product/haptics,
-# /arm-io/mesa, and /backlight in tools/mkadt.py without hardcoded Pixel 5 flags).
+# /arm-io/mesa, /arm-io/stockholm, and /backlight in tools/mkadt.py without hardcoded Pixel 5 flags).
 [features]
 camera_rear = true
 camera_front = true
@@ -79,6 +79,7 @@ flash = true
 haptics = true
 touchid = true
 mesa_type = 2
+nfc = true
 backlight_node = true
 
 [storage]

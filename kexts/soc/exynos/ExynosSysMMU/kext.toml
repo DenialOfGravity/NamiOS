@@ -1,0 +1,27 @@
+# ExynosSysMMU — Samsung Exynos / Google Tensor G2 (GS201) SysMMU v8 IOMMU
+# drop-in kext (SYS-78 Phase 2).
+#
+# Out-of-tree (`in_tree = false`), portable pure-C KPI ABI v2 kext with zero
+# peer kext dependencies. Discovers `samsung,sysmmu-v8` / `samsung,pcie-sysmmu`
+# nodes in live FDT and registers `struct nami_iommu_ops` domains with
+# `core/nami_iommu.h`.
+
+[kext]
+name = "ExynosSysMMU"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "portable"
+category = "soc/exynos"
+status = "experimental"
+verified_on = []
+in_tree = false
+generic = false
+depends = []
+provides = [
+  "nami_iommu_ops",
+]
+description = "Samsung Exynos / Google Tensor G2 (GS201) SysMMU v8 multi-domain IOMMU implementing core/nami_iommu.h"
+feature = "SysMMU v8 DMA/IOMMU address translation for display, video, camera, and PCIe"
+sources = [
+  "src/exynos_sysmmu.c",
+]

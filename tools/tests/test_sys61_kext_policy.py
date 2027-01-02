@@ -87,7 +87,7 @@ class TestSys61Contracts(unittest.TestCase):
                 "QcomAdrenoA7xx", "QcomPCIeDWC", "QcomMHI",
                 "QcomSMMU", "QcomThermal", "QcomQSEE",
                 "QcomPMU", "QcomStorageUFS", "QcomUSB", "QcomDisplayMDSS",
-                "ExynosSoC", "ExynosDisplayDECON",
+                "ExynosSoC", "ExynosSysMMU", "ExynosDisplayDECON", "ExynosPCIeDWC",
                 "NamiPanelS6E3HC2", "NamiPanelS6E3HC4",
                 "NamiRT5514", "NamiPMICQcom", "NamiPMICMax77759",
                 "NamiTouchSecTS", "NamiTouchSynapticsTCM",

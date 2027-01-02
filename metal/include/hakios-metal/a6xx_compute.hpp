@@ -913,7 +913,8 @@ struct ChipInfo {
     const char* name;
     uint32_t chipId;              // as the kernel reports it (GET_PARAM CHIP_ID low word / NativeAdreno DeviceInfo.chip_id)
     uint32_t chipIdMask;          // which bits of a reported id must equal chipId (A620: the patch byte is Mesa's wildcard)
-    uint32_t gen;                 // Mesa's a6xx_genN
+    uint32_t gen;                 // Mesa's sub-generation (a6xx_gen1..4 or a7xx_gen1..3)
+    uint32_t chipGen;             // Architecture major generation: 6 = Adreno 6xx, 7 = Adreno 7xx (Mesa fd_dev_info::chip)
     bool hasLpac;                 // gen4: SP_CS_CNTL_0/1 and HLSQ_CS_CTRL_REG1 exist (the SP's / HLSQ's copies)
     bool hasLrzFeedback;          // GRAS/RB_BIN_CONTROL.LRZ_FEEDBACK_ZMODE_MASK may be non-zero
     bool hasEarlyPreamble;        // SP_xS_CTRL_REG0.EARLYPREAMBLE, and turnip's SP_FS_CTRL_REG0 reset at batch start
@@ -958,7 +959,7 @@ struct ChipInfo {
 };
 
 inline constexpr ChipInfo kChipA635{
-    "a635 (Adreno 7c+ Gen 3)", kChipId, 0xffffffffu, 4,
+    "a635 (Adreno 7c+ Gen 3)", kChipId, 0xffffffffu, 4, /*chipGen*/ 6,
     kHasLpac, /*hasLrzFeedback*/ true, kHasEarlyPreamble, /*hasCpRegWrite*/ false, kHasGmemFastClear, kConcurrentResolve,
     /*hasTexFilterCubic*/ true, kSupportsDoubleThreadsize, /*hasFsTexPrefetch*/ true,
     /*indirectDrawWfmQuirk*/ false, /*depthBoundsRequireDepthTestQuirk*/ false, /*invalidateBeforeState*/ false, /*pvtPerWaveFiberScale*/ 1,
@@ -978,7 +979,7 @@ inline constexpr ChipInfo kChipA635{
 // feedback, no early preamble, no cubic filter. Mesa's id is 0x060200ff (patch byte wildcard); the kernel reports
 // 0x06020000 (xnu/patches/0904, DT qcom,chipid), lito's DT says 0x06020001: any patch byte matches.
 inline constexpr ChipInfo kChipA620{
-    "a620 (Adreno 620)", 0x06020000, 0xffffff00u, 1,
+    "a620 (Adreno 620)", 0x06020000, 0xffffff00u, 1, /*chipGen*/ 6,
     /*hasLpac*/ false, /*hasLrzFeedback*/ false, /*hasEarlyPreamble*/ false, /*hasCpRegWrite*/ true, /*hasGmemFastClear*/ true,
     /*concurrentResolve*/ false, /*hasTexFilterCubic*/ false, /*supportsDoubleThreadsize*/ true, /*hasFsTexPrefetch*/ true,
     /*indirectDrawWfmQuirk*/ true, /*depthBoundsRequireDepthTestQuirk*/ true, /*invalidateBeforeState*/ true, /*pvtPerWaveFiberScale*/ 1,
@@ -1001,7 +1002,7 @@ inline constexpr ChipInfo kChipA620{
 // QUARTER, double threadsize, fs tex prefetch. GMEM size SZ_512K from Linux drivers/gpu/drm/msm/adreno/a6xx_catalog.c
 // (chip_id 0x06010800) and xnu/src/bsd/dev/nami/qcom/nami_a6xx_catalog.h. Patch byte wildcarded (0x060108ff in Mesa).
 inline constexpr ChipInfo kChipA618{
-    "a618 (Adreno 618)", 0x06010800, 0xffffff00u, 1,
+    "a618 (Adreno 618)", 0x06010800, 0xffffff00u, 1, /*chipGen*/ 6,
     /*hasLpac*/ false, /*hasLrzFeedback*/ false, /*hasEarlyPreamble*/ false, /*hasCpRegWrite*/ true, /*hasGmemFastClear*/ true,
     /*concurrentResolve*/ false, /*hasTexFilterCubic*/ false, /*supportsDoubleThreadsize*/ true, /*hasFsTexPrefetch*/ true,
     /*indirectDrawWfmQuirk*/ true, /*depthBoundsRequireDepthTestQuirk*/ true, /*invalidateBeforeState*/ true, /*pvtPerWaveFiberScale*/ 1,
@@ -1025,7 +1026,7 @@ inline constexpr ChipInfo kChipA618{
 // (chip_id 0x06040001) and xnu/src/bsd/dev/nami/qcom/nami_a6xx_catalog.h. Low byte masked so 0x06040001 (SM8150 DT)
 // and 0x060400ff (Mesa wildcard) both match.
 inline constexpr ChipInfo kChipA640{
-    "a640 (Adreno 640)", 0x06040000, 0xffffff00u, 2,
+    "a640 (Adreno 640)", 0x06040000, 0xffffff00u, 2, /*chipGen*/ 6,
     /*hasLpac*/ false, /*hasLrzFeedback*/ false, /*hasEarlyPreamble*/ false, /*hasCpRegWrite*/ true, /*hasGmemFastClear*/ true,
     /*concurrentResolve*/ false, /*hasTexFilterCubic*/ false, /*supportsDoubleThreadsize*/ true, /*hasFsTexPrefetch*/ true,
     /*indirectDrawWfmQuirk*/ true, /*depthBoundsRequireDepthTestQuirk*/ true, /*invalidateBeforeState*/ true, /*pvtPerWaveFiberScale*/ 1,
@@ -1045,7 +1046,7 @@ inline constexpr ChipInfo kChipA640{
 // num_vsc_pipes 32, cs_shared_mem_size 32K, wave_granularity 2, fibers_per_sp 128 * 16 (2048),
 // highest_bank_bit 14, ubwc_swizzle 6, macrotile_mode 0; GMEM SZ_512K from Linux a6xx_catalog.c (chip_id 0x06010900/01).
 inline constexpr ChipInfo kChipA619{
-    "a619 (Adreno 619)", 0x06010900, 0xffffff00u, 1,
+    "a619 (Adreno 619)", 0x06010900, 0xffffff00u, 1, /*chipGen*/ 6,
     /*hasLpac*/ false, /*hasLrzFeedback*/ false, /*hasEarlyPreamble*/ false, /*hasCpRegWrite*/ true, /*hasGmemFastClear*/ true,
     /*concurrentResolve*/ false, /*hasTexFilterCubic*/ false, /*supportsDoubleThreadsize*/ true, /*hasFsTexPrefetch*/ true,
     /*indirectDrawWfmQuirk*/ true, /*depthBoundsRequireDepthTestQuirk*/ true, /*invalidateBeforeState*/ true, /*pvtPerWaveFiberScale*/ 1,
@@ -1068,7 +1069,7 @@ inline constexpr ChipInfo kChipA619{
 // QUARTER, double threadsize, fs tex prefetch. GMEM size SZ_1M + SZ_128K (1152 KB) from Linux a6xx_catalog.c
 // (chip_id 0x06050002). Low byte masked so 0x06050002 (SM8250 DT) and 0x060500ff (Mesa wildcard) both match.
 inline constexpr ChipInfo kChipA650{
-    "a650 (Adreno 650)", 0x06050000, 0xffffff00u, 3,
+    "a650 (Adreno 650)", 0x06050000, 0xffffff00u, 3, /*chipGen*/ 6,
     /*hasLpac*/ false, /*hasLrzFeedback*/ true, /*hasEarlyPreamble*/ true, /*hasCpRegWrite*/ true, /*hasGmemFastClear*/ true,
     /*concurrentResolve*/ false, /*hasTexFilterCubic*/ true, /*supportsDoubleThreadsize*/ true, /*hasFsTexPrefetch*/ true,
     /*indirectDrawWfmQuirk*/ false, /*depthBoundsRequireDepthTestQuirk*/ false, /*invalidateBeforeState*/ false, /*pvtPerWaveFiberScale*/ 1,
@@ -1082,7 +1083,69 @@ inline constexpr ChipInfo kChipA650{
      /*UCHE_UNKNOWN_0E12*/ 0x00000001},
 };
 
-inline constexpr const ChipInfo* kChips[] = {&kChipA635, &kChipA620, &kChipA618, &kChipA619, &kChipA640, &kChipA650};
+// Adreno 730 (SM8450 / waipio). UNVERIFIED on silicon (SYS-77 Stage 3B).
+// Grounded directly in Mesa 25.0.7 freedreno_devices.h FD730 (__info19, chip=7) and Linux v6.14 a6xx_catalog.c
+// (chip_id 0x07030001, ADRENO_7XX_GEN1, SZ_2M GMEM). Exact chipId match avoids colliding with FD725 (0x07030002).
+inline constexpr ChipInfo kChipA730{
+    "a730 (Adreno 730)", 0x07030001u, 0xffffffffu, 1, /*chipGen*/ 7,
+    /*hasLpac*/ true, /*hasLrzFeedback*/ true, /*hasEarlyPreamble*/ true, /*hasCpRegWrite*/ false, /*hasGmemFastClear*/ true,
+    /*concurrentResolve*/ true, /*hasTexFilterCubic*/ true, /*supportsDoubleThreadsize*/ true, /*hasFsTexPrefetch*/ true,
+    /*indirectDrawWfmQuirk*/ false, /*depthBoundsRequireDepthTestQuirk*/ false, /*invalidateBeforeState*/ false, /*pvtPerWaveFiberScale*/ 1,
+    /*numCcu*/ 4, /*numSpCores*/ 4, /*fibersPerSp*/ 4096, /*csSharedMemSize*/ 32 * 1024, /*waveGranularity*/ 2,
+    /*instrCacheSize*/ 127, /*regSizeVec4*/ 96, /*sysmemDepth*/ 256 * 1024, /*sysmemColor*/ 64 * 1024,
+    /*gmemBytes*/ 2 * 1024 * 1024, /*EIGHTH*/ 8,
+    64, 32, 16, 4, 1728, 1728, /*numVscPipes*/ 32,
+    /*hbb, swizzle, macrotile: Mesa 25.0.7 FD730 (__info19)*/ 16, 6, 1,
+    {/*PC_POWER_CNTL*/ 3, /*TPL1_DBG_ECO_CNTL*/ 0x01000000u, /*GRAS_DBG_ECO_CNTL*/ 0x00000800u, /*SP_CHICKEN_BITS*/ 0x00001440u,
+     /*UCHE_CLIENT_PF*/ 0x00000084u, /*PC_MODE_CNTL*/ 0x0000003fu, /*SP_DBG_ECO_CNTL*/ 0x10000000u, /*RB_DBG_ECO_CNTL*/ 0x0u,
+     /*RB_DBG_ECO_CNTL_blit*/ 0x0u, /*HLSQ_DBG_ECO_CNTL*/ 0x0u, /*RB_UNKNOWN_8E01*/ 0x0u, /*VPC_DBG_ECO_CNTL*/ 0x02000000u,
+     /*UCHE_UNKNOWN_0E12*/ 0x03200000u},
+};
+
+// Adreno 740 (SM8550 / kalama). UNVERIFIED on silicon (SYS-77 Stage 3B).
+// Grounded directly in Mesa 25.0.7 freedreno_devices.h FD740 (__info21, chip=7) and Linux v6.14 a6xx_catalog.c
+// (chip_id 0x43050a01, ADRENO_7XX_GEN2, 3 * SZ_1M GMEM). Exact chipId match avoids colliding with FDA32 (0x43050a00).
+inline constexpr ChipInfo kChipA740{
+    "a740 (Adreno 740)", 0x43050a01u, 0xffffffffu, 2, /*chipGen*/ 7,
+    /*hasLpac*/ true, /*hasLrzFeedback*/ true, /*hasEarlyPreamble*/ true, /*hasCpRegWrite*/ false, /*hasGmemFastClear*/ true,
+    /*concurrentResolve*/ true, /*hasTexFilterCubic*/ true, /*supportsDoubleThreadsize*/ true, /*hasFsTexPrefetch*/ true,
+    /*indirectDrawWfmQuirk*/ false, /*depthBoundsRequireDepthTestQuirk*/ false, /*invalidateBeforeState*/ false, /*pvtPerWaveFiberScale*/ 1,
+    /*numCcu*/ 6, /*numSpCores*/ 6, /*fibersPerSp*/ 4096, /*csSharedMemSize*/ 32 * 1024, /*waveGranularity*/ 2,
+    /*instrCacheSize*/ 127, /*regSizeVec4*/ 96, /*sysmemDepth*/ 256 * 1024, /*sysmemColor*/ 64 * 1024,
+    /*gmemBytes*/ 3 * 1024 * 1024, /*EIGHTH*/ 8,
+    96, 32, 16, 4, 1728, 1728, /*numVscPipes*/ 32,
+    /*hbb, swizzle, macrotile: Mesa 25.0.7 FD740 (__info21)*/ 16, 6, 1,
+    {/*PC_POWER_CNTL*/ 5, /*TPL1_DBG_ECO_CNTL*/ 0x11100000u, /*GRAS_DBG_ECO_CNTL*/ 0x00004800u, /*SP_CHICKEN_BITS*/ 0x10001400u,
+     /*UCHE_CLIENT_PF*/ 0x00000084u, /*PC_MODE_CNTL*/ 0x0000003fu, /*SP_DBG_ECO_CNTL*/ 0x10000000u, /*RB_DBG_ECO_CNTL*/ 0x0u,
+     /*RB_DBG_ECO_CNTL_blit*/ 0x0u, /*HLSQ_DBG_ECO_CNTL*/ 0x0u, /*RB_UNKNOWN_8E01*/ 0x0u, /*VPC_DBG_ECO_CNTL*/ 0x02000000u,
+     /*UCHE_UNKNOWN_0E12*/ 0x0u},
+};
+
+// Adreno 750 (SM8650 / pineapple). UNVERIFIED on silicon (SYS-77 Stage 3B).
+// Grounded directly in Mesa 25.0.7 freedreno_devices.h FD750 (__info25, chip=7) and Linux v6.14 a6xx_catalog.c
+// (chip_id 0x43051401, ADRENO_7XX_GEN3, 3 * SZ_1M GMEM).
+inline constexpr ChipInfo kChipA750{
+    "a750 (Adreno 750)", 0x43051401u, 0xffffffffu, 3, /*chipGen*/ 7,
+    /*hasLpac*/ true, /*hasLrzFeedback*/ true, /*hasEarlyPreamble*/ true, /*hasCpRegWrite*/ false, /*hasGmemFastClear*/ true,
+    /*concurrentResolve*/ true, /*hasTexFilterCubic*/ true, /*supportsDoubleThreadsize*/ true, /*hasFsTexPrefetch*/ true,
+    /*indirectDrawWfmQuirk*/ false, /*depthBoundsRequireDepthTestQuirk*/ false, /*invalidateBeforeState*/ false, /*pvtPerWaveFiberScale*/ 1,
+    /*numCcu*/ 6, /*numSpCores*/ 6, /*fibersPerSp*/ 4096, /*csSharedMemSize*/ 32 * 1024, /*waveGranularity*/ 2,
+    /*instrCacheSize*/ 127, /*regSizeVec4*/ 96, /*sysmemDepth*/ 256 * 1024, /*sysmemColor*/ 64 * 1024,
+    /*gmemBytes*/ 3 * 1024 * 1024, /*EIGHTH*/ 8,
+    96, 32, 16, 4, 1728, 1728, /*numVscPipes*/ 32,
+    /*hbb, swizzle, macrotile: Mesa 25.0.7 FD750 (__info25)*/ 16, 6, 1,
+    {/*PC_POWER_CNTL*/ 5, /*TPL1_DBG_ECO_CNTL*/ 0x11100000u, /*GRAS_DBG_ECO_CNTL*/ 0x00004800u, /*SP_CHICKEN_BITS*/ 0x10000400u,
+     /*UCHE_CLIENT_PF*/ 0x0u, /*PC_MODE_CNTL*/ 0x00003f1fu, /*SP_DBG_ECO_CNTL*/ 0x10000000u, /*RB_DBG_ECO_CNTL*/ 0x00000001u,
+     /*RB_DBG_ECO_CNTL_blit*/ 0x00000001u, /*HLSQ_DBG_ECO_CNTL*/ 0x0u, /*RB_UNKNOWN_8E01*/ 0x0u, /*VPC_DBG_ECO_CNTL*/ 0x02000000u,
+     /*UCHE_UNKNOWN_0E12*/ 0x40000000u},
+};
+
+constexpr bool isA7xx(const ChipInfo& c) { return c.chipGen >= 7u; }
+
+inline constexpr const ChipInfo* kChips[] = {
+    &kChipA635, &kChipA620, &kChipA618, &kChipA619, &kChipA640, &kChipA650,
+    &kChipA730, &kChipA740, &kChipA750,
+};
 
 // the row for a reported chip id; nullptr for a chip this driver has no table for (0: none, see chipKnown in c_api.cpp)
 constexpr const ChipInfo* chipFor(uint32_t id) {
@@ -1096,8 +1159,11 @@ static_assert(chipFor(0x06030500) == &kChipA635 && chipFor(0x06020000) == &kChip
                   chipFor(0x06010900) == &kChipA619 && chipFor(0x06010901) == &kChipA619 && chipFor(0x060109ff) == &kChipA619 &&
                   chipFor(0x06040001) == &kChipA640 && chipFor(0x06040000) == &kChipA640 && chipFor(0x060400ff) == &kChipA640 &&
                   chipFor(0x06050002) == &kChipA650 && chipFor(0x06050000) == &kChipA650 && chipFor(0x060500ff) == &kChipA650 &&
-                  chipFor(0x06030501) == nullptr && chipFor(0x06060000) == nullptr,
-              "chip ids: A635, A620, A618, A619, A640, A650 match; uncatalogued chips and other A635 revisions refused");
+                  chipFor(0x07030001) == &kChipA730 && chipFor(0x43050a01) == &kChipA740 && chipFor(0x43051401) == &kChipA750 &&
+                  !isA7xx(kChipA620) && !isA7xx(kChipA650) && isA7xx(kChipA730) && isA7xx(kChipA740) && isA7xx(kChipA750) &&
+                  chipFor(0x06030501) == nullptr && chipFor(0x06060000) == nullptr && chipFor(0x07000200) == nullptr &&
+                  chipFor(0x07030002) == nullptr && chipFor(0x43050a00) == nullptr,
+              "chip ids: A6xx + A730/A740/A750 match; uncatalogued chips, A702/A725/A32, and other A635 revisions refused");
 
 // The chip this process drives: the A635 until a Gpu says otherwise (one GPU per process). gpu.cpp holds it.
 const ChipInfo& chip();

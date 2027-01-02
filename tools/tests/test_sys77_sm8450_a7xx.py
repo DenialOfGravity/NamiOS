@@ -500,7 +500,7 @@ class TestSys77Sm8450A7xx(unittest.TestCase):
 
         a7 = tomllib.loads(A7XX_TOML.read_text(encoding="utf-8"))["kext"]
         self.assertEqual(a7["name"], "QcomAdrenoA7xx")
-        self.assertEqual(a7["version"], "2.0.0")
+        self.assertEqual(a7["version"], "2.0.1")
         self.assertEqual(a7["kpi_abi_version"], 2)
         self.assertEqual(a7["class"], "portable")
         self.assertEqual(a7["depends"], ["QcomSoC"])

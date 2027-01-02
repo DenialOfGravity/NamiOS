@@ -315,6 +315,12 @@ std::string stageCacheFileName(const void* bitcode, size_t size, const FunctionC
                                const KnownBuffer* known = nullptr, uint8_t rotation = 0, const YcbcrLowering* ycbcr = nullptr,
                                bool msaaFbRead = false);
 const char* stageCacheKeyText();
+// (SYS-77 Stage 3B) Base stage cache key for an explicit chip (available with or without MESA=1).
+// Preserves exact A6xx/A620 cache hashes bit-for-bit while mixing (chipGen, gen) for A7xx so A6xx and A7xx binaries
+// never collide in shared caches.
+namespace a6xx { struct ChipInfo; }
+std::string stageCacheBaseKeyForChip(const a6xx::ChipInfo& chip, const void* bitcode, size_t size,
+                                     uint32_t iboBase = 0, uint32_t codegenFlags = 0);
 // (redfin hm-cache) what compileStage writes beside a stage it compiled into the writable cache (HM_CACHE_MANIFEST=1):
 // DIR/src/NAME.src, the bitcode in DIR/bc/BITCODE_NAME
 struct StageManifest {

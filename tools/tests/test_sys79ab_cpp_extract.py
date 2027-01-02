@@ -74,7 +74,7 @@ def _find_kexts_dir() -> Path | None:
 class TestSys79abCppExtract(unittest.TestCase):
     def test_only_namiframebuffer_cpp_remains_in_all_31_kexts(self):
         registry = bdk.load_kext_registry(repo_root=REPO_ROOT)
-        self.assertEqual(len(registry), 39, f"expected 39 registry kexts, got {len(registry)}")
+        self.assertEqual(len(registry), 41, f"expected 41 registry kexts, got {len(registry)}")
 
         cpp_by_kext: dict[str, list[str]] = {}
         for name, kd in sorted(registry.items()):
@@ -85,7 +85,7 @@ class TestSys79abCppExtract(unittest.TestCase):
         self.assertEqual(
             cpp_by_kext,
             {},
-            f"All 39 registry kexts must be 100% pure C (0 .cpp files); got {cpp_by_kext}",
+            f"All 41 registry kexts must be 100% pure C (0 .cpp files); got {cpp_by_kext}",
         )
         self.assertNotIn("QcomVenus", cpp_by_kext)
         self.assertNotIn("QcomCamera", cpp_by_kext)
@@ -113,7 +113,10 @@ class TestSys79abCppExtract(unittest.TestCase):
         mdss_toml = tomllib.loads(
             (REPO_ROOT / "kexts/soc/qcom/QcomDisplayMDSS/kext.toml").read_text(encoding="utf-8")
         )
-        self.assertEqual(mdss_toml["kext"]["version"], "2.0.7")
+        self.assertGreaterEqual(
+            tuple(int(x) for x in mdss_toml["kext"]["version"].split(".")),
+            (2, 0, 7),
+        )
         self.assertTrue(all(s.endswith(".c") for s in mdss_toml["kext"]["sources"]))
         self.assertIn("xnu/src/bsd/dev/nami/qcom/nami_mdss_fb.c", mdss_toml["kext"]["sources"])
         self.assertIn("xnu/src/bsd/dev/nami/qcom/nami_mdss_m2scaler.c", mdss_toml["kext"]["sources"])

@@ -60,11 +60,13 @@ struct nami_a7xx_state {
 	uint32_t                         bcm_sh_addr;
 	uint32_t                         bcm_cn_addr;
 	uint32_t                         bcm_acv_addr;
+	uint32_t                         gmu_chipid;
+	struct nami_a7xx_hfi_bw_table_msg hfi_bw_table;
 
 	/* BR-only ringbuffer + shared pwrup_reglist backing */
 	vm_offset_t                      ring_va;
 	uint64_t                         ring_pa;
-	uint32_t                         ring_wptr;
+	struct nami_a7xx_ring            ring;
 	vm_offset_t                      pwrup_va;
 	uint64_t                         pwrup_pa;
 	uint32_t                         pwrup_pairs;
@@ -309,7 +311,7 @@ a7_publish_caps(const struct nami_a7xx_state *s)
 	caps.highest_bank_bit             = p->highest_bank_bit;
 	caps.ubwc_swizzle                 = p->ubwc_swizzle;
 	caps.macrotile_mode               = p->macrotile_mode;
-	caps.ubwc_version                 = p->ubwc_enc_version;
+	caps.ubwc_version                 = (p->ubwc_enc_version >= 40u) ? (p->ubwc_enc_version / 10u) : p->ubwc_enc_version;
 	if (caps.hw_feature_flags & NAMI_GPU_CAP_UBWC) {
 		caps.surface_mod        = NAMI_DISP_MOD_QCOM_UBWC;
 		caps.surface_mod_fourcc = A7_FOURCC_UBWC;
@@ -332,7 +334,7 @@ a7_get_device_info(struct nami_gpu_device_info *out)
 	out->highest_bank_bit = p->highest_bank_bit;
 	out->ubwc_swizzle     = p->ubwc_swizzle;
 	out->macrotile_mode   = p->macrotile_mode;
-	out->ubwc_version     = p->ubwc_enc_version;
+	out->ubwc_version     = (p->ubwc_enc_version >= 40u) ? (p->ubwc_enc_version / 10u) : p->ubwc_enc_version;
 	out->device_flags     = 0u; /* ClientIova default */
 	if (p->hw_feature_flags & A7_HW_CAP_UBWC) {
 		out->surface_mod        = NAMI_DISP_MOD_QCOM_UBWC;
@@ -556,6 +558,7 @@ nami_a7xx_startup(void)
 	if (nami_kpi_alloc_contig(&g_a7.ring_va, A7_RING_BYTES, 0xfffu, 0xffffffffull,
 	    NAMI_CONTIG_ZERO | NAMI_CONTIG_DATA) == KERN_SUCCESS) {
 		g_a7.ring_pa = nami_kpi_kvtophys(g_a7.ring_va);
+		(void)nami_a7xx_ring_init(&g_a7.ring, (uint32_t *)g_a7.ring_va, A7_RING_DWORDS);
 	}
 	if (nami_kpi_alloc_contig(&g_a7.pwrup_va, 4096u, 0xfffu, 0xffffffffull,
 	    NAMI_CONTIG_ZERO | NAMI_CONTIG_DATA) == KERN_SUCCESS) {
@@ -563,12 +566,24 @@ nami_a7xx_startup(void)
 	}
 
 	a7_resolve_bcms(&g_a7);
+	g_a7.gmu_chipid = nami_a7xx_derive_gmu_chipid(prof);
+	{
+		const struct nami_a7xx_bcm_addrs bcm_addrs = {
+			.sh0 = g_a7.bcm_sh_addr,
+			.mc0 = g_a7.bcm_mc_addr,
+			.acv = g_a7.bcm_acv_addr,
+			.cn0 = g_a7.bcm_cn_addr,
+		};
+		(void)nami_a7xx_hfi_build_bw_table(prof, &bcm_addrs, NULL, 0u, NULL, NULL, 1u, &g_a7.hfi_bw_table);
+	}
 
-	/* Populate pwrup_reglist snapshot if GPU MMIO is mapped and active. */
-	if (g_a7.gpu_va != 0 && g_a7.pwrup_va != 0) {
-		g_a7.pwrup_pairs = nami_a7xx_build_pwrup_reglist(prof, &g_a7_io_ops, &g_a7,
-		    (struct nami_a7xx_cpu_gpu_lock *)g_a7.pwrup_va);
-		nami_kpi_dcache_op(g_a7.pwrup_va, sizeof(struct nami_a7xx_cpu_gpu_lock),
+	/* Populate dynamic pwrup_reglist image (CP_PROTECT + UBWC NC_MODE) if mapped. */
+	if (g_a7.pwrup_va != 0) {
+		const struct nami_a7xx_io_ops *io = (g_a7.gpu_va != 0) ? &g_a7_io_ops : NULL;
+		g_a7.pwrup_pairs = nami_a7xx_build_pwrup_image(prof, io, &g_a7,
+		    A7_PWRUP_F_INCLUDE_PROTECT | A7_PWRUP_F_INCLUDE_UBWC_NC,
+		    (void *)g_a7.pwrup_va, 4096u);
+		nami_kpi_dcache_op(g_a7.pwrup_va, 4096u,
 		    NAMI_DCACHE_CLEAN | NAMI_DCACHE_POC |
 		    (prof->has_cached_coherent ? NAMI_DCACHE_DMA_COHERENT : 0u));
 	}
@@ -579,8 +594,8 @@ nami_a7xx_startup(void)
 	(void)nami_gpu_accel_register(&g_a7_accel_ops);
 
 	snprintf(g_a7.info_str, sizeof(g_a7.info_str),
-	    "%s chip=%#x gen7=%u gmem=%uKB ubwc=%u.%u hbb=%u coherent=%u pdc_aop=%u pwrup=%u bcm=%#x/%#x prof=%s",
-	    prof->name ? prof->name : "Adreno 7xx", g_a7.chip_id, prof->gen7_family,
+	    "%s chip=%#x gmu_cid=%#x gen7=%u gmem=%uKB ubwc=%u.%u hbb=%u coherent=%u pdc_aop=%u pwrup=%u bcm=%#x/%#x prof=%s",
+	    prof->name ? prof->name : "Adreno 7xx", g_a7.chip_id, g_a7.gmu_chipid, prof->gen7_family,
 	    prof->gmem_size / 1024u, prof->ubwc_enc_version, prof->ubwc_dec_version,
 	    prof->highest_bank_bit, prof->has_cached_coherent ? 1u : 0u,
 	    prof->pdc_in_aop ? 1u : 0u, g_a7.pwrup_pairs,

@@ -1,5 +1,6 @@
-# QcomAdrenoA7xx — Standalone portable Qualcomm Adreno 7xx (SM8450+ / A730/A740/A750)
-# GPU, GMU v3, and BR-only ring kernel foundation kext (SYS-77 Stage 3A).
+# QcomAdrenoA7xx — Standalone portable Qualcomm Adreno 7xx (SM8450/SM8550/SM8650 /
+# A730/A740/A750) GPU, GMU v3 / HFI v2, pwrup_reglist, and BR-only ring foundation
+# kext (SYS-77 Stage 3A/3B).
 #
 # Experimental / unverified on silicon. Uses only portable KPI ABI v2 APIs
 # (core/nami_kpi.h, core/nami_gpu.h, core/nami_profile.h) plus versioned
@@ -9,7 +10,7 @@
 
 [kext]
 name = "QcomAdrenoA7xx"
-version = "2.0.0"
+version = "2.0.1"
 kpi_abi_version = 2
 class = "portable"
 category = "soc/qcom"
@@ -23,7 +24,7 @@ provides = [
   "nami_gpu_caps",
   "nami_gpu_surface_ops",
 ]
-description = "Qualcomm Adreno 7xx (SM8450+ / A730/A740/A750) GPU, GMU v3, and BR-only ring foundation"
+description = "Qualcomm Adreno 7xx (A730/A740/A750) GPU, GMU v3 HFI v2, pwrup_reglist & BR ring foundation"
 feature = "graphics (Adreno 7xx)"
 sources = [
   "src/nami_a7xx_hw.c",

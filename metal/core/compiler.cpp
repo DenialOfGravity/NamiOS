@@ -3678,8 +3678,15 @@ std::unique_ptr<CompiledStage> compileStageImpl(const void* bitcode, size_t size
     std::string memoKey = name;
     if (memoKey.empty() && memoOn()) {
         Hash128 h;
-        const uint32_t chip[2] = {a6xx::chip().chipId, stageCodegenFlags()};
+        const a6xx::ChipInfo& activeChip = a6xx::chip();
+        const uint32_t chip[2] = {activeChip.chipId, stageCodegenFlags()};
         h.mix(chip, sizeof(chip));
+        if (a6xx::isA7xx(activeChip)) {
+            static const char kA7GenTag[5] = {'a', '7', 'g', 'e', 'n'};
+            const uint32_t genPair[2] = {activeChip.chipGen, activeChip.gen};
+            h.mix(kA7GenTag, sizeof(kA7GenTag));
+            h.mix(genPair, sizeof(genPair));
+        }
         h.mix(bitcode, size);
         for (const FunctionConstant& c : constants) {
             h.mix(&c.index, sizeof(c.index));
@@ -4057,8 +4064,15 @@ std::unique_ptr<CompiledKernel> compileAirImpl(const void* bitcode, size_t size,
     std::string memoKey = name;
     if (memoKey.empty() && memoOn()) {
         Hash128 h;
-        const uint32_t chip[3] = {a6xx::chip().chipId, stageCodegenFlags(), cacheTag};
+        const a6xx::ChipInfo& activeChip = a6xx::chip();
+        const uint32_t chip[3] = {activeChip.chipId, stageCodegenFlags(), cacheTag};
         h.mix(chip, sizeof(chip));
+        if (a6xx::isA7xx(activeChip)) {
+            static const char kA7GenTag[5] = {'a', '7', 'g', 'e', 'n'};
+            const uint32_t genPair[2] = {activeChip.chipGen, activeChip.gen};
+            h.mix(kA7GenTag, sizeof(kA7GenTag));
+            h.mix(genPair, sizeof(genPair));
+        }
         h.mix(bitcode, size);
         for (const FunctionConstant& c : constants) {
             h.mix(&c.index, sizeof(c.index));

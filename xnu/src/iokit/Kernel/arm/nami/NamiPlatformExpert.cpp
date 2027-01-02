@@ -226,6 +226,25 @@ NamiPlatformExpert::start(IOService *provider)
 				OSData *d = OSData::withBytes(&v, sizeof(v));
 				if (d) { chosen->setProperty("uid-aes-key", d); d->release(); }
 			}
+			if (chosen->getProperty("syscfg-v2-data") == NULL) {
+				/* USR-17: iBoot normally supplies /chosen/syscfg-v2-data (SysCfg v2
+				 * 24-byte header: magic 0x53436667 LE, size 0x18, max_size 0x18,
+				 * version 0x00020000, reserved 0, entry_count 0). Without it,
+				 * libMobileGestalt copySyscfgDictionary() (MobileGestaltHelper)
+				 * waits 5 s for AppleDiagnosticDataAccessReadOnly on first SysCfg
+				 * lookup, stalling CoreBrightness/backboardd past chronod's 5 s
+				 * query_displays deadline. */
+				static const uint32_t emptySyscfgV2[6] = {
+					0x53436667u,    /* magic: 'SCfg' (LE uint32) */
+					0x00000018u,    /* size: 24 bytes */
+					0x00000018u,    /* max_size: 24 bytes */
+					0x00020000u,    /* version: 2.0 */
+					0x00000000u,    /* reserved */
+					0x00000000u,    /* entry count: 0 */
+				};
+				OSData *d = OSData::withBytes(emptySyscfgV2, sizeof(emptySyscfgV2));
+				if (d) { chosen->setProperty("syscfg-v2-data", d); d->release(); }
+			}
 			chosen->release();
 		}
 	}

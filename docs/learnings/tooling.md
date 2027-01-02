@@ -436,3 +436,7 @@ Evidence: commit 8670ed5e (branch t3/agt-18-fix-build-sh-worktree-repo_url), ver
 ### L107 · 2027-01-02 02:23 · AGT-19/antigravity · r27-sys06-2 (B4DA5E93) · observed
 In tools/layer-audit.py audit_kexts_dir(), base-kernel freshness checks must load kexts-manifest.json before calling pick_nodrivers_slot() and pass kernel_uuid/kernel_verified hints; otherwise concurrent multi-slot builds pick an unrelated sibling agent's newer-mtime xnu-nodrivers-slot-* and fail as stale. Also on Python 3.14 (default forkserver start method), ProcessPoolExecutor in tools/nami_abi_hash.py fails with ModuleNotFoundError when build-device-kexts.py is loaded via importlib.util.spec_from_file_location from unittest without tools/ on sys.path unless _pool_cls() checks importlib.util.find_spec('nami_abi_hash').
 Evidence: t3/agt-19-fix-xnu-sh-source-txt-layer-audit commit e5c5afb4; 22/22 unittest + 28/28 agent-check.py pass
+
+### L108 · 2027-01-02 16:06 · AGT-21/claude · r27-sys78-reg (3FC581B0) · inferred
+builds/xnu/*/KLOG_PA.txt is not portable between phones: tools/agent/localbuild/xnu.sh converts the symbol's address with the Pixel 5's RAM base (- 0xfffffe0006000000 + 0x100000000). On a phone whose kernel loads elsewhere (Pixel 7 Pro: ABL loads at 0x80000000) that is a wrong physical address, and a wrong /dev/pmem read can reset the phone. Work the address out from the running kernel's physical base instead.
+Evidence: tools/agent/localbuild/xnu.sh:387; boot L13 for the Pixel 7 Pro load address; the reset warning is klog.py's own. Read in code, not tried on a cheetah

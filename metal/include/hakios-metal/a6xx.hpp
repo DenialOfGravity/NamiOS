@@ -23,6 +23,6 @@
 
 #include "hakios-metal/a6xx_enums.hpp"
 #include "hakios-metal/a6xx_compute.hpp"
-#include "hakios-metal/a7xx_regs.hpp"
 #include "hakios-metal/a6xx_render_regs.hpp"
 #include "hakios-metal/a6xx_render_helpers.hpp"
+#include "hakios-metal/a7xx_regs.hpp"

@@ -364,11 +364,22 @@ bool FakeGpu::magicOk(uint32_t r, uint32_t v) {
         fault(text("register %#llx (PC/VFD_POWER_CNTL) written %#llx: ", r, v) + c.name + text("'s is %#llx", c.magic.pcPowerCntl));
         return false;
     }
-    if (r == REG_A6XX_RB_CCU_CNTL && fieldOf(v, A6XX_RB_CCU_CNTL_COLOR_CACHE_SIZE__MASK, A6XX_RB_CCU_CNTL_COLOR_CACHE_SIZE__SHIFT) == CCU_CACHE_SIZE_FULL) {
+    if (!isA7xx(c) && r == REG_A6XX_RB_CCU_CNTL &&
+        fieldOf(v, A6XX_RB_CCU_CNTL_COLOR_CACHE_SIZE__MASK, A6XX_RB_CCU_CNTL_COLOR_CACHE_SIZE__SHIFT) == CCU_CACHE_SIZE_FULL) {
         const uint32_t at = fieldOf(v, A6XX_RB_CCU_CNTL_COLOR_OFFSET__MASK, A6XX_RB_CCU_CNTL_COLOR_OFFSET__SHIFT) << A6XX_RB_CCU_CNTL_COLOR_OFFSET__SCALE |
                             fieldOf(v, A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI__MASK, A6XX_RB_CCU_CNTL_COLOR_OFFSET_HI__SHIFT) << 21;
         if (at != 0 && at != c.numCcu * c.sysmemPerCcuDepthCacheSize) {
             fault(text("RB_CCU_CNTL %#llx: the sysmem colour cache at %#llx, ", v, at) + c.name +
+                  text("'s depth caches end at %#llx", c.numCcu * c.sysmemPerCcuDepthCacheSize));
+            return false;
+        }
+    }
+    if (isA7xx(c) && r == REG_A7XX_RB_CCU_CNTL2 &&
+        fieldOf(v, A7XX_RB_CCU_CNTL2_COLOR_CACHE_SIZE__MASK, A7XX_RB_CCU_CNTL2_COLOR_CACHE_SIZE__SHIFT) == CCU_CACHE_SIZE_FULL) {
+        const uint32_t at = fieldOf(v, A7XX_RB_CCU_CNTL2_COLOR_OFFSET__MASK, A7XX_RB_CCU_CNTL2_COLOR_OFFSET__SHIFT) << A7XX_RB_CCU_CNTL2_COLOR_OFFSET__SCALE |
+                            fieldOf(v, A7XX_RB_CCU_CNTL2_COLOR_OFFSET_HI__MASK, A7XX_RB_CCU_CNTL2_COLOR_OFFSET_HI__SHIFT) << 21;
+        if (at != 0 && at != c.numCcu * c.sysmemPerCcuDepthCacheSize) {
+            fault(text("A7XX_RB_CCU_CNTL2 %#llx: the sysmem colour cache at %#llx, ", v, at) + c.name +
                   text("'s depth caches end at %#llx", c.numCcu * c.sysmemPerCcuDepthCacheSize));
             return false;
         }
@@ -1055,6 +1066,11 @@ void FakeGpu::staleRead(const std::string& who, uint64_t addr) {
 
 bool FakeGpu::execBlit(const uint32_t* p, uint32_t count) {
     using namespace a6xx;
+    const bool a7 = isA7xx(*chip_);
+    const uint32_t regSp2dDst = a7 ? REG_A7XX_SP_2D_DST_FORMAT : REG_A6XX_SP_2D_DST_FORMAT;
+    const uint32_t regSrcInfo = a7 ? REG_A7XX_SP_PS_2D_SRC_INFO : REG_A6XX_SP_PS_2D_SRC_INFO;
+    const uint32_t regSrc = a7 ? REG_A7XX_SP_PS_2D_SRC : REG_A6XX_SP_PS_2D_SRC;
+    const uint32_t regSrcFlags = a7 ? REG_A7XX_SP_PS_2D_SRC_FLAGS : REG_A6XX_SP_PS_2D_SRC_FLAGS;
     if (count != 1 || fieldOf(p[0], CP_BLIT_0_OP__MASK, CP_BLIT_0_OP__SHIFT) != BLIT_OP_SCALE) {
         fault(text("CP_BLIT of %llu words, op %llu: one word, BLIT_OP_SCALE (3), is what this GPU model runs", count, count ? fieldOf(p[0], CP_BLIT_0_OP__MASK, CP_BLIT_0_OP__SHIFT) : 0));
         return false;
@@ -1065,12 +1081,16 @@ bool FakeGpu::execBlit(const uint32_t* p, uint32_t count) {
         return false;
     }
     const bool copy = (rb & A6XX_RB_2D_BLIT_CNTL_SOLID_COLOR) == 0;
+    if (a7 && copy && written_.count(REG_A7XX_TPL1_2D_SRC_CNTL) == 0) {
+        fault("A7XX 2D copy without TPL1_2D_SRC_CNTL (0xb2d2) written in this submission");
+        return false;
+    }
     if (fieldOf(rb, A6XX_RB_2D_BLIT_CNTL_MASK__MASK, A6XX_RB_2D_BLIT_CNTL_MASK__SHIFT) != 0xf ||
-        fieldOf(reg(REG_A6XX_SP_2D_DST_FORMAT), A6XX_SP_2D_DST_FORMAT_MASK__MASK, A6XX_SP_2D_DST_FORMAT_MASK__SHIFT) != 0xf) {
+        fieldOf(reg(regSp2dDst), A6XX_SP_2D_DST_FORMAT_MASK__MASK, A6XX_SP_2D_DST_FORMAT_MASK__SHIFT) != 0xf) {
         fault("a fill whose component mask is not 0xf in RB_2D_BLIT_CNTL and SP_2D_DST_FORMAT: some channels would keep what they held");
         return false;
     }
-    const uint32_t info = reg(REG_A6XX_RB_2D_DST_INFO), sp = reg(REG_A6XX_SP_2D_DST_FORMAT);
+    const uint32_t info = reg(REG_A6XX_RB_2D_DST_INFO), sp = reg(regSp2dDst);
     const uint32_t fmt = fieldOf(rb, A6XX_RB_2D_BLIT_CNTL_COLOR_FORMAT__MASK, A6XX_RB_2D_BLIT_CNTL_COLOR_FORMAT__SHIFT);
     if (fieldOf(info, A6XX_RB_2D_DST_INFO_COLOR_FORMAT__MASK, A6XX_RB_2D_DST_INFO_COLOR_FORMAT__SHIFT) != fmt ||
         fieldOf(sp, A6XX_SP_2D_DST_FORMAT_COLOR_FORMAT__MASK, A6XX_SP_2D_DST_FORMAT_COLOR_FORMAT__SHIFT) != fmt) {
@@ -1133,8 +1153,8 @@ bool FakeGpu::execBlit(const uint32_t* p, uint32_t count) {
     }
     // (redfin ws-hm-ubwc) a 2D source: linear rows, or a UBWC image through its flags (SP_PS_2D_SRC_INFO bit 12 and
     // SP_PS_2D_SRC_FLAGS, r2d_src over a UBWC view) that something wrote in compressed form, with those flags
-    const uint32_t sinfo = reg(REG_A6XX_SP_PS_2D_SRC_INFO);
-    const uint64_t sbase = reg64(REG_A6XX_SP_PS_2D_SRC);
+    const uint32_t sinfo = reg(regSrcInfo);
+    const uint64_t sbase = reg64(regSrc);
     const bool srcGmem = copy && fieldOf(sinfo, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT) == TILE6_2;
     const bool srcUbwc = copy && fieldOf(sinfo, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT) == TILE6_3 && (sinfo & 0x1000u) != 0;
     // (ws-hm-int6) the coherence model for the 2D engine: its source is read through the texture caches (SP_PS_2D_SRC,
@@ -1144,7 +1164,7 @@ bool FakeGpu::execBlit(const uint32_t* p, uint32_t count) {
     if (copy && !inTile_) {
         const uint32_t before = stats_.staleSamples;
         staleRead("the 2D source", sbase);
-        if (srcUbwc) staleRead("the 2D source's UBWC flags", reg64(REG_A6XX_SP_PS_2D_SRC_FLAGS));
+        if (srcUbwc) staleRead("the 2D source's UBWC flags", reg64(regSrcFlags));
         stats_.staleBlitReads += stats_.staleSamples - before;
     }
     if (!inTile_) {
@@ -1153,7 +1173,7 @@ bool FakeGpu::execBlit(const uint32_t* p, uint32_t count) {
         if ((info & A6XX_RB_2D_DST_INFO_FLAGS) != 0 && dflags != 0) ccuDirty_.push_back({dflags, dflags < base ? base : dflags + 64});
     }
     if (copy && srcUbwc) {
-        const uint64_t sflags = reg64(REG_A6XX_SP_PS_2D_SRC_FLAGS);
+        const uint64_t sflags = reg64(regSrcFlags);
         auto f = ubwcFlags_.find(sbase);
         if (ubwcWritten_.count(sbase) == 0 || (f != ubwcFlags_.end() && f->second != sflags) || at(sflags, 64) == nullptr ||
             fieldOf(sinfo, A6XX_SP_PS_2D_SRC_INFO_COLOR_SWAP__MASK, A6XX_SP_PS_2D_SRC_INFO_COLOR_SWAP__SHIFT) != WZYX) {
@@ -1288,14 +1308,20 @@ bool FakeGpu::execBlit(const uint32_t* p, uint32_t count) {
 
 bool FakeGpu::execCopy(uint32_t fmt, uint32_t bpp, uint32_t ifmt, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint64_t base, uint64_t pitch, bool tiled) {
     using namespace a6xx;
-    const uint32_t info = reg(REG_A6XX_SP_PS_2D_SRC_INFO), size = reg(REG_A6XX_SP_PS_2D_SRC_SIZE);
+    const bool a7 = isA7xx(*chip_);
+    const uint32_t info = reg(a7 ? REG_A7XX_SP_PS_2D_SRC_INFO : REG_A6XX_SP_PS_2D_SRC_INFO);
+    const uint32_t size = reg(a7 ? REG_A7XX_SP_PS_2D_SRC_SIZE : REG_A6XX_SP_PS_2D_SRC_SIZE);
+    const uint64_t sbaseReg = reg64(a7 ? REG_A7XX_SP_PS_2D_SRC : REG_A6XX_SP_PS_2D_SRC);
+    const uint64_t spitchDecoded =
+        a7 ? uint64_t(fieldOf(reg(REG_A7XX_SP_PS_2D_SRC_PITCH), A7XX_SP_PS_2D_SRC_PITCH_PITCH__MASK, A7XX_SP_PS_2D_SRC_PITCH_PITCH__SHIFT))
+           : (uint64_t(fieldOf(reg(REG_A6XX_SP_PS_2D_SRC_PITCH), A6XX_SP_PS_2D_SRC_PITCH_PITCH__MASK, A6XX_SP_PS_2D_SRC_PITCH_PITCH__SHIFT)) << 6);
     if (tiled) {
         // (GPU-44) depth into depth: both ends TILE6_3, one format, pixel for pixel, never averaged. The order of a tiled
         // layout's bytes is not modelled, so the copy is judged and not carried out
         const uint32_t ns = 1u << fieldOf(info, A6XX_SP_PS_2D_SRC_INFO_SAMPLES__MASK, A6XX_SP_PS_2D_SRC_INFO_SAMPLES__SHIFT);
-        const uint64_t spitch = uint64_t(fieldOf(reg(REG_A6XX_SP_PS_2D_SRC_PITCH), A6XX_SP_PS_2D_SRC_PITCH_PITCH__MASK, A6XX_SP_PS_2D_SRC_PITCH_PITCH__SHIFT)) << 6;
+        const uint64_t spitch = spitchDecoded;
         const uint32_t sw = size & A6XX_SP_PS_2D_SRC_SIZE_WIDTH__MASK, sh = fieldOf(size, A6XX_SP_PS_2D_SRC_SIZE_HEIGHT__MASK, A6XX_SP_PS_2D_SRC_SIZE_HEIGHT__SHIFT);
-        const uint64_t from = reg64(REG_A6XX_SP_PS_2D_SRC);
+        const uint64_t from = sbaseReg;
         if ((info & A6XX_SP_PS_2D_SRC_INFO_COLOR_FORMAT__MASK) != fmt || fieldOf(info, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__MASK, A6XX_SP_PS_2D_SRC_INFO_TILE_MODE__SHIFT) != TILE6_3 ||
             (info & (A6XX_SP_PS_2D_SRC_INFO_SAMPLES_AVERAGE | A6XX_SP_PS_2D_SRC_INFO_FILTER)) != 0 || ns > 4 || base % 4096 != 0 || from % 4096 != 0 ||
             spitch < uint64_t(sw) * bpp * ns || at(from, (uint64_t(sh) + 15) / 16 * 16 * spitch) == nullptr || at(base, (uint64_t(y1) + 16) / 16 * 16 * pitch) == nullptr) {
@@ -1320,8 +1346,8 @@ bool FakeGpu::execCopy(uint32_t fmt, uint32_t bpp, uint32_t ifmt, uint32_t x0, u
         return false;
     }
     const uint32_t sw = size & A6XX_SP_PS_2D_SRC_SIZE_WIDTH__MASK, sh = fieldOf(size, A6XX_SP_PS_2D_SRC_SIZE_HEIGHT__MASK, A6XX_SP_PS_2D_SRC_SIZE_HEIGHT__SHIFT);
-    const uint64_t sbase = reg64(REG_A6XX_SP_PS_2D_SRC);
-    const uint64_t spitch = uint64_t(fieldOf(reg(REG_A6XX_SP_PS_2D_SRC_PITCH), A6XX_SP_PS_2D_SRC_PITCH_PITCH__MASK, A6XX_SP_PS_2D_SRC_PITCH_PITCH__SHIFT)) << 6;
+    const uint64_t sbase = sbaseReg;
+    const uint64_t spitch = spitchDecoded;
     // a multisample source (a resolve): NS samples side by side in each pixel of its rows
     const uint32_t ns = 1u << fieldOf(info, A6XX_SP_PS_2D_SRC_INFO_SAMPLES__MASK, A6XX_SP_PS_2D_SRC_INFO_SAMPLES__SHIFT);
     const bool average = (info & A6XX_SP_PS_2D_SRC_INFO_SAMPLES_AVERAGE) != 0;
@@ -1793,10 +1819,11 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
         fault("SP_VS/FS_CTRL_REG0.EARLYPREAMBLE on a chip without early preamble");
         return false;
     }
-    for (uint32_t r : {REG_A6XX_GRAS_BIN_CONTROL, REG_A6XX_RB_BIN_CONTROL}) {
+    const bool a7 = isA7xx(*chip_);
+    for (uint32_t r : {REG_A6XX_GRAS_BIN_CONTROL, a7 ? REG_A7XX_RB_BIN_CONTROL : REG_A6XX_RB_BIN_CONTROL}) {
         if (inTile_) break;
         uint32_t v = reg(r);
-        if (fieldOf(v, A6XX_GRAS_BIN_CONTROL_BUFFERS_LOCATION__MASK, A6XX_GRAS_BIN_CONTROL_BUFFERS_LOCATION__SHIFT) != BUFFERS_IN_SYSMEM ||
+        if ((!a7 && fieldOf(v, A6XX_GRAS_BIN_CONTROL_BUFFERS_LOCATION__MASK, A6XX_GRAS_BIN_CONTROL_BUFFERS_LOCATION__SHIFT) != BUFFERS_IN_SYSMEM) ||
             fieldOf(v, A6XX_GRAS_BIN_CONTROL_RENDER_MODE__MASK, A6XX_GRAS_BIN_CONTROL_RENDER_MODE__SHIFT) != RENDERING_PASS ||
             fieldOf(v, A6XX_GRAS_BIN_CONTROL_BINW__MASK, A6XX_GRAS_BIN_CONTROL_BINW__SHIFT) != 0 ||
             fieldOf(v, A6XX_GRAS_BIN_CONTROL_BINH__MASK, A6XX_GRAS_BIN_CONTROL_BINH__SHIFT) != 0) {
@@ -1805,21 +1832,31 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
             return false;
         }
     }
+    if (a7 && !inTile_ && reg(REG_A7XX_RB_UNKNOWN_8812) != 0x3ffu) {
+        fault(text("A7XX sysmem draw requires RB_UNKNOWN_8812 (0x8812) == 0x3ff, got %#llx", reg(REG_A7XX_RB_UNKNOWN_8812)));
+        return false;
+    }
     // the stages: VS and FS on, HS/DS/GS off; each program preloaded from where its OBJ_START points, its constants within its constlen
-    for (uint32_t r : {REG_A6XX_HLSQ_HS_CNTL, REG_A6XX_HLSQ_DS_CNTL, REG_A6XX_HLSQ_GS_CNTL, REG_A6XX_SP_HS_CONFIG, REG_A6XX_SP_DS_CONFIG, REG_A6XX_SP_GS_CONFIG}) {
+    const uint32_t regHlsqVs = a7 ? REG_A7XX_HLSQ_VS_CNTL : REG_A6XX_HLSQ_VS_CNTL;
+    const uint32_t regHlsqHs = a7 ? REG_A7XX_HLSQ_HS_CNTL : REG_A6XX_HLSQ_HS_CNTL;
+    const uint32_t regHlsqDs = a7 ? REG_A7XX_HLSQ_DS_CNTL : REG_A6XX_HLSQ_DS_CNTL;
+    const uint32_t regHlsqGs = a7 ? REG_A7XX_HLSQ_GS_CNTL : REG_A6XX_HLSQ_GS_CNTL;
+    const uint32_t regHlsqFs = a7 ? REG_A7XX_HLSQ_FS_CNTL : REG_A6XX_HLSQ_FS_CNTL;
+    const uint32_t regHlsqFsCntl0 = a7 ? REG_A7XX_HLSQ_FS_CNTL_0 : REG_A6XX_HLSQ_FS_CNTL_0;
+    for (uint32_t r : {regHlsqHs, regHlsqDs, regHlsqGs, REG_A6XX_SP_HS_CONFIG, REG_A6XX_SP_DS_CONFIG, REG_A6XX_SP_GS_CONFIG}) {
         if (reg(r) != 0) {
             fault("a geometry or tessellation stage enabled (HLSQ_HS/DS/GS_CNTL or SP_HS/DS/GS_CONFIG not 0): not served");
             return false;
         }
     }
-    if (!checkStageProgram("vertex", vs_, REG_A6XX_SP_VS_INSTRLEN, REG_A6XX_SP_VS_OBJ_START, REG_A6XX_HLSQ_VS_CNTL, REG_A6XX_SP_VS_CONFIG, &d.vsInstrlen,
+    if (!checkStageProgram("vertex", vs_, REG_A6XX_SP_VS_INSTRLEN, REG_A6XX_SP_VS_OBJ_START, regHlsqVs, REG_A6XX_SP_VS_CONFIG, &d.vsInstrlen,
                            &d.vsProgram, &d.vsConstlen) ||
-        !checkStageProgram("fragment", fs_, REG_A6XX_SP_FS_INSTRLEN, REG_A6XX_SP_FS_OBJ_START, REG_A6XX_HLSQ_FS_CNTL, REG_A6XX_SP_FS_CONFIG, &d.fsInstrlen,
+        !checkStageProgram("fragment", fs_, REG_A6XX_SP_FS_INSTRLEN, REG_A6XX_SP_FS_OBJ_START, regHlsqFs, REG_A6XX_SP_FS_CONFIG, &d.fsInstrlen,
                            &d.fsProgram, &d.fsConstlen)) {
         return false;
     }
     if (fieldOf(reg(REG_A6XX_SP_FS_CTRL_REG0), A6XX_SP_FS_CTRL_REG0_THREADSIZE__MASK, A6XX_SP_FS_CTRL_REG0_THREADSIZE__SHIFT) !=
-        fieldOf(reg(REG_A6XX_HLSQ_FS_CNTL_0), A6XX_HLSQ_FS_CNTL_0_THREADSIZE__MASK, A6XX_HLSQ_FS_CNTL_0_THREADSIZE__SHIFT)) {
+        fieldOf(reg(regHlsqFsCntl0), A6XX_HLSQ_FS_CNTL_0_THREADSIZE__MASK, A6XX_HLSQ_FS_CNTL_0_THREADSIZE__SHIFT)) {
         fault("SP_FS_CTRL_REG0 and HLSQ_FS_CNTL_0 disagree about the fragment thread size");
         return false;
     }
@@ -1878,7 +1915,8 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
         // RB_MRT_FLAG_BUFFER[t] (address and pitch) inside a buffer, RGBA8-sized, WZYX (tu6_emit_mrt / fd6_color_swap);
         // FLAG_MRTS for a linear target, or TILE6_3 without it, is the RB reading flags that are not there or ignoring
         // the ones that are
-        const bool flagged = ((reg(REG_A6XX_RB_RENDER_CNTL) & A6XX_RB_RENDER_CNTL_FLAG_MRTS__MASK) >> (A6XX_RB_RENDER_CNTL_FLAG_MRTS__SHIFT + t)) & 1;
+        const bool flagged = a7 ? ((bufInfo & A7XX_RB_MRT_BUF_INFO_LOSSLESSCOMPEN) != 0)
+                                : ((((reg(REG_A6XX_RB_RENDER_CNTL) & A6XX_RB_RENDER_CNTL_FLAG_MRTS__MASK) >> (A6XX_RB_RENDER_CNTL_FLAG_MRTS__SHIFT + t)) & 1) != 0);
         const uint64_t mrtFlags = reg64(regRbMrtFlagBuffer(REG_A6XX_RB_MRT_FLAG_BUFFER_ADDR, t));
         const uint32_t mrtFlagPitch = reg(regRbMrtFlagBuffer(REG_A6XX_RB_MRT_FLAG_BUFFER_ADDR, t) + 2);
         const bool ubwcTarget = tile == TILE6_3 && flagged && !inTile_;
@@ -2182,12 +2220,18 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
                 fault(text("SP_FS_PREFETCH_CMD[%llu] not written in this submission: the prefetch would be the last owner's", i));
                 return false;
             }
-            const uint32_t texId = fieldOf(cmd, A6XX_SP_FS_PREFETCH_CMD_TEX_ID__MASK, A6XX_SP_FS_PREFETCH_CMD_TEX_ID__SHIFT);
-            const uint32_t sampId = fieldOf(cmd, A6XX_SP_FS_PREFETCH_CMD_SAMP_ID__MASK, A6XX_SP_FS_PREFETCH_CMD_SAMP_ID__SHIFT);
-            const uint32_t dst = fieldOf(cmd, A6XX_SP_FS_PREFETCH_CMD_DST__MASK, A6XX_SP_FS_PREFETCH_CMD_DST__SHIFT);
-            const uint32_t wrmask = fieldOf(cmd, A6XX_SP_FS_PREFETCH_CMD_WRMASK__MASK, A6XX_SP_FS_PREFETCH_CMD_WRMASK__SHIFT);
-            if (fieldOf(cmd, A6XX_SP_FS_PREFETCH_CMD_CMD__MASK, A6XX_SP_FS_PREFETCH_CMD_CMD__SHIFT) != TEX_PREFETCH_SAM ||
-                (cmd & A6XX_SP_FS_PREFETCH_CMD_BINDLESS) != 0) {
+            const uint32_t texId = a7 ? fieldOf(cmd, A7XX_SP_FS_PREFETCH_CMD_TEX_ID__MASK, A7XX_SP_FS_PREFETCH_CMD_TEX_ID__SHIFT)
+                                      : fieldOf(cmd, A6XX_SP_FS_PREFETCH_CMD_TEX_ID__MASK, A6XX_SP_FS_PREFETCH_CMD_TEX_ID__SHIFT);
+            const uint32_t sampId = a7 ? fieldOf(cmd, A7XX_SP_FS_PREFETCH_CMD_SAMP_ID__MASK, A7XX_SP_FS_PREFETCH_CMD_SAMP_ID__SHIFT)
+                                       : fieldOf(cmd, A6XX_SP_FS_PREFETCH_CMD_SAMP_ID__MASK, A6XX_SP_FS_PREFETCH_CMD_SAMP_ID__SHIFT);
+            const uint32_t dst = a7 ? fieldOf(cmd, A7XX_SP_FS_PREFETCH_CMD_DST__MASK, A7XX_SP_FS_PREFETCH_CMD_DST__SHIFT)
+                                    : fieldOf(cmd, A6XX_SP_FS_PREFETCH_CMD_DST__MASK, A6XX_SP_FS_PREFETCH_CMD_DST__SHIFT);
+            const uint32_t wrmask = a7 ? fieldOf(cmd, A7XX_SP_FS_PREFETCH_CMD_WRMASK__MASK, A7XX_SP_FS_PREFETCH_CMD_WRMASK__SHIFT)
+                                       : fieldOf(cmd, A6XX_SP_FS_PREFETCH_CMD_WRMASK__MASK, A6XX_SP_FS_PREFETCH_CMD_WRMASK__SHIFT);
+            const uint32_t pfCmd = a7 ? fieldOf(cmd, A7XX_SP_FS_PREFETCH_CMD_CMD__MASK, A7XX_SP_FS_PREFETCH_CMD_CMD__SHIFT)
+                                      : fieldOf(cmd, A6XX_SP_FS_PREFETCH_CMD_CMD__MASK, A6XX_SP_FS_PREFETCH_CMD_CMD__SHIFT);
+            const bool pfBindless = a7 ? ((cmd & A7XX_SP_FS_PREFETCH_CMD_BINDLESS) != 0) : ((cmd & A6XX_SP_FS_PREFETCH_CMD_BINDLESS) != 0);
+            if (pfCmd != TEX_PREFETCH_SAM || pfBindless) {
                 fault(text("SP_FS_PREFETCH_CMD[%llu] %#llx is not a plain, non-bindless sample (TEX_PREFETCH_SAM)", i, cmd));
                 return false;
             }
@@ -2323,9 +2367,10 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
             }
             if (write && !inTile_) drawsWithoutDepthFlush_++;
             d.depthBase = base;
-            // (GPU-46) a compressed depth plane: RB_RENDER_CNTL.FLAG_DEPTH and a flag buffer in reach with a pitch, or neither
+            // (GPU-46) a compressed depth plane: RB_RENDER_CNTL.FLAG_DEPTH (or A7XX_RB_DEPTH_BUFFER_INFO_LOSSLESSCOMPEN) and a flag buffer in reach with a pitch, or neither
             const uint64_t zflags = reg64(REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE);
-            const bool flagged = (reg(REG_A6XX_RB_RENDER_CNTL) & A6XX_RB_RENDER_CNTL_FLAG_DEPTH) != 0;
+            const bool flagged = a7 ? ((reg(REG_A7XX_RB_DEPTH_BUFFER_INFO) & A7XX_RB_DEPTH_BUFFER_INFO_LOSSLESSCOMPEN) != 0)
+                                    : ((reg(REG_A6XX_RB_RENDER_CNTL) & A6XX_RB_RENDER_CNTL_FLAG_DEPTH) != 0);
             if (flagged != (zflags != 0) || (flagged && (zflags % 4096 != 0 || (reg(REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE + 2) & 0x7fu) == 0 || at(zflags, width * rows / 256 / 4) == nullptr))) {
                 fault(text("RB_RENDER_CNTL.FLAG_DEPTH %llu with a depth flag buffer at %#llx: both or neither, 4096-aligned, with a pitch, inside a buffer", flagged, zflags));
                 return false;
@@ -2336,7 +2381,7 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     }
     d.clCntl = reg(REG_A6XX_GRAS_CL_CNTL);
     d.vsClipCntl = reg(REG_A6XX_VPC_VS_CLIP_CNTL), d.vsClCntl = reg(REG_A6XX_GRAS_VS_CL_CNTL);
-    d.polygonMode = reg(REG_A6XX_PC_POLYGON_MODE);
+    d.polygonMode = reg(a7 ? REG_A7XX_PC_POLYGON_MODE : REG_A6XX_PC_POLYGON_MODE);
     // the scissors inside the window
     auto scissor = [&](uint32_t tlReg, uint32_t* out) {
         out[0] = fieldOf(reg(tlReg), A6XX_GRAS_SC_SCREEN_SCISSOR_TL_X__MASK, A6XX_GRAS_SC_SCREEN_SCISSOR_TL_X__SHIFT);
@@ -2454,7 +2499,7 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     d.numNonPosVar = fieldOf(vpc0, A6XX_VPC_CNTL_0_NUMNONPOSVAR__MASK, A6XX_VPC_CNTL_0_NUMNONPOSVAR__SHIFT);
     {
         bool a = d.numNonPosVar != 0, b = (vpc0 & A6XX_VPC_CNTL_0_VARYING) != 0, c = (reg(REG_A6XX_SP_FS_CTRL_REG0) & A6XX_SP_FS_CTRL_REG0_VARYING) != 0,
-             e = (reg(REG_A6XX_HLSQ_FS_CNTL_0) & A6XX_HLSQ_FS_CNTL_0_VARYINGS) != 0, f = (reg(REG_A6XX_RB_RENDER_CONTROL0) & A6XX_RB_RENDER_CONTROL0_UNK10) != 0;
+             e = (reg(regHlsqFsCntl0) & A6XX_HLSQ_FS_CNTL_0_VARYINGS) != 0, f = (reg(REG_A6XX_RB_RENDER_CONTROL0) & A6XX_RB_RENDER_CONTROL0_UNK10) != 0;
         if (a != b || b != c || c != e || e != f) {
             fault("the VARYING flags disagree across VPC_CNTL_0 (NUMNONPOSVAR, VARYING), SP_FS_CTRL_REG0, HLSQ_FS_CNTL_0 and RB_RENDER_CONTROL0");
             return false;
@@ -2462,7 +2507,9 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
     }
     // the barycentric and coordinate registers: HLSQ_CONTROL_3/4's regids against GRAS_CNTL's and RB_RENDER_CONTROL0's bits
     {
-        uint32_t c3 = reg(REG_A6XX_HLSQ_CONTROL_3_REG), c4 = reg(REG_A6XX_HLSQ_CONTROL_4_REG), gras = reg(REG_A6XX_GRAS_CNTL), rb = reg(REG_A6XX_RB_RENDER_CONTROL0);
+        uint32_t c3 = reg(a7 ? REG_A7XX_HLSQ_CONTROL_3_REG : REG_A6XX_HLSQ_CONTROL_3_REG),
+                 c4 = reg(a7 ? REG_A7XX_HLSQ_CONTROL_4_REG : REG_A6XX_HLSQ_CONTROL_4_REG),
+                 gras = reg(REG_A6XX_GRAS_CNTL), rb = reg(REG_A6XX_RB_RENDER_CONTROL0);
         bool ijPersp = fieldOf(c3, A6XX_HLSQ_CONTROL_3_REG_IJ_PERSP_PIXEL__MASK, A6XX_HLSQ_CONTROL_3_REG_IJ_PERSP_PIXEL__SHIFT) != kRegidNone;
         bool ijLinear = fieldOf(c3, A6XX_HLSQ_CONTROL_3_REG_IJ_LINEAR_PIXEL__MASK, A6XX_HLSQ_CONTROL_3_REG_IJ_LINEAR_PIXEL__SHIFT) != kRegidNone;
         bool coord = fieldOf(c4, A6XX_HLSQ_CONTROL_4_REG_XYCOORDREGID__MASK, A6XX_HLSQ_CONTROL_4_REG_XYCOORDREGID__SHIFT) != kRegidNone;
@@ -2477,8 +2524,18 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
             return false;
         }
     }
-    // RB_CCU_CNTL: written in this submission, right after a WFI, with the sysmem shape (colour cache after the depth cache at 0)
+    // RB_CCU_CNTL (and A7XX RB_CCU_CNTL2): written in this submission, right after a WFI, with the sysmem shape
     {
+        if (a7) {
+            const uint32_t ccu2 = reg(REG_A7XX_RB_CCU_CNTL2);
+            const bool sysmem = written_.count(REG_A7XX_RB_CCU_CNTL2) != 0 &&
+                                fieldOf(ccu2, A7XX_RB_CCU_CNTL2_COLOR_OFFSET__MASK, A7XX_RB_CCU_CNTL2_COLOR_OFFSET__SHIFT) != 0 &&
+                                fieldOf(ccu2, A7XX_RB_CCU_CNTL2_DEPTH_OFFSET__MASK, A7XX_RB_CCU_CNTL2_DEPTH_OFFSET__SHIFT) == 0;
+            if (!ccuCntlWritten_ || !ccuCntlAfterWfi_ || !sysmem) {
+                fault(text("A7XX RB_CCU_CNTL / RB_CCU_CNTL2 (%#llx) not written right after a CP_WAIT_FOR_IDLE with the sysmem shape", ccu2));
+                return false;
+            }
+        } else {
         uint32_t ccu = reg(REG_A6XX_RB_CCU_CNTL);
         bool sysmem = fieldOf(ccu, A6XX_RB_CCU_CNTL_COLOR_OFFSET__MASK, A6XX_RB_CCU_CNTL_COLOR_OFFSET__SHIFT) != 0 &&
                       fieldOf(ccu, A6XX_RB_CCU_CNTL_DEPTH_OFFSET__MASK, A6XX_RB_CCU_CNTL_DEPTH_OFFSET__SHIFT) == 0;
@@ -2505,6 +2562,7 @@ bool FakeGpu::execDraw(const uint32_t* p, uint32_t count) {
         } else if (!ccuCntlWritten_ || !ccuCntlAfterWfi_ || !sysmem) {
             fault(text("RB_CCU_CNTL (%#llx) was not written in this submission right after a CP_WAIT_FOR_IDLE with the sysmem shape", ccu));
             return false;
+        }
         }
     }
     stats_.draws++;
@@ -2880,6 +2938,19 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                             fault("CP_EVENT_WRITE7 1-word packet has WRITE_ENABLED set");
                             return false;
                         }
+                        if (ev == ZPASS_DONE) {
+                            if ((reg(REG_A6XX_RB_SAMPLE_COUNT_CONTROL) & A6XX_RB_SAMPLE_COUNT_CONTROL_COPY) == 0) {
+                                fault("ZPASS_DONE without RB_SAMPLE_COUNT_CONTROL.COPY: no count is written");
+                                return false;
+                            }
+                            const uint64_t to = reg64(REG_A6XX_RB_SAMPLE_COUNT_ADDR);
+                            uint8_t* dstBuf = at(to, 8);
+                            if (dstBuf == nullptr || to % 8 != 0) {
+                                fault(text("ZPASS_DONE's sample count at %#llx: outside every buffer or not 8-aligned", to));
+                                return false;
+                            }
+                            memcpy(dstBuf, &samples_, 8);
+                        }
                         if (ev == CACHE_INVALIDATE7 || ev == CACHE_FLUSH7) cacheStale_.clear();
                         if (ev == CACHE_FLUSH7 || ev == CACHE_CLEAN) drawsWithoutCacheFlush_ = 0;
                         if (ev == CCU_FLUSH_COLOR || ev == CCU_CLEAN_COLOR) {
@@ -3086,6 +3157,47 @@ bool FakeGpu::execute(uint64_t address, uint32_t words, int depth) {
                 break;
             }
             case CP_WAIT_MEM_GTE: {
+                if (isA7xx(*chip_)) {
+                    // A7xx CP_WAIT_TIMESTAMP (opcode 0x14): 4 words (32-bit) or 5 words (32-bit padded / 64-bit)
+                    if (h.count != 4 && h.count != 5) {
+                        fault(text("CP_WAIT_TIMESTAMP of %llu words, not 4 or 5", h.count));
+                        return false;
+                    }
+                    const uint32_t src = fieldOf(p[0], CP_WAIT_TIMESTAMP_0_WAIT_VALUE_SRC__MASK, CP_WAIT_TIMESTAMP_0_WAIT_VALUE_SRC__SHIFT);
+                    const uint32_t dst = fieldOf(p[0], CP_WAIT_TIMESTAMP_0_WAIT_DST__MASK, CP_WAIT_TIMESTAMP_0_WAIT_DST__SHIFT);
+                    if (dst != TS_WAIT_RAM) {
+                        fault(text("CP_WAIT_TIMESTAMP wait_dst %llu: only TS_WAIT_RAM is modelled", dst));
+                        return false;
+                    }
+                    const uint64_t a = p[1] | uint64_t(p[2]) << 32;
+                    const bool is64 = src == TS_WAIT_GE_64B;
+                    if (is64 && h.count != 5) {
+                        fault("CP_WAIT_TIMESTAMP TS_WAIT_GE_64B requires 5 payload words");
+                        return false;
+                    }
+                    const uint8_t* m = at(a, is64 ? 8 : 4);
+                    if (m == nullptr || a % 4 != 0) {
+                        fault(text("CP_WAIT_TIMESTAMP on %#llx: outside every buffer", a));
+                        return false;
+                    }
+                    if (is64) {
+                        uint64_t value = 0;
+                        memcpy(&value, m, 8);
+                        const uint64_t ref = p[3] | uint64_t(p[4]) << 32;
+                        if (int64_t(value - ref) < 0) {
+                            fault(text("CP_WAIT_TIMESTAMP would wait forever: the qword at %#llx is %#llx, below %#llx", a, value, ref));
+                            return false;
+                        }
+                    } else {
+                        uint32_t value = 0;
+                        memcpy(&value, m, 4);
+                        if (int32_t(value - p[3]) < 0) {
+                            fault(text("CP_WAIT_TIMESTAMP would wait forever: the word at %#llx is %#llx, below %#llx", a, value, p[3]));
+                            return false;
+                        }
+                    }
+                    break;
+                }
                 if (h.count != 4) {
                     fault(text("CP_WAIT_MEM_GTE of %llu words, not 4", h.count));
                     return false;

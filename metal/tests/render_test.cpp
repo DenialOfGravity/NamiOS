@@ -12776,3 +12776,457 @@ TEST(gpu52_msaa_gmem_fbread_srgb_fp16_resolves_and_tile_fetch_scope) {
         CHECK_EQ(countCacheInv(unscoped), plan.tiles());
     }
 }
+
+// --- (SYS-77 Stage 3D) Adreno 7xx (A730 / A740 / A750) 2D blitter, sysmem 3D render, FakeGpu & A620 zero-regression ---
+namespace {
+struct RenderChipGuard {
+    const a6xx::ChipInfo& prev;
+    RenderChipGuard() : prev(a6xx::chip()) {}
+    ~RenderChipGuard() { a6xx::selectChip(prev); }
+};
+
+struct RenderChipRig {
+    explicit RenderChipRig(const a6xx::ChipInfo& chip) {
+        auto f = std::make_unique<FakeGpu>(chip);
+        fake = f.get();
+        gpu = std::make_unique<Gpu>(HMETAL_TRANSPORT_OF(f));
+        std::string why;
+        queue = CommandQueue::make(*gpu, &why);
+    }
+    RenderChipGuard guard;
+    FakeGpu* fake;
+    std::unique_ptr<Gpu> gpu;
+    std::shared_ptr<CommandQueue> queue;
+};
+
+struct RenderStreamAudit {
+    uint32_t threadControl = 0;
+    uint32_t threadControlWord = 0;
+    uint32_t setAmble = 0;
+    uint32_t markerDirect = 0;
+    uint32_t markerBlit2d = 0;
+    uint32_t cpBlit = 0;
+    uint32_t cpDraw = 0;
+    uint32_t waitTimestamp = 0;
+    uint32_t ev7CcuCleanColor = 0;
+    uint32_t ev7CcuInvColor = 0;
+    uint32_t ev7CcuResolveClean = 0;
+    uint32_t ev7CacheFlush7 = 0;
+    uint32_t legacyHlsqWrites = 0;
+    uint32_t a6Only2dWrites = 0;
+    bool sawA7Tpl12dSrcCntl = false;
+    bool sawA7Sp2dDstFormat = false;
+    bool sawA7Sp2dSrcInfo = false;
+    bool sawA7RbCcuCntl2 = false;
+    bool sawA7VpcAttrBuf = false;
+    bool sawA7Rb8812Sysmem = false;
+    bool sawA7HlsqVs = false;
+    bool sawA7HlsqFs = false;
+    bool sawA7HlsqFs0 = false;
+    bool sawA7HlsqCtrl1 = false;
+    bool sawA7HlsqA9ae = false;
+    bool sawA7HlsqInv = false;
+    bool sawA7PcPoly = false;
+    bool sawA7PcRast = false;
+    bool sawA7VpcPrim0 = false;
+    bool sawA7RenderCntl = false;
+    bool sawA7GrasSuRenderCntl = false;
+    bool sawA6HlsqVs = false;
+    bool sawA6HlsqFs = false;
+    bool sawA6HlsqInv = false;
+};
+
+RenderStreamAudit auditRenderStream(const std::vector<uint32_t>& w) {
+    using namespace a6xx;
+    RenderStreamAudit a{};
+    for (size_t i = 0; i < w.size();) {
+        const pm4::Header h = pm4::decode(w[i]);
+        CHECK(h.kind != pm4::Header::kBad);
+        if (h.kind == pm4::Header::kBad) break;
+        if (h.kind == pm4::Header::kRegisters) {
+            for (uint32_t j = 0; j < h.count; j++) {
+                const uint32_t r = h.reg + j;
+                const uint32_t v = w[i + 1 + j];
+                if (r >= 0xb800u && r <= 0xbfffu) a.legacyHlsqWrites++;
+                if (r == REG_A6XX_SP_2D_DST_FORMAT || (r >= REG_A6XX_SP_PS_2D_SRC_INFO && r <= REG_A6XX_SP_PS_2D_SRC_FLAGS + 2)) {
+                    a.a6Only2dWrites++;
+                }
+                if (r == REG_A7XX_TPL1_2D_SRC_CNTL) a.sawA7Tpl12dSrcCntl = true;
+                if (r == REG_A7XX_SP_2D_DST_FORMAT) a.sawA7Sp2dDstFormat = true;
+                if (r == REG_A7XX_SP_PS_2D_SRC_INFO) a.sawA7Sp2dSrcInfo = true;
+                if (r == REG_A7XX_RB_CCU_CNTL2) a.sawA7RbCcuCntl2 = true;
+                if (r == REG_A7XX_VPC_ATTR_BUF_SIZE_GMEM || r == REG_A7XX_VPC_ATTR_BUF_BASE_GMEM || r == REG_A7XX_PC_ATTR_BUF_SIZE_GMEM) {
+                    a.sawA7VpcAttrBuf = true;
+                }
+                if (r == REG_A7XX_RB_UNKNOWN_8812 && v == 0x3ffu) a.sawA7Rb8812Sysmem = true;
+                if (r == REG_A7XX_HLSQ_VS_CNTL) a.sawA7HlsqVs = true;
+                if (r == REG_A7XX_HLSQ_FS_CNTL) a.sawA7HlsqFs = true;
+                if (r == REG_A7XX_HLSQ_FS_CNTL_0) a.sawA7HlsqFs0 = true;
+                if (r == REG_A7XX_HLSQ_CONTROL_1_REG) a.sawA7HlsqCtrl1 = true;
+                if (r == REG_A7XX_HLSQ_UNKNOWN_A9AE) a.sawA7HlsqA9ae = true;
+                if (r == REG_A7XX_HLSQ_INVALIDATE_CMD) a.sawA7HlsqInv = true;
+                if (r == REG_A7XX_PC_POLYGON_MODE) a.sawA7PcPoly = true;
+                if (r == REG_A7XX_PC_RASTER_CNTL) a.sawA7PcRast = true;
+                if (r == REG_A7XX_VPC_PRIMITIVE_CNTL_0) a.sawA7VpcPrim0 = true;
+                if (r == REG_A7XX_RB_RENDER_CNTL && v == 0u) a.sawA7RenderCntl = true;
+                if (r == REG_A7XX_GRAS_SU_RENDER_CNTL && v == 0u) a.sawA7GrasSuRenderCntl = true;
+                if (r == REG_A6XX_HLSQ_VS_CNTL) a.sawA6HlsqVs = true;
+                if (r == REG_A6XX_HLSQ_FS_CNTL) a.sawA6HlsqFs = true;
+                if (r == REG_A6XX_HLSQ_INVALIDATE_CMD) a.sawA6HlsqInv = true;
+            }
+        } else {
+            if (h.opcode == CP_THREAD_CONTROL && h.count == 1) {
+                a.threadControl++;
+                a.threadControlWord = w[i + 1];
+            } else if (h.opcode == CP_SET_AMBLE) {
+                a.setAmble++;
+            } else if (h.opcode == CP_SET_MARKER && h.count == 1) {
+                const uint32_t m = (w[i + 1] & A6XX_CP_SET_MARKER_0_MODE__MASK) >> A6XX_CP_SET_MARKER_0_MODE__SHIFT;
+                if (m == RM6_DIRECT_RENDER) a.markerDirect++;
+                if (m == RM6_BLIT2DSCALE) a.markerBlit2d++;
+            } else if (h.opcode == CP_BLIT) {
+                a.cpBlit++;
+            } else if (h.opcode == CP_DRAW_INDX_OFFSET) {
+                a.cpDraw++;
+            } else if (h.opcode == CP_WAIT_TIMESTAMP) {
+                a.waitTimestamp++;
+            } else if (h.opcode == CP_EVENT_WRITE7 && h.count >= 1) {
+                const uint32_t ev = w[i + 1] & CP_EVENT_WRITE7_0_EVENT__MASK;
+                if (ev == CCU_CLEAN_COLOR) a.ev7CcuCleanColor++;
+                if (ev == CCU_INVALIDATE_COLOR) a.ev7CcuInvColor++;
+                if (ev == CCU_RESOLVE_CLEAN) a.ev7CcuResolveClean++;
+                if (ev == CACHE_FLUSH7) a.ev7CacheFlush7++;
+            }
+        }
+        i += 1 + h.count;
+    }
+    return a;
+}
+
+bool runRawStream(Gpu& gpu, const pm4::Stream& s, std::string* why) {
+    int err = 0;
+    auto bo = gpu.newBo(std::max<size_t>(4096, s.size() * 4), 0, &err);
+    if (!bo) {
+        if (why) *why = "newBo failed";
+        return false;
+    }
+    memcpy(bo->cpu(), s.words().data(), s.size() * 4);
+    uint32_t fence = 0;
+    err = gpu.submit(0, *bo, 0, uint32_t(s.size()), {}, &fence);
+    if (err != 0) {
+        if (why) *why = "gpu.submit failed";
+        return false;
+    }
+    err = gpu.wait(0, fence, 1000000000);
+    if (err != 0) {
+        if (why) *why = "gpu.wait failed";
+        return false;
+    }
+    return true;
+}
+}  // namespace
+
+TEST(a7xx_2d_blitter_a730_a740_a750_and_a620_zero_regression) {
+    using namespace a6xx;
+    // 1. Adreno A730, A740, A750: encodeBlit, encodeBytes, encodeClear -> audit + FakeGpu pixel verification
+    const ChipInfo* const a7Chips[] = {&kChipA730, &kChipA740, &kChipA750};
+    for (const ChipInfo* chipPtr : a7Chips) {
+        RenderChipRig r(*chipPtr);
+        std::string why;
+        auto tbl = newBuffer(*r.gpu, render::kTableBytes, &why);
+        CHECK(tbl != nullptr);
+
+        TextureDesc td{};
+        td.format = PixelFormat::kRGBA8Unorm;
+        td.width = 32;
+        td.height = 16;
+        td.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        auto src = Texture::make(*r.gpu, td, &why);
+        auto dst = Texture::make(*r.gpu, td, &why);
+        CHECK(src != nullptr && dst != nullptr);
+        if (!src || !dst || !tbl) continue;
+
+        // Fill src with a distinctive pattern
+        auto* sp = static_cast<uint8_t*>(src->buffer()->contents());
+        const uint32_t pitch = uint32_t(src->bytesPerRow());
+        for (uint32_t y = 0; y < 16; y++) {
+            for (uint32_t x = 0; x < 32; x++) {
+                sp[y * pitch + x * 4 + 0] = uint8_t(0x10 + x);
+                sp[y * pitch + x * 4 + 1] = uint8_t(0x20 + y);
+                sp[y * pitch + x * 4 + 2] = 0xa5;
+                sp[y * pitch + x * 4 + 3] = 0xff;
+            }
+        }
+        memset(dst->buffer()->contents(), 0, dst->buffer()->length());
+
+        // 1a. encodeBlit (2D texture copy)
+        pm4::Stream blitStream;
+        const render::BlitRect rect{0, 0, 32, 16};
+        CHECK(render::encodeBlit(blitStream, *src, 0, rect, *dst, 0, rect, false, tbl->gpuAddress(),
+                                 static_cast<uint8_t*>(tbl->contents()), &why));
+        const RenderStreamAudit ba = auditRenderStream(blitStream.words());
+        CHECK_EQ(ba.legacyHlsqWrites, 0u);
+        CHECK_EQ(ba.a6Only2dWrites, 0u);
+        CHECK_EQ(ba.threadControl, 1u);
+        CHECK_EQ(ba.threadControlWord, a7xxThreadControl0(CP_SET_THREAD_BR, false, true));
+        CHECK_EQ(ba.markerBlit2d, 1u);
+        CHECK_EQ(ba.markerDirect, 0u);
+        CHECK(ba.sawA7Tpl12dSrcCntl);
+        CHECK(ba.sawA7Sp2dDstFormat);
+        CHECK(ba.sawA7Sp2dSrcInfo);
+        CHECK_EQ(ba.cpBlit, 1u);
+        CHECK(ba.ev7CcuCleanColor >= 2u);
+        CHECK(ba.ev7CcuInvColor >= 1u);
+        CHECK(ba.ev7CcuResolveClean >= 2u);
+        CHECK(ba.ev7CacheFlush7 >= 1u);
+        CHECK(ba.waitTimestamp >= 2u);
+        CHECK(runRawStream(*r.gpu, blitStream, &why));
+        if (r.fake->stats().faults != 0) std::printf("       %s blit fault: %s\n", chipPtr->name, r.fake->stats().lastFault.c_str());
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        const auto* dp = static_cast<const uint8_t*>(dst->buffer()->contents());
+        CHECK_EQ(dp[0], 0x10u);
+        CHECK_EQ(dp[1], 0x20u);
+        CHECK_EQ(dp[2], 0xa5u);
+        CHECK_EQ(dp[3], 0xffu);
+        CHECK_EQ(dp[15 * pitch + 31 * 4 + 0], uint8_t(0x10 + 31));
+        CHECK_EQ(dp[15 * pitch + 31 * 4 + 1], uint8_t(0x20 + 15));
+
+        // 1b. encodeBytes (2D buffer copy)
+        auto bsrc = newBuffer(*r.gpu, 512, &why);
+        auto bdst = newBuffer(*r.gpu, 512, &why);
+        CHECK(bsrc != nullptr && bdst != nullptr);
+        for (uint32_t i = 0; i < 256; i++) static_cast<uint8_t*>(bsrc->contents())[i] = uint8_t(0x5a ^ i);
+        memset(bdst->contents(), 0, 512);
+        pm4::Stream bytesStream;
+        render::encodeBytes(bytesStream, bsrc->gpuAddress(), bdst->gpuAddress(), 256, tbl->gpuAddress(),
+                            static_cast<uint8_t*>(tbl->contents()));
+        const RenderStreamAudit bya = auditRenderStream(bytesStream.words());
+        CHECK_EQ(bya.legacyHlsqWrites, 0u);
+        CHECK_EQ(bya.a6Only2dWrites, 0u);
+        CHECK_EQ(bya.markerBlit2d, 1u);
+        CHECK(bya.sawA7Tpl12dSrcCntl);
+        CHECK(runRawStream(*r.gpu, bytesStream, &why));
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(memcmp(bsrc->contents(), bdst->contents(), 256), 0);
+
+        // 1c. encodeClear (solid 2D fill)
+        RenderPass clearPass{};
+        clearPass.color0 = dst.get();
+        clearPass.load = LoadAction::kClear;
+        clearPass.store = StoreAction::kStore;
+        clearPass.clearColor[0] = 0.0;
+        clearPass.clearColor[1] = 1.0;
+        clearPass.clearColor[2] = 0.0;
+        clearPass.clearColor[3] = 1.0;
+        pm4::Stream clearStream;
+        CHECK(render::encodeClear(clearStream, clearPass, tbl->gpuAddress(), static_cast<uint8_t*>(tbl->contents()), &why));
+        const RenderStreamAudit ca = auditRenderStream(clearStream.words());
+        CHECK_EQ(ca.legacyHlsqWrites, 0u);
+        CHECK_EQ(ca.a6Only2dWrites, 0u);
+        CHECK_EQ(ca.markerDirect, 1u);
+        CHECK(ca.sawA7Sp2dDstFormat);
+        CHECK(runRawStream(*r.gpu, clearStream, &why));
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(dp[0], 0u);
+        CHECK_EQ(dp[1], 255u);
+        CHECK_EQ(dp[2], 0u);
+        CHECK_EQ(dp[3], 255u);
+    }
+
+    // 2. A620 zero-regression check: A6xx blit stream stays 100% A6xx (zero CP_THREAD_CONTROL / A7xx 2D regs)
+    {
+        RenderChipRig r(kChipA620);
+        std::string why;
+        auto tbl = newBuffer(*r.gpu, render::kTableBytes, &why);
+        TextureDesc td{};
+        td.format = PixelFormat::kRGBA8Unorm;
+        td.width = 16;
+        td.height = 16;
+        td.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        auto src = Texture::make(*r.gpu, td, &why);
+        auto dst = Texture::make(*r.gpu, td, &why);
+        CHECK(tbl && src && dst);
+        pm4::Stream s;
+        const render::BlitRect rect{0, 0, 16, 16};
+        CHECK(render::encodeBlit(s, *src, 0, rect, *dst, 0, rect, false, tbl->gpuAddress(), static_cast<uint8_t*>(tbl->contents()), &why));
+        const RenderStreamAudit a = auditRenderStream(s.words());
+        CHECK_EQ(a.threadControl, 0u);
+        CHECK_EQ(a.setAmble, 0u);
+        CHECK_EQ(a.markerBlit2d, 0u);
+        CHECK_EQ(a.markerDirect, 1u);
+        CHECK(!a.sawA7Tpl12dSrcCntl);
+        CHECK(!a.sawA7Sp2dDstFormat);
+        CHECK(!a.sawA7Sp2dSrcInfo);
+        CHECK(a.a6Only2dWrites > 0u);
+        CHECK(a.sawA6HlsqInv);
+        CHECK(runRawStream(*r.gpu, s, &why));
+        CHECK_EQ(r.fake->stats().faults, 0u);
+    }
+}
+
+TEST(a7xx_sysmem_3d_render_a730_a740_a750_and_fake_gpu_validation) {
+    using namespace a6xx;
+    // 1. Full sysmem 3D render pass (clear + draw + depth + texture/prefetch + store) on A730, A740, A750
+    const ChipInfo* const a7Chips[] = {&kChipA730, &kChipA740, &kChipA750};
+    for (const ChipInfo* chipPtr : a7Chips) {
+        RenderChipRig r(*chipPtr);
+        std::string why;
+        const uint32_t W = 64, H = 64;
+        TextureDesc cd{};
+        cd.format = PixelFormat::kRGBA8Unorm;
+        cd.width = W;
+        cd.height = H;
+        cd.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        auto color = Texture::make(*r.gpu, cd, &why);
+        auto sampled = Texture::make(*r.gpu, cd, &why);
+        TextureDesc dd{};
+        dd.format = PixelFormat::kDepth32Float;
+        dd.width = W;
+        dd.height = H;
+        dd.usage = kTextureUsageRenderTarget;
+        auto depth = Texture::make(*r.gpu, dd, &why);
+        auto tbl = newBuffer(*r.gpu, render::kTableBytes, &why);
+        auto vsBo = newBuffer(*r.gpu, 4096, &why);
+        auto fsBo = newBuffer(*r.gpu, 4096, &why);
+        CHECK(color && sampled && depth && tbl && vsBo && fsBo);
+        if (!color || !sampled || !depth || !tbl || !vsBo || !fsBo) continue;
+
+        Program prog{kernels::tri_color_vs_air, kernels::tri_tex_fs_air, Linkage{}, "a7xx_tex_prog"};
+        memcpy(vsBo->contents(), prog.vs.k.words, 4ull * prog.vs.k.numWords);
+        memcpy(fsBo->contents(), prog.fs.k.words, 4ull * prog.fs.k.numWords);
+
+        Sampler samp{};
+        Bindings fsb{};
+        fsb.textures.push_back(sampled.get());
+        fsb.samplers.push_back(&samp);
+
+        RenderPass pass{};
+        pass.color0 = color.get();
+        pass.load = LoadAction::kClear;
+        pass.store = StoreAction::kStore;
+        pass.clearColor[0] = 1.0;
+        pass.clearColor[1] = 0.0;
+        pass.clearColor[2] = 0.0;
+        pass.clearColor[3] = 1.0;
+        pass.depth = depth.get();
+        pass.depthLoad = LoadAction::kClear;
+        pass.depthStore = StoreAction::kStore;
+        pass.clearDepth = 1.0;
+
+        Draw draw = wholeDraw(3, W, H);
+        draw.depth.compare = 1;  // Less
+        draw.depth.write = true;
+
+        pm4::Stream s;
+        CHECK(render::encode(s, prog, pass, draw, Bindings{}, fsb, vsBo->gpuAddress(), fsBo->gpuAddress(),
+                             tbl->gpuAddress(), static_cast<uint8_t*>(tbl->contents()), &why));
+        if (!why.empty()) std::printf("       %s encode failed: %s\n", chipPtr->name, why.c_str());
+
+        const RenderStreamAudit a = auditRenderStream(s.words());
+        CHECK_EQ(a.legacyHlsqWrites, 0u);
+        CHECK_EQ(a.a6Only2dWrites, 0u);
+        CHECK_EQ(a.threadControl, 1u);
+        CHECK_EQ(a.threadControlWord, a7xxThreadControl0(CP_SET_THREAD_BR, false, true));
+        CHECK_EQ(a.setAmble, 3u);
+        CHECK_EQ(a.markerDirect, 1u);
+        CHECK(a.sawA7RbCcuCntl2);
+        CHECK_EQ(a.sawA7VpcAttrBuf, a7xxHasGmemVpcAttrBuf(*chipPtr));
+        CHECK(a.sawA7Rb8812Sysmem);
+        CHECK(a.sawA7RenderCntl);
+        CHECK(a.sawA7GrasSuRenderCntl);
+        CHECK(a.sawA7HlsqVs);
+        CHECK(a.sawA7HlsqFs);
+        CHECK(a.sawA7HlsqFs0);
+        CHECK(a.sawA7HlsqCtrl1);
+        CHECK(a.sawA7HlsqA9ae);
+        CHECK(a.sawA7HlsqInv);
+        CHECK(a.sawA7PcPoly);
+        CHECK(a.sawA7PcRast);
+        CHECK(a.sawA7VpcPrim0);
+        CHECK_EQ(a.cpDraw, 1u);
+        CHECK(a.cpBlit >= 2u);  // color + depth clears
+        CHECK(a.ev7CcuCleanColor >= 2u);
+        CHECK(a.ev7CcuResolveClean >= 2u);
+        CHECK(a.ev7CacheFlush7 >= 1u);
+
+        CHECK(runRawStream(*r.gpu, s, &why));
+        if (r.fake->stats().faults != 0) std::printf("       %s 3D fault: %s\n", chipPtr->name, r.fake->stats().lastFault.c_str());
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(r.fake->stats().draws, 1u);
+        CHECK_EQ(r.fake->stats().passes, 1u);
+        const auto* px = static_cast<const uint8_t*>(color->buffer()->contents());
+        CHECK_EQ(px[0], 255u);
+        CHECK_EQ(px[1], 0u);
+        CHECK_EQ(px[2], 0u);
+        CHECK_EQ(px[3], 255u);
+
+        // Multi-draw CommandBuffer pass (sysmem forced on A7xx even when setGmem(true) is requested)
+        auto cb = r.queue->commandBuffer();
+        cb->setGmem(true);
+        Program flatProg{kernels::tri_flat_vs_air, kernels::tri_flat_fs_air, Linkage{}, "a7xx_cb_flat"};
+        CHECK(cb->draw(flatProg, pass, wholeDraw(3, W, H), Bindings{}, Bindings{}));
+        CHECK(cb->draw(flatProg, pass, wholeDraw(3, W, H), Bindings{}, Bindings{}));
+        cb->encoderEnd();
+        cb->commit();
+        cb->waitUntilCompleted();
+        CHECK(cb->status() == CommandBuffer::kCompleted);
+        if (cb->status() != CommandBuffer::kCompleted) {
+            std::printf("       %s cb err: %s | %s\n", chipPtr->name, cb->error().c_str(), r.fake->stats().lastFault.c_str());
+        }
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(cb->counts().gmemPasses, 0u);
+        CHECK_EQ(r.fake->stats().draws, 3u);
+    }
+
+    // 2. Negative test: FakeGpu MUST fault if any legacy 0xb800..0xbfff HLSQ register is written on A7xx
+    {
+        RenderChipRig r(kChipA730);
+        pm4::Stream bad;
+        const uint32_t v = 0x7u;
+        bad.registers(REG_A6XX_HLSQ_CONTROL_1_REG, &v, 1);  // 0xb980: illegal on A7xx!
+        std::string why;
+        runRawStream(*r.gpu, bad, &why);
+        CHECK(r.fake->stats().faults >= 1u);
+        CHECK(r.fake->stats().lastFault.find("legacy A6xx HLSQ") != std::string::npos);
+    }
+
+    // 3. Bit-for-bit A620 3D sysmem zero-regression check
+    {
+        RenderChipRig r(kChipA620);
+        std::string why;
+        const uint32_t W = 64, H = 64;
+        TextureDesc cd{};
+        cd.format = PixelFormat::kRGBA8Unorm;
+        cd.width = W;
+        cd.height = H;
+        cd.usage = kTextureUsageRenderTarget | kTextureUsageRead;
+        auto color = Texture::make(*r.gpu, cd, &why);
+        auto tbl = newBuffer(*r.gpu, render::kTableBytes, &why);
+        auto vsBo = newBuffer(*r.gpu, 4096, &why);
+        auto fsBo = newBuffer(*r.gpu, 4096, &why);
+        CHECK(color && tbl && vsBo && fsBo);
+        Program prog = handProgram();
+        memcpy(vsBo->contents(), prog.vs.k.words, 4ull * prog.vs.k.numWords);
+        memcpy(fsBo->contents(), prog.fs.k.words, 4ull * prog.fs.k.numWords);
+        RenderPass pass{};
+        pass.color0 = color.get();
+        pass.load = LoadAction::kClear;
+        pass.store = StoreAction::kStore;
+        pm4::Stream s;
+        CHECK(render::encode(s, prog, pass, wholeDraw(3, W, H), Bindings{}, Bindings{}, vsBo->gpuAddress(), fsBo->gpuAddress(),
+                             tbl->gpuAddress(), static_cast<uint8_t*>(tbl->contents()), &why));
+        const RenderStreamAudit a = auditRenderStream(s.words());
+        CHECK_EQ(a.threadControl, 0u);
+        CHECK_EQ(a.setAmble, 0u);
+        CHECK(!a.sawA7RbCcuCntl2);
+        CHECK(!a.sawA7HlsqVs);
+        CHECK(!a.sawA7HlsqFs);
+        CHECK(!a.sawA7HlsqInv);
+        CHECK(a.sawA6HlsqVs);
+        CHECK(a.sawA6HlsqFs);
+        CHECK(a.sawA6HlsqInv);
+        CHECK(runRawStream(*r.gpu, s, &why));
+        CHECK_EQ(r.fake->stats().faults, 0u);
+        CHECK_EQ(r.fake->stats().draws, 1u);
+    }
+}

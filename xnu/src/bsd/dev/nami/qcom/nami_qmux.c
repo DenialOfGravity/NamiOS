@@ -75,6 +75,7 @@
 #include "nami_qcom_ipc.h"
 #include "nami_audio.h"
 #include "nami_ipa.h"
+#include "nami_ipa_ipv6.h"
 #include "nami_pdp.h"
 #include "nami_baseband.h"
 #include "nami_kpi.h"
@@ -3699,6 +3700,7 @@ static int ngate = 5;
 
 struct dcl {                            /* per router client, same index as cl[] */
 	uint8_t mux, nh, closing, gw_state;     /* gw_state: 0 -, 1 waiting for CommCenter's 0x002d, 2 own 0x002d out, 3 done */
+	uint8_t ip_family;                      /* TEL-09: 0 unknown, 4 IPv4, 6 IPv6 (from WDS 0x004d / 0x0020 / 0x002d) */
 	uint32_t h[D_NH];
 	uint64_t at;                            /* closing deadline / end of the gateway wait */
 };
@@ -3742,7 +3744,8 @@ static struct qdata {
 static uint16_t d_txn = 0xfe00;
 static struct {
 	unsigned held_start, rel_start, to_start, rate, held_prof, rel_prof, to_prof, prof_writes, wda_tr, wda_ans, bind_tr,
-	    gw_own, gw_cc, stops_sent, starts_ok, starts_err, local5564, muxmap, ups, downs, closes, bind_fix, bind_rt, bind_rt_ok;
+	    gw_own, gw_cc, stops_sent, starts_ok, starts_err, local5564, muxmap, ups, downs, closes, bind_fix, bind_rt, bind_rt_ok,
+	    v6_calls, v6_cfg;
 } dst;
 static int pb_state;                    /* 0 none, 1 list out, 2 settings out, 3 ready (exposed), 4 acked */
 static int sweet_wds_autoack = 1;       /* 1157: kern.sweet_wds_autoack; 1 (default) = kernel advances pb_state 3->4 itself (no userland ack); 0 = wait for kern.sweet_wds_profiles_ack */
@@ -3823,6 +3826,19 @@ d_mux_handles(unsigned mux)
 	return n;
 }
 
+/* TEL-09: live IPv4-capable (non-IPv6-only) handles on mux */
+static int
+d_mux_v4_handles(unsigned mux)
+{
+	int n = 0;
+	for (int i = 0; i < NCL; i++) {
+		if (cl[i].used && cl[i].dat && D->d[i].mux == mux && D->d[i].ip_family != NAMI_WDS_IP_V6) {
+			n += D->d[i].nh;
+		}
+	}
+	return n;
+}
+
 /* a request of the router's own from port to the modem's svc server; 0 sent */
 static int
 d_own_send(int kind, int ci, uint32_t port, unsigned svc, unsigned msg, const uint8_t *tl, uint32_t tn, uint32_t hd, uint8_t idx)
@@ -3872,7 +3888,18 @@ d_own_send(int kind, int ci, uint32_t port, unsigned svc, unsigned msg, const ui
 static void
 d_call_down(unsigned mux, const char *why)
 {
-	if (!D->mx[mux].up || d_mux_handles(mux)) {
+	if (!D->mx[mux].up) {
+		return;
+	}
+	enum nami_wds_mux_action act = nami_wds_mux_teardown_action(
+	    d_mux_handles(mux), d_mux_v4_handles(mux), D->mx[mux].gw);
+	if (act == NAMI_WDS_MUX_KEEP_ALL) {
+		return;
+	}
+	if (act == NAMI_WDS_MUX_CLEAR_V4_GW) {
+		D->mx[mux].gw = 0;
+		sweet_ipa_clear_gw(mux);
+		LOG("data: mux %u IPv4 handles gone (IPv6 still live): cleared IPv4 keep-alive gateway (%s)\n", mux, why);
 		return;
 	}
 	int u = nami_pdp_ctl(NAMI_PDP_OP_MUX_UNIT, mux, 0, NULL);
@@ -3903,11 +3930,13 @@ d_call_up(struct cl *c, uint32_t hd)
 		(void)nami_pdp_ctl(NAMI_PDP_OP_LINK, (uint32_t)u, 1, NULL);
 	}
 	sweet_ipa_call(mux, 1, D->mx[mux].gw);
-	LOG("data: call up: %s/%u WDS cid %u handle 0x%x mux %u -> pdp_ip%d link up, sweet_ipa_call(%u, 1)\n", pipe_name[c->pipe],
-	    c->sess, c->cid, hd, mux, u, mux);
-	if (x->gw_state != 3 || !D->mx[mux].gw) {
+	LOG("data: call up: %s/%u WDS cid %u handle 0x%x mux %u ip_fam %u -> pdp_ip%d link up, sweet_ipa_call(%u, 1)\n",
+	    pipe_name[c->pipe], c->sess, c->cid, hd, mux, x->ip_family, u, mux);
+	if (nami_wds_should_arm_v4_gw_wait(x->ip_family, x->gw_state, D->mx[mux].gw)) {
 		x->gw_state = 1;
 		x->at = sbb_ms() + D_GW_WAIT_MS;
+	} else if (x->ip_family == NAMI_WDS_IP_V6) {
+		x->gw_state = 3;
 	}
 }
 
@@ -4217,10 +4246,24 @@ d_own_answer(const struct sbb_qrtr_hdr *h, const uint8_t *d, uint32_t n)
 		}
 		break;
 	case DO_GW: {
-		uint32_t v;
-		if (c && res == 0 && tlv_u32(d + 7, ml, 0x20, &v) == 0) {
+		struct nami_wds_runtime_info ri;
+		bzero(&ri, sizeof(ri));
+		if (res == 0) {
+			nami_wds_parse_runtime_settings(d + 7, ml, &ri);
+		}
+		if (c && ri.has_v4_gw) {
 			dst.gw_own++;
-			d_gw_known(c, __builtin_bswap32(v), "router's own GetRuntimeSettings");
+			d_gw_known(c, ri.v4_gw_be, "router's own GetRuntimeSettings");
+		} else if (c && (ri.has_v6_addr || ri.has_v6_gw)) {
+			struct dcl *x = d_of(c);
+			if (x->ip_family == NAMI_WDS_IP_UNKNOWN) {
+				x->ip_family = NAMI_WDS_IP_V6;
+			}
+			dst.v6_cfg++;
+			x->gw_state = 3;
+			LOG("data: own GetRuntimeSettings: mux %u IPv6 settings ok (addr /%u gw /%u)\n",
+			    x->mux, ri.has_v6_addr ? ri.v6_prefix_len : 0u,
+			    ri.has_v6_gw ? ri.v6_gw_prefix_len : 0u);
 		} else {
 			if (c) {
 				d_of(c)->gw_state = 3;
@@ -4410,9 +4453,23 @@ d_answer(struct cl *c, uint8_t *sdu, uint32_t len, const uint8_t *rq, uint32_t r
 			LOG("data: WDS BindMuxDataPort %s/%u cid %u mux %d: error 0x%x\n", pipe_name[c->pipe], c->sess, c->cid,
 			    mx, er);
 		}
+	} else if (type == 0x02 && msg == 0x004d && res == 0) {
+		uint8_t fam = nami_wds_parse_ip_family_tlv(rq, rqn, NAMI_WDS_TLV_SET_IP_FAM);
+		if (fam != NAMI_WDS_IP_UNKNOWN) {
+			x->ip_family = fam;
+			LOG("data: WDS SetClientIPFamilyPref %s/%u cid %u mux %u: IPv%u\n",
+			    pipe_name[c->pipe], c->sess, c->cid, x->mux, fam);
+		}
 	} else if (type == 0x02 && msg == 0x0020) {
 		if (res == 0 && tlv_u32(tl, tn, 0x01, &v) == 0) {
+			uint8_t fam = nami_wds_parse_ip_family_tlv(rq, rqn, NAMI_WDS_TLV_START_IP_FAM);
+			if (fam != NAMI_WDS_IP_UNKNOWN) {
+				x->ip_family = fam;
+			}
 			dst.starts_ok++;
+			if (x->ip_family == NAMI_WDS_IP_V6) {
+				dst.v6_calls++;
+			}
 			d_handle_add(c, v);
 			d_call_up(c, v);
 		} else {
@@ -4434,21 +4491,26 @@ d_answer(struct cl *c, uint8_t *sdu, uint32_t len, const uint8_t *rq, uint32_t r
 			d_call_down(x->mux, "StopNetworkInterface");
 		}
 	} else if (type == 0x02 && msg == 0x002d && res == 0) {
-		if (tlv_u32(tl, tn, 0x20, &v) == 0) {
+		struct nami_wds_runtime_info ri;
+		nami_wds_parse_runtime_settings(tl, tn, &ri);
+		if (ri.has_v4_gw) {
+			if (!ri.has_v6_addr && !ri.has_v6_gw && x->ip_family == NAMI_WDS_IP_UNKNOWN) {
+				x->ip_family = NAMI_WDS_IP_V4;
+			}
 			dst.gw_cc++;
-			d_gw_known(c, __builtin_bswap32(v), "CommCenter's GetRuntimeSettings");
-		} else {
-			uint32_t l1 = 0;
-			const uint8_t *v6 = tlv_find(tl, tn, 0x25, &l1);
-			if (v6 == NULL || l1 < 17) {
-				v6 = tlv_find(tl, tn, 0x26, &l1);
+			d_gw_known(c, ri.v4_gw_be, "CommCenter's GetRuntimeSettings");
+		}
+		if (ri.has_v6_addr || ri.has_v6_gw) {
+			if (!ri.has_v4_gw && x->ip_family == NAMI_WDS_IP_UNKNOWN) {
+				x->ip_family = NAMI_WDS_IP_V6;
 			}
-			if (v6 != NULL && l1 >= 17) {
-				if (x->gw_state != 3) {
-					LOG("data: mux %u IPv6 settings ok (CommCenter GetRuntimeSettings)\n", x->mux);
-				}
-				x->gw_state = 3;
+			dst.v6_cfg++;
+			if (x->gw_state != 3) {
+				LOG("data: mux %u IPv6 settings ok (CommCenter GetRuntimeSettings, addr /%u gw /%u)\n",
+				    x->mux, ri.has_v6_addr ? ri.v6_prefix_len : 0u,
+				    ri.has_v6_gw ? ri.v6_gw_prefix_len : 0u);
 			}
+			x->gw_state = 3;
 		}
 	} else if (type == 0x04 && msg == 0x0022) {
 		int st = tlv_byte(tl, tn, 0x01);
@@ -5007,11 +5069,11 @@ data_stats(char *buf, size_t len)
 	}
 	o = snprintf(buf, len, "data %s (sweetbb 0x%x rules %d fwd %d opts %d) | fwd WDS %u WDA %u QOS %u DSD %u DFS %u | starts ok %u "
 	    "err %u held %u released %u timeout %u rate-limited %u | translations WDA %u (answers %u) bind %u | gw cc %u own %u | "
-	    "stops sent %u closes %u | ups %u downs %u muxmap %u | 5564 local %u | profiles: backup %s (%d) writes %u held %u "
+	    "v6 calls %u cfg %u | stops sent %u closes %u | ups %u downs %u muxmap %u | 5564 local %u | profiles: backup %s (%d) writes %u held %u "
 	    "released %u timeout %u | bind fix %u retry %u ok %u | handles per mux:", data_active() ? "ON" : "off", sweet_bb, qmi_rules, data_fwd, data_opts,
 	    svc_cnt[0x01].fwd, svc_cnt[0x1a].fwd, svc_cnt[0x04].fwd, svc_cnt[0x2a].fwd, svc_cnt[0x30].fwd, dst.starts_ok,
 	    dst.starts_err, dst.held_start, dst.rel_start, dst.to_start, dst.rate, dst.wda_tr, dst.wda_ans, dst.bind_tr, dst.gw_cc,
-	    dst.gw_own, dst.stops_sent, dst.closes, dst.ups, dst.downs, dst.muxmap, dst.local5564, pb_state == 0 ? "none" :
+	    dst.gw_own, dst.v6_calls, dst.v6_cfg, dst.stops_sent, dst.closes, dst.ups, dst.downs, dst.muxmap, dst.local5564, pb_state == 0 ? "none" :
 	    pb_state == 1 ? "listing" : pb_state == 2 ? "reading" : pb_state == 3 ? "ready" : "acked", pb_n, dst.prof_writes,
 	    dst.held_prof, dst.rel_prof, dst.to_prof, dst.bind_fix, dst.bind_rt, dst.bind_rt_ok);
 	for (unsigned m = 1; m < 256 && o < (int)len - 40; m++) {

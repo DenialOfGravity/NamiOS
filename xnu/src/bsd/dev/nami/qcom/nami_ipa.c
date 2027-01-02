@@ -49,6 +49,7 @@
 #include <mach/mach_types.h>
 #include "nami_qcom_ipc.h"
 #include "nami_ipa.h"
+#include "nami_ipa_ipv6.h"
 #include "nami_pdp.h"
 #include "nami_stall.h"
 #include "nami_kpi.h"
@@ -461,7 +462,7 @@ static uint32_t gw_mux[256];
 static sweet_ipa_rev_rx_fn rev_rx_hook;         /* TEL-07: reverse-IP mux 18..21 RX hook */
 
 static struct {
-	uint64_t rx_pkts, rx_bytes, tx_pkts, tx_bytes, rx_pkts_v6, tx_pkts_v6;
+	uint64_t rx_pkts, rx_bytes, tx_pkts, tx_bytes, rx_pkts_v4, rx_pkts_v6, tx_pkts_v4, tx_pkts_v6;
 	uint32_t rx_evts, tx_evts, unk_evts, rx_err, tx_err, tx_drop_prejoin, tx_drop_full, tx_drop_af, tx_drop_size,
 	    rx_drop_nombuf, qmap_cmds, qmap_bad, status_msgs, keep_sent, keep_replies, qmi_in, qmi_dropped, early_cmds;
 } sx;
@@ -1699,8 +1700,8 @@ is_keep_reply(const uint8_t *ip, uint32_t n)
 static void
 rx_packet(uint8_t mux, const uint8_t *ip, uint32_t n)
 {
-	unsigned v = n ? ip[0] >> 4 : 0;
-	if ((v != 4 || n < 20) && (v != 6 || n < 40)) {
+	uint8_t v = 0;
+	if (!nami_ipa_rx_valid(ip, n, &v)) {
 		sx.rx_err++;
 		return;
 	}
@@ -1711,6 +1712,8 @@ rx_packet(uint8_t mux, const uint8_t *ip, uint32_t n)
 			sx.rx_bytes += n;
 			if (v == 6) {
 				sx.rx_pkts_v6++;
+			} else {
+				sx.rx_pkts_v4++;
 			}
 			fn(mux, ip, n);
 			return;
@@ -1736,6 +1739,8 @@ rx_packet(uint8_t mux, const uint8_t *ip, uint32_t n)
 	sx.rx_bytes += n;
 	if (v == 6) {
 		sx.rx_pkts_v6++;
+	} else {
+		sx.rx_pkts_v4++;
 	}
 	(void)nami_pdp_input(SWEET_PDP_BY_MUX(mux), m);       /* always consumes m */
 }
@@ -1796,12 +1801,7 @@ tx_post_frame(uint32_t idx, uint8_t mux, uint32_t len)
 {
 	uint64_t pa = tx_buf_pa + (uint64_t)idx * TX_CAP;
 	uint8_t *f = dva(pa);
-	f[0] = 0x40;
-	f[1] = mux;
-	f[2] = (uint8_t)(len >> 8);
-	f[3] = (uint8_t)len;
-	f[4] = 2u << 1;                         /* CSUM_OFFLOAD header type, no checksum asked */
-	f[5] = f[6] = f[7] = 0;
+	nami_ipa_qmap5_encode_hdr(f, mux, (uint16_t)len);
 	dma_sync(pa, len + QMAP_HDR + QMAP5_CSUM_HDR);
 	ch_post((int)ipa_cfg->ch_mdm_tx, pa, (uint16_t)(len + QMAP_HDR + QMAP5_CSUM_HDR), TRE_XFER | TRE_IEOT);
 	tx_wp++;
@@ -1828,20 +1828,20 @@ tx_pump(void)
 		txq_count--;
 		nami_kpi_mtx_unlock(ipa_lock);
 		size_t len = mbuf_pkthdr_len(m);
-		uint8_t h[20];
-		if (len < 20 || len > TX_CAP - QMAP_HDR - QMAP5_CSUM_HDR || mbuf_copydata(m, 0, 20, h) != 0) {
+		uint8_t h[NAMI_IPA_IPV4_MIN_LEN];
+		if (len < NAMI_IPA_IPV4_MIN_LEN || len > TX_CAP - QMAP_HDR - QMAP5_CSUM_HDR ||
+		    mbuf_copydata(m, 0, sizeof(h), h) != 0) {
 			sx.tx_drop_size++;
 			mbuf_freem(m);
 			continue;
 		}
-		uint8_t ver = h[0] >> 4;
-		if (ver == 6) {
-			if (len < 40) {
-				sx.tx_drop_size++;
-				mbuf_freem(m);
-				continue;
-			}
-		} else if (ver != 4) {
+		enum nami_ipa_tx_verdict verdict = nami_ipa_tx_classify(h, len, TX_CAP - QMAP_HDR - QMAP5_CSUM_HDR);
+		if (verdict == NAMI_IPA_TX_DROP_SIZE) {
+			sx.tx_drop_size++;
+			mbuf_freem(m);
+			continue;
+		}
+		if (verdict == NAMI_IPA_TX_DROP_AF) {
 			sx.tx_drop_af++;
 			mbuf_freem(m);
 			continue;
@@ -1853,14 +1853,12 @@ tx_pump(void)
 			continue;
 		}
 		mbuf_freem(m);                          /* the hardware reads only our copy */
-		if (ver == 4) {
-			memcpy(&keep_ip, h + 12, 4);
-			keep_mux = mux & 0xff;
+		nami_ipa_keepalive_on_tx(&keep_ip, &keep_mux, &last_ul_ms, &keep_slept, verdict, h, mux, sbb_ms());
+		if (verdict == NAMI_IPA_TX_OK_V4) {
+			sx.tx_pkts_v4++;
 		} else {
 			sx.tx_pkts_v6++;
 		}
-		last_ul_ms = sbb_ms();
-		keep_slept = false;
 		tx_post_frame(idx, (uint8_t)mux, (uint32_t)len);
 	}
 }
@@ -2024,11 +2022,11 @@ sweet_ipa_tx_raw(uint8_t mux, const uint8_t *ip, uint32_t len)
 	if (!(sweet_bb & SBB_DATA) || ipa_state != 3) {
 		return ENETDOWN;
 	}
-	if (ip == NULL || len < 20 || len > TX_CAP - QMAP_HDR - QMAP5_CSUM_HDR) {
+	enum nami_ipa_tx_verdict verdict = nami_ipa_tx_classify(ip, len, TX_CAP - QMAP_HDR - QMAP5_CSUM_HDR);
+	if (verdict == NAMI_IPA_TX_DROP_SIZE) {
 		return EINVAL;
 	}
-	uint8_t ver = ip[0] >> 4;
-	if (!((ver == 4 && len >= 20) || (ver == 6 && len >= 40))) {
+	if (verdict == NAMI_IPA_TX_DROP_AF) {
 		return EAFNOSUPPORT;
 	}
 	mbuf_t m = NULL;
@@ -2360,6 +2358,15 @@ sweet_ipa_call(uint32_t mux, int up, uint32_t gw)
 	}
 }
 
+void
+sweet_ipa_clear_gw(uint32_t mux)
+{
+	if (!started) {
+		return;
+	}
+	gw_mux[mux & 0xff] = 0;
+}
+
 bool
 sweet_ipa_prepare(void)
 {
@@ -2560,12 +2567,12 @@ sysctl_ipa_stats SYSCTL_HANDLER_ARGS
 	}
 	const uint8_t *k = (const uint8_t *)&keep_ip;
 	snprintf(s, cap, "state %d qstep %d drv %d early %u/5%s | modem 0x31/2 %s %u:%x reg %d cmplt %d ind %d dpm %d | dp stage %d "
-	    "| rx evts %u pkts %llu (v6 %llu) bytes %llu err %u nombuf %u status %u qmap cmds %u bad %u | tx posted %u done %u evts %u pkts %llu "
-	    "(v6 %llu) bytes %llu drops prejoin %u full %u af %u size %u err %u | unk evts %u | keep %us idle %us ip %u.%u.%u.%u mux %u sent %u "
+	    "| rx evts %u pkts %llu (v4 %llu v6 %llu) bytes %llu err %u nombuf %u status %u qmap cmds %u bad %u | tx posted %u done %u evts %u pkts %llu "
+	    "(v4 %llu v6 %llu) bytes %llu drops prejoin %u full %u af %u size %u err %u | unk evts %u | keep %us idle %us ip %u.%u.%u.%u mux %u sent %u "
 	    "replies %u | qmi in %u dropped %u | after sleep %u: rx %u keep %u tx only %u | mmio refused %u | arena %llu/%u B",
 	    ipa_state, qstep, ipa_drv, sx.early_cmds, early_failed ? " FAILED" : "", m_up ? "up" : "-", m_node, m_port, reg_up,
-	    cmplt_seen, ind_sent, dpm_res, dp_stage, sx.rx_evts, sx.rx_pkts, sx.rx_pkts_v6, sx.rx_bytes, sx.rx_err, sx.rx_drop_nombuf,
-	    sx.status_msgs, sx.qmap_cmds, sx.qmap_bad, tx_wp, tx_done, sx.tx_evts, sx.tx_pkts, sx.tx_pkts_v6, sx.tx_bytes, sx.tx_drop_prejoin,
+	    cmplt_seen, ind_sent, dpm_res, dp_stage, sx.rx_evts, sx.rx_pkts, sx.rx_pkts_v4, sx.rx_pkts_v6, sx.rx_bytes, sx.rx_err, sx.rx_drop_nombuf,
+	    sx.status_msgs, sx.qmap_cmds, sx.qmap_bad, tx_wp, tx_done, sx.tx_evts, sx.tx_pkts, sx.tx_pkts_v4, sx.tx_pkts_v6, sx.tx_bytes, sx.tx_drop_prejoin,
 	    sx.tx_drop_full, sx.tx_drop_af, sx.tx_drop_size, sx.tx_err, sx.unk_evts, keep_s, keepidle_s, k[0], k[1], k[2], k[3],
 	    keep_mux, sx.keep_sent, sx.keep_replies, sx.qmi_in, sx.qmi_dropped, slp_n, slp_rx, slp_keep, slp_tx, refused_mmio,
 	    arena_va ? arena_next - arena_pa : 0, ARENA_SIZE);

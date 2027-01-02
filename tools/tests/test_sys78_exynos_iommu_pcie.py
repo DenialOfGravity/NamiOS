@@ -267,7 +267,7 @@ extern const uint8_t g_gs201_fdt[];
 extern const size_t  g_gs201_fdt_len;
 
 struct mock_sysmmu {
-	uint32_t regs[0x100 / 4];
+	uint32_t regs[0x9000 / 4];
 	uint32_t flushes_all;
 	uint32_t flushes_entry;
 	uint32_t flushes_range;
@@ -999,7 +999,7 @@ class TestSys78ExynosIommuPcie(unittest.TestCase):
             )
             self.assertEqual(len(summary["kexts"]), 14)
             self.assertIsNotNone(summary["prelink_check"])
-            self.assertEqual(summary["prelink_check"]["count"], 13)
+            self.assertEqual(summary["prelink_check"]["count"], 14)
 
             for name in ("ExynosSysMMU", "ExynosPCIeDWC"):
                 kp = out_dir / f"{name}.kext"

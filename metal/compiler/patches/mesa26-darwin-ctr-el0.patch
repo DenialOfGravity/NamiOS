@@ -1,0 +1,35 @@
+--- a/src/util/cache_ops_aarch64.c
++++ b/src/util/cache_ops_aarch64.c
+@@ -26,12 +26,32 @@
+ #include "util/macros.h"
+ #include "util/u_atomic.h"
+ 
++#ifdef __APPLE__
++#include <sys/sysctl.h>
++#endif
++
+ static uint32_t
+ get_ctr_el0(void)
+ {
++#ifdef __APPLE__
++   /* XNU traps MRS CTR_EL0 from EL0 (SIGILL). Derive CWG and DminLine
++    * (log2 of cacheline size in 4-byte words) from hw.cachelinesize. */
++   int64_t line = 64;
++   size_t len = sizeof(line);
++   if (sysctlbyname("hw.cachelinesize", &line, &len, NULL, 0) != 0 || line < 4)
++      line = 64;
++   uint32_t words = (uint32_t)(line / 4);
++   uint32_t shift = 0;
++   while (words > 1 && shift < 15) {
++      words >>= 1;
++      shift++;
++   }
++   return (shift << 24) | (shift << 16);
++#else
+    uint32_t ctr_el0;
+    __asm("mrs\t%x0, ctr_el0" : "=r"(ctr_el0));
+    return ctr_el0;
++#endif
+ }
+ 
+ static uint32_t

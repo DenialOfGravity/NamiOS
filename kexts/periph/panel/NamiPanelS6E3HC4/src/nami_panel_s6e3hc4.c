@@ -38,6 +38,23 @@
 
 static bool s6e3hc4_wrctrld_sent;
 
+/* 101-entry CoreBrightness backlight-marketing-table (16.16 nits, 2..1000 nits). */
+static const uint32_t s6e3hc4_marketing_table[NAMI_PANEL_MKT_ENTRIES] = {
+	0x0020000u, 0x0026582u, 0x00349ccu, 0x0049110u, 0x0062f86u, 0x0081dd8u, 0x00a56ccu, 0x00cd662u,
+	0x00f9964u, 0x0129d28u, 0x015df70u, 0x0195e48u, 0x01d17fau, 0x0210b00u, 0x02535fcu, 0x02997b8u,
+	0x02e2f10u, 0x032fafcu, 0x037fa8eu, 0x03d2ce0u, 0x0429124u, 0x0482696u, 0x04dec7eu, 0x053e230u,
+	0x05a070cu, 0x0605a76u, 0x066dbdeu, 0x06d8abau, 0x0746688u, 0x07b6ecau, 0x082a30au, 0x08a02d4u,
+	0x0918dbeu, 0x099435cu, 0x0a1234au, 0x0a92d2au, 0x0b1609cu, 0x0b9bd48u, 0x0c242d8u, 0x0caf0f8u,
+	0x0d3c756u, 0x0dcc5a6u, 0x0e5eb9eu, 0x0ef38f0u, 0x0f8ad58u, 0x1024892u, 0x10c0a5au, 0x115f270u,
+	0x1200094u, 0x12a3488u, 0x1348e12u, 0x13f0cf6u, 0x149b0feu, 0x15479f2u, 0x15f679au, 0x16a79c2u,
+	0x175b03au, 0x1810accu, 0x18c8948u, 0x1982b80u, 0x1a3f144u, 0x1afda64u, 0x1bbe6b8u, 0x1c81610u,
+	0x1d46842u, 0x1e0dd24u, 0x1ed748eu, 0x1fa2e58u, 0x2070a58u, 0x214086au, 0x2212864u, 0x22e6a24u,
+	0x23bcd84u, 0x2495260u, 0x256f896u, 0x264c000u, 0x272a880u, 0x280b1f0u, 0x28edc34u, 0x29d2726u,
+	0x2ab92aau, 0x2ba1ea0u, 0x2c8cae6u, 0x2d79762u, 0x2e683f4u, 0x2f59080u, 0x304bce6u, 0x314090cu,
+	0x32374d4u, 0x3330024u, 0x342aae0u, 0x35274eeu, 0x3625e30u, 0x3726690u, 0x3828df4u, 0x392d43eu,
+	0x3a3395au, 0x3b3bd2eu, 0x3c45fa0u, 0x3d52098u, 0x3e80000u,
+};
+
 static const struct nami_panel_mode s6e3hc4_modes[2] = {
 	{
 		.width             = S6E3HC4_WIDTH,
@@ -234,6 +251,24 @@ s6e3hc4_get_backlight_caps(struct nami_panel_backlight_caps *out)
 	out->current_max_ua      = S6E3HC4_BL_CURR_MAX_UA;
 	out->current_mid_ua      = S6E3HC4_BL_CURR_MID_UA;
 	out->current_hw_limit_ua = S6E3HC4_BL_CURR_LIMIT_UA;
+
+	out->aab.valid    = true;
+	out->aab.e2       = 600u;
+	out->aab.emax     = 5000u;
+	out->aab.l0b      = 115u;
+	out->aab.l2       = 250u;
+	out->aab.lmax     = S6E3HC4_BL_MAX_NITS;
+	out->aab.cap_e[0] = 0u;
+	out->aab.cap_e[1] = 30u;
+	out->aab.cap_e[2] = 1000u;
+	out->aab.cap_e[3] = 5000u;
+	out->aab.cap_l[0] = 50u;
+	out->aab.cap_l[1] = 400u;
+	out->aab.cap_l[2] = S6E3HC4_BL_MAX_NITS;
+	out->aab.cap_l[3] = 0xffffu;
+
+	out->marketing_table     = s6e3hc4_marketing_table;
+	out->marketing_table_len = NAMI_PANEL_MKT_ENTRIES;
 	return true;
 }
 

@@ -36,13 +36,21 @@ def _cc() -> str:
 
 class TestSys67MetalBundleAdt(unittest.TestCase):
     def test_all_in_tree_device_packs_emit_metal_plugin_defaults(self) -> None:
-        for codename in ("barbet", "bramble", "cheetah", "flame", "redfin", "sunfish"):
+        expected_bundle = {
+            "barbet": b"NamiMetal\0",
+            "bramble": b"NamiMetal\0",
+            "cheetah": b"NamiMetalMali\0",
+            "flame": b"NamiMetal\0",
+            "redfin": b"NamiMetal\0",
+            "sunfish": b"NamiMetal\0",
+        }
+        for codename, want_bundle in expected_bundle.items():
             dev = mkadt.load_device_toml(REPO, codename)
             root = mkadt.build(highmem=True, device=codename)
             mkadt.apply_nami_board(root, repo_dir=REPO, codename=codename)
             chosen = next(c for c in root.children if c.name == "chosen")
             board = next(c for c in chosen.children if c.name == "nami-board")
-            self.assertEqual(board.prop("metal-bundle"), b"NamiMetal\0", codename)
+            self.assertEqual(board.prop("metal-bundle"), want_bundle, codename)
             self.assertEqual(board.prop("metal-class"), b"NamiMetalDevice\0", codename)
             req = mkadt.load_required_board_keys(REPO)
             mkadt.validate_nami_board_node(
@@ -102,6 +110,8 @@ class TestSys67MetalBundleAdt(unittest.TestCase):
     def test_catalog_loads_metal_bundle_and_mkadt_resolves_class(self) -> None:
         redfin = catalog.load_device_profile("redfin")
         self.assertEqual(redfin.metal_bundle, "NamiMetal.bundle")
+        cheetah = catalog.load_device_profile("cheetah")
+        self.assertEqual(cheetah.metal_bundle, "NamiMetalMali.bundle")
 
         with tempfile.TemporaryDirectory(prefix="sys67-cat-") as td:
             p = Path(td) / "mali"
@@ -109,7 +119,7 @@ class TestSys67MetalBundleAdt(unittest.TestCase):
             src = (REPO / "devices/cheetah/device.toml").read_text(encoding="utf-8")
             patched = src.replace(
                 'codename = "cheetah"',
-                'codename = "mali"\nmetal_bundle = "NamiMetalMali.bundle"\nmetal_class = "NamiMetalMaliDevice"',
+                'codename = "mali"\nmetal_class = "NamiMetalMaliDevice"',
             )
             (p / "device.toml").write_text(patched, encoding="utf-8")
             prof = catalog.load_device_profile("mali", devices_dir=Path(td))

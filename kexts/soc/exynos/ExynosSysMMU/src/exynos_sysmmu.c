@@ -348,7 +348,16 @@ exynos_sysmmu_map_pages_locked(struct exynos_sysmmu_domain *d, uint64_t iova, ui
 				if (pa == 0ULL) {
 					pa = seg_pa;
 				}
-				uint32_t pte = exynos_sysmmu_make_lv2_spage(pa, prot);
+				uint32_t pte = 0u;
+				if (d->hw.has_vcr) {
+					if (exynos_sysmmu_pa_valid(pa, EXYNOS_SYSMMU_PAGE_MASK)) {
+						uint32_t v8_attr = (prot & NAMI_IOMMU_PROT_COHERENT) != 0u ? (1u << 2) : 0u;
+						pte = ((uint32_t)(pa >> EXYNOS_SYSMMU_PA_SHIFT) & EXYNOS_LV2_SPAGE_PA_MASK) |
+						      v8_attr | EXYNOS_LV2_SPAGE;
+					}
+				} else {
+					pte = exynos_sysmmu_make_lv2_spage(pa, prot);
+				}
 				if (pte == 0u) {
 					return EFAULT;
 				}
@@ -362,8 +371,8 @@ exynos_sysmmu_map_pages_locked(struct exynos_sysmmu_domain *d, uint64_t iova, ui
 		off += ((uint64_t)count << EXYNOS_SYSMMU_PAGE_SHIFT);
 	}
 
+	__asm__ volatile ("dsb sy" ::: "memory");
 	if (d->active) {
-		__asm__ volatile ("dsb ishst" ::: "memory");
 		exynos_sysmmu_hw_tlb_flush_range(&d->hw, iova, len);
 	}
 	return 0;
@@ -431,12 +440,35 @@ exynos_sysmmu_sync_pin(nami_dma_pin_t pin, uint64_t off, uint64_t len, uint32_t 
  * ========================================================================== */
 
 static int
+exynos_sysmmu_probe_hw_locked(struct exynos_sysmmu_domain *d)
+{
+	if (d->hw.version_raw != 0u) {
+		return 0;
+	}
+	uint32_t ver = exynos_sysmmu_hw_probe_version(&d->hw);
+	uint32_t ctrl = exynos_sysmmu_hw_rd32(&d->hw, EXYNOS_SYSMMU_CTRL);
+	uint32_t vm0 = d->hw.has_vcr ? exynos_sysmmu_hw_rd32(&d->hw, exynos_sysmmu_vm_off(&d->hw) + EXYNOS_SYSMMU_CTRL) : 0u;
+	printf("NAMI EXYNOS-SYSMMU [%s]: probe ver=%#x capa0=%#x capa1=%#x vcr=%u ctrl=%#x vm0=%#x\n",
+	    d->dom_name, ver, d->hw.capa0, d->hw.capa1, d->hw.has_vcr ? 1u : 0u, ctrl, vm0);
+	if (ver == 0u || ver == 0xFFFFFFFFu) {
+		d->hw.version_raw = 0u;
+		return ENODEV;
+	}
+	return 0;
+}
+
+static int
 exynos_sysmmu_enable_locked(struct exynos_sysmmu_domain *d, uint64_t external_flpd_pa)
 {
-	int rc = exynos_sysmmu_ensure_flpd_locked(d, external_flpd_pa);
+	int rc = exynos_sysmmu_probe_hw_locked(d);
 	if (rc != 0) {
 		return rc;
 	}
+	rc = exynos_sysmmu_ensure_flpd_locked(d, external_flpd_pa);
+	if (rc != 0) {
+		return rc;
+	}
+	__asm__ volatile ("dsb sy" ::: "memory");
 	rc = exynos_sysmmu_hw_enable(&d->hw, d->flpd_pa);
 	if (rc != 0) {
 		return rc;
@@ -566,10 +598,15 @@ exynos_sysmmu_insert_pin(struct exynos_sysmmu_domain *d, nami_dma_pin_t pin, uin
 
 	nami_kpi_mtx_lock(d->lock);
 	if (!d->active) {
-		int en_rc = exynos_sysmmu_enable_locked(d, 0ULL);
-		if (en_rc != 0) {
+		int pr_rc = exynos_sysmmu_probe_hw_locked(d);
+		if (pr_rc != 0) {
 			nami_kpi_mtx_unlock(d->lock);
-			return en_rc;
+			return pr_rc;
+		}
+		int fl_rc = exynos_sysmmu_ensure_flpd_locked(d, 0ULL);
+		if (fl_rc != 0) {
+			nami_kpi_mtx_unlock(d->lock);
+			return fl_rc;
 		}
 	}
 	if (d->map_count >= EXYNOS_SYSMMU_MAX_MAPS) {
@@ -597,6 +634,15 @@ exynos_sysmmu_insert_pin(struct exynos_sysmmu_domain *d, nami_dma_pin_t pin, uin
 		(void)exynos_sysmmu_map_pages_locked(d, iova, aligned_len, NULL, 0u);
 		nami_kpi_mtx_unlock(d->lock);
 		return rc;
+	}
+
+	if (!d->active) {
+		int en_rc = exynos_sysmmu_enable_locked(d, 0ULL);
+		if (en_rc != 0) {
+			(void)exynos_sysmmu_map_pages_locked(d, iova, aligned_len, NULL, 0u);
+			nami_kpi_mtx_unlock(d->lock);
+			return en_rc;
+		}
 	}
 
 	struct exynos_sysmmu_map_ent *ent = &d->maps[d->map_count++];

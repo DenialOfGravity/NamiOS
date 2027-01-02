@@ -17,7 +17,7 @@ What runs, by the paths changed against main (committed on the branch, staged, u
   .claude/skills/*/SKILL.md -> name and description in the front matter | anything -> tools/validate-repo.py
 All of it takes ~6 s; a tree whose state already passed is skipped (stamp in its git dir). After 3 failed Stop
 attempts on the same tree the hook lets the agent stop and says so: the failure is still there, so say so in the
-report. Phone checks are not here: .claude/skills/verify/SKILL.md.
+report. Benchmark runs ($PF27/llmbench/runs) are skipped. Phone checks are not here: .claude/skills/verify/SKILL.md.
 """
 import hashlib
 import json
@@ -30,6 +30,8 @@ import tempfile
 PY = sys.executable or 'python3'
 STATE = os.path.join(tempfile.gettempdir(), f'agent-check-{os.getuid()}')
 MAX_TRIES = 3
+# Benchmark runs (tools/agent/llmbench): copies of old source without the tags and .claude/, so they always fail
+BENCH_RUNS = os.path.join(os.environ.get('PF27') or os.path.expanduser('~/ios27-redfin-data'), 'llmbench', 'runs')
 
 
 def git(root, *args, check=False):
@@ -46,6 +48,10 @@ def toplevel(path):
     out = git(d, 'rev-parse', '--show-toplevel').strip() if d else ''
     # only checkouts of this repo (they all carry this file's checker); other repos are not ours to judge
     return out if out and os.path.isfile(os.path.join(out, 'tools/hooks/agent-check.py')) else ''
+
+
+def bench_run(root):
+    return os.path.realpath(root).startswith(os.path.realpath(BENCH_RUNS) + os.sep)
 
 
 def changed(root):
@@ -197,7 +203,7 @@ def hook_record(ev):
     if not path:
         return 0
     root = toplevel(os.path.abspath(path))
-    if root:
+    if root and not bench_run(root):
         f = session_file(ev.get('session_id'))
         roots = set(open(f).read().split('\n')) if os.path.isfile(f) else set()
         if root not in roots:
@@ -208,7 +214,8 @@ def hook_record(ev):
 
 def hook_stop(ev):
     f = session_file(ev.get('session_id'))
-    roots = [r for r in (open(f).read().split('\n') if os.path.isfile(f) else []) if r and os.path.isdir(r)]
+    roots = [r for r in (open(f).read().split('\n') if os.path.isfile(f) else [])
+             if r and os.path.isdir(r) and not bench_run(r)]
     bad = []
     for root in roots:
         ok, report, _ = check_root(root)
@@ -234,6 +241,7 @@ def hook_stop(ev):
 
 def self_test():
     """Builds a throwaway repo shaped like this one and runs the planner and the checks in it."""
+    global BENCH_RUNS
     import shutil
     bad = []
     t = tempfile.mkdtemp(prefix='agent-check-test-')
@@ -295,6 +303,17 @@ def self_test():
                 codes.append(hook_stop({'session_id': sid}))
         if codes != [2] * MAX_TRIES + [0]:
             bad.append(f'stop hook exit codes {codes}, want {[2] * MAX_TRIES + [0]}')
+        # the same broken tree as a benchmark run: not recorded, and not checked when an older hook recorded it
+        was, BENCH_RUNS = BENCH_RUNS, os.path.dirname(t)
+        sid2 = sid + '-bench'
+        hook_record({'session_id': sid2, 'tool_input': {'file_path': f'{t}/tools/agent/x.py'}})
+        if os.path.isfile(session_file(sid2)):
+            bad.append('a benchmark run was recorded')
+        with open(session_file(sid2), 'w') as fh:
+            fh.write(t + '\n')
+        if hook_stop({'session_id': sid2}) != 0:
+            bad.append('a benchmark run was checked')
+        BENCH_RUNS = was
         for f in os.listdir(STATE):
             if f.startswith(sid):
                 os.remove(os.path.join(STATE, f))

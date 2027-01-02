@@ -32,6 +32,18 @@ struct nami_mbox_ops {
 	int   (*send)(void *ctx, void *chan_priv, const void *msg, size_t len,
 	          uint32_t timeout_ms);
 	bool  (*ready)(void *ctx, void *chan_priv);                         /* optional; default true */
+	/*
+	 * Optional synchronous request/reply transfer (SYS-85).
+	 * Sends `tx_msg` (`tx_len` bytes) and waits up to `timeout_ms` for the
+	 * matching reply, writing up to `rx_cap` bytes to `rx_buf` and storing
+	 * the reply length in `*rx_len_out` (if non-NULL). Providers serialize
+	 * concurrent callers on the same channel internally. Older providers
+	 * compiled without this trailing slot adopt as NULL -> ENOTSUP.
+	 */
+	int   (*xfer)(void *ctx, void *chan_priv,
+	          const void *tx_msg, size_t tx_len,
+	          void *rx_buf, size_t rx_cap, size_t *rx_len_out,
+	          uint32_t timeout_ms);
 };
 
 int               nami_mbox_register(const struct nami_mbox_ops *ops);
@@ -47,6 +59,10 @@ nami_mbox_chan_t *nami_mbox_open_by_name(const char *chan_name,
                       nami_mbox_rx_fn_t rx_cb, void *rx_arg);
 void              nami_mbox_close(nami_mbox_chan_t *chan);
 int               nami_mbox_send(nami_mbox_chan_t *chan, const void *msg, size_t len,
+                      uint32_t timeout_ms);
+int               nami_mbox_xfer(nami_mbox_chan_t *chan,
+                      const void *tx_msg, size_t tx_len,
+                      void *rx_buf, size_t rx_cap, size_t *rx_len_out,
                       uint32_t timeout_ms);
 int               nami_mbox_ring(nami_mbox_chan_t *chan);
 bool              nami_mbox_ready(nami_mbox_chan_t *chan);

@@ -4,8 +4,8 @@
 # Kext definitions live in the central `kexts/` registry (SYS-38).
 #
 # Pixel 7 Pro uses Google Tensor G2 (GS201 / Exynos-derived SoC + Mali-G710 MC10 GPU), so none of
-# the Qualcomm Snapdragon kexts apply. The two generic OSS base kexts plus ten portable Exynos/board
-# kexts are selected for Phase 1-4 bring-up; remaining hardware blocks are tracked in [[missing]] below (see SYS-78).
+# the Qualcomm Snapdragon kexts apply. The two generic OSS base kexts plus eleven portable Exynos/board
+# kexts are selected for Phase 1-5 bring-up; remaining hardware blocks are tracked in [[missing]] below (see SYS-78).
 
 [pack]
 device = "cheetah"
@@ -27,10 +27,11 @@ kexts = [
   "ExynosThermalTMU",
   "ExynosCPUFreq",
 
-  # Independent board peripheral IC kexts (3)
+  # Independent board peripheral IC kexts (4)
   "NamiPanelS6E3HC4",
   "NamiPMICMax77759",
   "NamiTouchSynapticsTCM",
+  "NamiHapticCS40L26",
 ]
 
 # Hardware on Pixel 7 Pro (cheetah / GS201) that no kext drives yet (tracked in SYS-78).
@@ -38,11 +39,6 @@ kexts = [
 category = "soc/gpu"
 feature = "GPU (requires MaliG710CSF kext + NamiMetalMali.bundle)"
 chip = "ARM Mali-G710 MC10 CSF"
-
-[[missing]]
-category = "periph/haptic"
-feature = "haptics"
-chip = "Cirrus Logic CS40L26A"
 
 [[missing]]
 category = "soc/audio"

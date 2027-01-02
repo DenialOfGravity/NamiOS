@@ -1,0 +1,28 @@
+# NamiHapticCS40L26 — Cirrus Logic CS40L26A/B smart haptic IC drop-in kext
+# (Google Pixel 7 Pro / cheetah; SYS-78 Phase 5).
+#
+# Out-of-tree (`in_tree = false`), portable pure-C KPI ABI v2 peripheral kext
+# with zero peer kext dependencies (`depends = []`). Discovers `cirrus,cs40l26a`,
+# `cirrus,cs40l26b`, or `cirrus,cs40l26` in live FDT, communicates strictly
+# through `core/nami_bus.h` (I2C + optional reset GPIO + optional regulator),
+# and registers `struct nami_haptic_ops` (`core/nami_haptic.h`).
+
+[kext]
+name = "NamiHapticCS40L26"
+version = "2.0.0"
+kpi_abi_version = 2
+class = "portable"
+category = "periph/haptic"
+status = "experimental"
+verified_on = []
+in_tree = false
+generic = false
+depends = []
+provides = [
+  "nami_haptic_ops",
+]
+description = "Cirrus Logic CS40L26A/B smart LRA haptic IC driver (32-bit BE I2C + Halo DSP mailbox)"
+feature = "haptics"
+sources = [
+  "src/nami_cs40l26.c",
+]

@@ -44,6 +44,7 @@ Kexts that other people build and host are listed in [community/](community/READ
 | `NamiTouchSynapticsTCM` | Synaptics TCM v1 (S3908) SPI touchscreen (`!in_tree`, experimental) | – |
 | `NamiAmpCS35L41` | Cirrus speaker amplifiers | – |
 | `NamiHapticDRV2624` | TI haptics driver | – |
+| `NamiHapticCS40L26` | Cirrus Logic CS40L26A/B smart LRA haptics driver (`!in_tree`, experimental) | – |
 | `NamiNFCST54J` | ST NFC controller | – |
 | `NamiRT5514` | Realtek microphone DSP | – |
 | `NamiFPC` | FPC fingerprint sensor | – |
@@ -64,7 +65,7 @@ they are not tied to Qualcomm. Leaving out or swapping a `periph/` kext does not
 | Pixel 5a (`barbet`) | 15 | experimental, never booted |
 | Pixel 4a (`sunfish`) | 15 | experimental, never booted |
 | Pixel 4 (`flame`) | 11 | experimental, never booted |
-| Pixel 7 Pro (`cheetah`) | 12 | experimental, never booted |
+| Pixel 7 Pro (`cheetah`) | 13 | experimental, never booted |
 
 The other phones have a different panel (`sofef01` or `nt37280`) and STMicro FTM5 touch. **Neither has a kext yet**, which makes
 them good first contributions. Each `kexts.toml` says what it leaves out and why.

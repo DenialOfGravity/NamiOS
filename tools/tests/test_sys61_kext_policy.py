@@ -95,7 +95,7 @@ class TestSys61Contracts(unittest.TestCase):
                 "NamiPanelS6E3HC2", "NamiPanelS6E3HC4",
                 "NamiRT5514", "NamiPMICQcom", "NamiPMICMax77759",
                 "NamiTouchSecTS", "NamiTouchSynapticsTCM",
-                "NamiAmpCS35L41", "NamiHapticDRV2624",
+                "NamiAmpCS35L41", "NamiHapticDRV2624", "NamiHapticCS40L26",
                 "NamiNFCST54J", "NamiFPC",
             ]),
         )
